@@ -143,6 +143,116 @@ async def refresh_mood_profiles() -> int:
     return updated
 
 
+async def calibrate_scoring_profiles() -> int:
+    """Safely nudge scoring_profiles weights from bounded 60-day engagement feedback."""
+    import json
+
+    from .scoring import DEFAULT_PROFILE, PRESET_WEIGHTS
+
+    rows = await db.fetch_all(
+        """
+        SELECT e.type,
+               e.payload,
+               COALESCE(e.occurred_at, e.received_at) AS ts
+        FROM events e
+        WHERE e.track_id IS NOT NULL
+          AND e.type IN ('complete', 'like', 'repeat', 'skip', 'dislike')
+          AND COALESCE(e.occurred_at, e.received_at) > NOW() - INTERVAL '60 days'
+        ORDER BY ts DESC
+        LIMIT 20000
+        """
+    )
+    if not rows:
+        return 0
+
+    counts: dict[str, dict[str, int]] = {
+        label: {"pos": 0, "neg": 0} for label in PRESET_WEIGHTS
+    }
+    for row in rows:
+        payload = row.get("payload") or {}
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                payload = {}
+        mix_id = ((payload.get("context") or {}).get("mixId") or "").strip()
+        preset: str | None = None
+        if mix_id.startswith("mood:"):
+            cand = mix_id.split(":", 1)[1].strip()
+            if cand in PRESET_WEIGHTS and cand != "default":
+                preset = cand
+        if preset is None and row.get("ts") is not None:
+            tz_min = payload.get("timezoneOffsetMinutes")
+            try:
+                tz = int(tz_min) if tz_min is not None else 180
+            except (TypeError, ValueError):
+                tz = 180
+            local_hour = (row["ts"].hour + (tz // 60)) % 24
+            preset = _preset_for_local_hour(local_hour)
+
+        ev = row["type"]
+        listened = payload.get("listenedMs")
+        dur = payload.get("trackDurationMs")
+        implicit_complete = (
+            ev == "skip"
+            and isinstance(listened, (int, float))
+            and isinstance(dur, (int, float))
+            and dur > 0
+            and listened >= 0.85 * dur
+        )
+        is_pos = ev in ("complete", "like", "repeat") or implicit_complete
+        target_labels = ["default"]
+        if preset and preset in counts and preset != "default":
+            target_labels.append(preset)
+        for lbl in target_labels:
+            if is_pos:
+                counts[lbl]["pos"] += 1
+            else:
+                counts[lbl]["neg"] += 1
+
+    updated = 0
+    for label, (base_pref, _base_ctx, base_nov) in PRESET_WEIGHTS.items():
+        stat = counts[label]
+        total = stat["pos"] + stat["neg"]
+        if total < 5:
+            continue
+        pos_rate = stat["pos"] / total
+        # Higher skip rate gently increases novelty & context while clamping strictly.
+        nov_shift = (0.65 - pos_rate) * 0.12
+        novelty = max(0.10, min(0.42, base_nov + nov_shift))
+        pref = max(0.35, min(0.75, base_pref - nov_shift * 0.7))
+        ctx = max(0.10, min(0.40, 1.0 - pref - novelty))
+        norm = pref + ctx + novelty
+        params = dict(DEFAULT_PROFILE)
+        params.update(
+            {
+                "preset": label,
+                "pref": round(pref / norm, 4),
+                "ctx": round(ctx / norm, 4),
+                "novelty": round(novelty / norm, 4),
+                "calibratedSignals": total,
+                "positiveRate": round(pos_rate, 3),
+            }
+        )
+        await db.execute(
+            """
+            INSERT INTO scoring_profiles (label, params, version, updated_at)
+            VALUES (:l, CAST(:p AS jsonb), 1, NOW())
+            ON CONFLICT (label) DO UPDATE
+            SET params = EXCLUDED.params,
+                version = CASE
+                    WHEN scoring_profiles.params::jsonb IS DISTINCT FROM EXCLUDED.params
+                    THEN scoring_profiles.version + 1
+                    ELSE scoring_profiles.version
+                END,
+                updated_at = NOW()
+            """,
+            {"l": label, "p": json.dumps(params)},
+        )
+        updated += 1
+    return updated
+
+
 async def refresh_stats() -> None:
     for view in _VIEWS:
         try:
@@ -160,3 +270,7 @@ async def refresh_stats() -> None:
         await refresh_mood_profiles()
     except Exception:
         log.exception("refresh_mood_profiles failed")
+    try:
+        await calibrate_scoring_profiles()
+    except Exception:
+        log.exception("calibrate_scoring_profiles failed")

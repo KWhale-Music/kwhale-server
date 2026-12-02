@@ -28,8 +28,9 @@
   .help,.dim { color:var(--dim); font-size:13px; margin:0; }
   form { display:flex; flex-direction:column; gap:8px; }
   label { font-size:12px; color:var(--dim); display:flex; flex-direction:column; gap:4px; }
-  input,select { background:#11171d; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:14px; }
-  input:focus,select:focus { outline:none; border-color:var(--accent); }
+  input,select,textarea { background:#11171d; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:14px; }
+  input:focus,select:focus,textarea:focus { outline:none; border-color:var(--accent); }
+  textarea.cookie-box { resize:vertical; min-height:68px; font-family:ui-monospace,monospace; font-size:12px; }
   button { background:var(--accent); color:#07121f; border:0; border-radius:8px; padding:8px 14px; font-size:13px; font-weight:650; cursor:pointer; }
   button.ghost { background:transparent; color:var(--dim); border:1px solid var(--line); }
   button:disabled { opacity:.5; cursor:default; }
@@ -49,6 +50,13 @@
   .qstat-label { color:var(--dim); font-size:12px; }
   .qnum { font-variant-numeric:tabular-nums; }
   .qquality { font-weight:650; }
+  .badge.pending,.badge.warn { color:var(--warn); border-color:#5a4a2d; }
+  .src-guide { border:1px solid var(--line); border-radius:8px; padding:8px 10px; background:#11171d; }
+  .src-guide summary { cursor:pointer; font-size:12px; color:var(--dim); user-select:none; }
+  .src-guide[open] summary { color:var(--text); margin-bottom:6px; }
+  .src-guide ol { margin:0; padding-left:18px; font-size:12px; color:var(--dim); display:flex; flex-direction:column; gap:4px; }
+  .file-pick { position:relative; overflow:hidden; display:inline-flex; align-items:center; }
+  .file-pick input[type=file] { position:absolute; inset:0; opacity:0; cursor:pointer; }
 </style>
 </head>
 <body>
@@ -74,6 +82,7 @@
   <button data-tab="invites">Инвайты</button>
   <button data-tab="users">Пользователи</button>
   <button data-tab="quality">Качество</button>
+  <button data-tab="censorship">Цензура <span id="censorshipBadge" class="badge pending hidden">0</span></button>
   <button data-tab="recommendations">Рекомендации</button>
   <button data-tab="embeds">Интеграции</button>
   <button data-tab="status">Статус</button>
@@ -89,7 +98,11 @@
     <div id="inviteToken"></div>
     <div id="invites"></div>
   </section>
-  <section id="tab-users" class="hidden"><div id="users"></div></section>
+  <section id="tab-users" class="hidden">
+    <p class="help" style="margin-bottom:10px">Регистрация новых пользователей остаётся только по инвайтам. Здесь можно редактировать email/ник, роль, сбрасывать пароль и отзывать сессии.</p>
+    <div id="usersMsg" class="msg"></div>
+    <div id="users"></div>
+  </section>
   <section id="tab-quality" class="hidden">
     <div class="row" style="margin-bottom:12px">
       <label style="flex-direction:row;align-items:center;gap:8px">Период
@@ -112,6 +125,10 @@
         <input id="qSearch" placeholder="Поиск: название или исполнитель" style="min-width:240px">
         <select id="qFilter">
           <option value="all">Все</option>
+          <option value="upgrade">Можно лучше / перекачать</option>
+          <option value="corrupt">С ошибкой чтения (битые)</option>
+          <option value="redownloadable">Доступны для перекачки</option>
+          <option value="duplicates">Дубли локальных файлов (&gt;1)</option>
           <option value="low">Ниже 192 kbps</option>
           <option value="lossless">Только lossless</option>
           <option value="lossy">Без lossless</option>
@@ -120,6 +137,8 @@
         </select>
         <select id="qSort">
           <option value="worst">Худшие сначала</option>
+          <option value="can_upgrade_desc">Перекачиваемые сверху</option>
+          <option value="best_tier_desc">Лучший доступный источник</option>
           <option value="bitrate_asc">Битрейт ↑</option>
           <option value="bitrate_desc">Битрейт ↓</option>
           <option value="plays_desc">Чаще слушают</option>
@@ -135,9 +154,27 @@
       <p class="help" id="qNote">
         Lossless определяется по кодеку файла (FLAC/ALAC, в том числе FLAC внутри m4a),
         а не по расширению. Удаление перемещает файл в <code>_orphaned/quality/</code>;
-        загруженные пользователем файлы защищены. Перекачка сначала скачивает и проверяет
-        новый файл, и только потом убирает старый.
+        загруженные пользователем файлы защищены от автоудаления, но их можно заменить вручную.
       </p>
+    </div>
+  </section>
+  <section id="tab-censorship" class="hidden">
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <h2>Треки, отправленные на цензуру</h2>
+        <div class="row">
+          <select id="cStatus">
+            <option value="pending" selected>Ожидают проверки</option>
+            <option value="resolved">Исправлены</option>
+            <option value="rejected">Отклонены</option>
+            <option value="all">Все</option>
+          </select>
+          <button id="cRefresh" class="ghost">Обновить</button>
+        </div>
+      </div>
+      <p class="help">Загрузка замены проверяет аудио, переносит старые локальные копии (включая ранее загруженные вручную) в карантин <code>_orphaned/censorship/</code> и автоматически снимает все открытые жалобы для этого трека.</p>
+      <div id="censorshipMsg" class="msg"></div>
+      <div id="censorshipList"><p class="help">загрузка…</p></div>
     </div>
   </section>
   <section id="tab-recommendations" class="hidden">
@@ -321,6 +358,7 @@ async function showAdmin(me) {
   document.getElementById("tabs").classList.remove("hidden");
   document.getElementById("logout").classList.remove("hidden");
   document.getElementById("who").textContent = `${me.displayName || me.email} · ${me.role}`;
+  refreshCensorshipBadge();
   await loadTab("sources");
 }
 
@@ -351,16 +389,140 @@ document.querySelectorAll("#tabs button").forEach(btn => btn.addEventListener("c
 
 async function loadTab(name) {
   document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
-  for (const id of ["sources","invites","users","quality","recommendations","embeds","status"]) {
+  for (const id of ["sources","invites","users","quality","censorship","recommendations","embeds","status"]) {
     document.getElementById(`tab-${id}`).classList.toggle("hidden", id !== name);
   }
   if (name === "sources") await loadSources();
   if (name === "invites") await loadInvites();
   if (name === "users") await loadUsers();
   if (name === "quality") await loadQuality();
+  if (name === "censorship") await loadCensorship();
   if (name === "recommendations") await loadRecommendations();
   if (name === "embeds") await loadEmbeds();
   if (name === "status") await loadStatus();
+}
+
+function updateCensorshipBadge(count) {
+  const b = document.getElementById("censorshipBadge");
+  if (!b) return;
+  const n = Number(count || 0);
+  b.textContent = String(n);
+  b.classList.toggle("hidden", n <= 0);
+}
+
+async function refreshCensorshipBadge() {
+  try {
+    const data = await api("/admin/api/censorship?status=pending");
+    updateCensorshipBadge(data.pendingCount ?? (data.items || []).length);
+  } catch { /* ignore background badge check error */ }
+}
+
+async function uploadTrackReplacement(endpoint, msgEl, onSuccess) {
+  const picker = document.createElement("input");
+  picker.type = "file";
+  picker.accept = ".mp3,.flac,.m4a,.aac,.ogg,.opus,.wav,.alac,.wma,audio/*";
+  picker.addEventListener("change", async () => {
+    const file = picker.files?.[0];
+    if (!file) return;
+    if (msgEl) { msgEl.className = "msg"; msgEl.textContent = `Загрузка ${file.name}…`; }
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await api(endpoint, { method: "POST", body: fd });
+      if (msgEl) {
+        const info = res.codec ? `${res.codec.toUpperCase()} ${res.bitrateKbps || "?"} kbps` : "готово";
+        msgEl.className = "msg ok";
+        msgEl.textContent = `Файл заменён (${info}).`;
+      }
+      await onSuccess(res);
+    } catch (e) {
+      if (msgEl) { msgEl.className = "msg err"; msgEl.textContent = e.message; }
+      else alert(e.message);
+    }
+  });
+  picker.click();
+}
+
+function fmtPosMs(ms) {
+  if (ms == null || ms < 0) return "—";
+  const sec = Math.floor(Number(ms) / 1000);
+  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+}
+
+async function loadCensorship() {
+  const root = document.getElementById("censorshipList");
+  const msgEl = document.getElementById("censorshipMsg");
+  const status = document.getElementById("cStatus")?.value || "pending";
+  root.innerHTML = `<p class="help">загрузка…</p>`;
+  try {
+    const data = await api(`/admin/api/censorship?status=${encodeURIComponent(status)}`);
+    updateCensorshipBadge(data.pendingCount ?? 0);
+    const items = data.items || [];
+    if (!items.length) {
+      root.innerHTML = `<p class="help">Жалоб со статусом «${esc(status)}» нет.</p>`;
+      return;
+    }
+    const rows = items.map(it => {
+      const stCls = it.status === "pending" ? "pending" : (it.status === "resolved" ? "active" : "revoked");
+      const stLabel = it.status === "pending" ? "ожидает" : (it.status === "resolved" ? "исправлен" : "отклонён");
+      const localPill = it.hasLocal ? `<span class="badge active">локальный файл</span>` : `<span class="badge">нет файла</span>`;
+      const posTxt = it.positionMs != null ? ` · на ${fmtPosMs(it.positionMs)}` : "";
+      const commentTxt = it.comment ? `<div class="help">${esc(it.comment)}</div>` : "";
+      return `<tr>
+        <td>
+          <b>${esc(it.title)}</b> ${localPill}
+          <div class="dim">${esc((it.artists || []).join(", "))}${it.album ? ` · ${esc(it.album)}` : ""}</div>
+          <div class="dim">ID трека: ${esc(it.trackId)}</div>
+        </td>
+        <td>
+          <div>${esc(it.reason || "censorship")}${posTxt}</div>
+          ${commentTxt}
+        </td>
+        <td>
+          <div>${esc(it.user || "—")}</div>
+          <div class="dim">${fmtDate(it.createdAt)}</div>
+        </td>
+        <td><span class="badge ${stCls}">${stLabel}</span></td>
+        <td>
+          <div class="row">
+            <button type="button" data-creplace="${it.id}">Загрузить и снять флажок</button>
+            ${it.status === "pending"
+              ? `<button type="button" class="ghost" data-cresolve="${it.id}" data-st="resolved">Снять флажок</button>
+                 <button type="button" class="ghost" data-cresolve="${it.id}" data-st="rejected">Отклонить</button>`
+              : `<button type="button" class="ghost" data-cresolve="${it.id}" data-st="pending">Вернуть в очередь</button>`}
+          </div>
+        </td>
+      </tr>`;
+    }).join("");
+    root.innerHTML = `<table>
+      <thead><tr><th>Трек</th><th>Причина / метка</th><th>Пользователь</th><th>Статус</th><th>Действия</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+    root.querySelectorAll("[data-creplace]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        uploadTrackReplacement(
+          `/admin/api/censorship/${btn.dataset.creplace}/replace`,
+          msgEl,
+          () => loadCensorship(),
+        );
+      });
+    });
+    root.querySelectorAll("[data-cresolve]").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        try {
+          await api(`/admin/api/censorship/${btn.dataset.cresolve}/resolve`, {
+            method: "POST",
+            body: JSON.stringify({ status: btn.dataset.st }),
+          });
+          msgEl.className = "msg ok";
+          msgEl.textContent = "Статус жалобы обновлён.";
+          await loadCensorship();
+        } catch (e) { msgEl.className = "msg err"; msgEl.textContent = e.message; }
+      });
+    });
+  } catch (e) {
+    root.innerHTML = `<p class="msg err">${esc(e.message)}</p>`;
+  }
 }
 
 async function loadRecommendations() {
@@ -369,22 +531,58 @@ async function loadRecommendations() {
   try {
     const o = await api("/admin/api/recommendations/overview");
     const pct = o.features.local ? Math.round(100 * o.features.total / o.features.local) : 0;
-    const jobs = o.indexJobs.map(j => `<span class="pill">${esc(j.kind)}/${esc(j.status)}: ${j.count}</span>`).join(" ");
-    const profileRows = o.profiles.map(p => `<tr><td>${esc(p.label)}</td><td class="qnum">${p.version}</td><td class="dim">${esc(p.updatedAt || "—")}</td></tr>`).join("");
+    const jobs = o.indexJobs.map(j => `<span class="badge">${esc(j.kind)}/${esc(j.status)}: ${j.count}</span>`).join(" ");
+    const profileRows = o.profiles.map(p => {
+      const weights = p.params && Object.keys(p.params).length
+        ? Object.entries(p.params).map(([k, v]) => `${k}=${v}`).join(", ")
+        : "—";
+      return `<tr><td>${esc(p.label)}</td><td class="qnum">${p.version}</td><td class="dim">${esc(weights)}</td><td class="dim">${esc(p.updatedAt || "—")}</td></tr>`;
+    }).join("");
+    const moodRows = (o.moodProfiles || []).map(m =>
+      `<tr><td>${esc(m.user)}</td><td>${esc(m.preset)}</td><td class="qnum">+${m.posCount} / -${m.negCount}</td><td class="dim">${esc(m.updatedAt || "—")}</td></tr>`
+    ).join("");
     const eventRows = o.events.byType.map(e => `<tr><td>${esc(e.type)}</td><td class="qnum">${e.count}</td><td class="dim">${esc(e.lastEvent || "—")}</td></tr>`).join("");
     const weeklyRows = o.weekly.map(w => `<tr><td>${w.userId}</td><td>${w.playlistId ?? "—"}</td><td class="qnum">${w.tracks}</td><td class="dim">${esc(w.updatedAt || "—")}</td></tr>`).join("");
     root.innerHTML = `
+      <div class="row" style="margin-bottom:12px">
+        <button id="recRefreshBtn" type="button">Пересчитать статистику и профили</button>
+        <button id="recWeeklyBtn" type="button" class="ghost">Запустить Weekly Releases сейчас</button>
+        <span id="recActionMsg" class="msg"></span>
+      </div>
       <div class="grid" style="margin-bottom:16px">
         <div class="card"><h3>Features & Tags</h3><p><b>${o.features.total}</b> из <b>${o.features.local}</b> локальных (${pct}%)</p><p class="dim">full DSP ${o.features.withFullDsp ?? 0} · tags ${o.features.withTags ?? 0} (LLM ${o.features.llmTagged ?? 0}) · last ${esc(o.features.lastIndexed || "—")}</p></div>
         <div class="card"><h3>Giga embeddings</h3><p><b>${o.embeddings.total}</b> <span class="dim">(v2: ${o.embeddings.v2Total ?? 0})</span></p><p class="dim">${esc(o.embeddings.model)} · last ${esc(o.embeddings.lastIndexed || "—")}</p></div>
         <div class="card"><h3>Audio embeddings</h3><p><b>${(o.audioEmbeddings && o.audioEmbeddings.total) ?? 0}</b> <span class="dim">(v2: ${(o.audioEmbeddings && o.audioEmbeddings.v2Total) ?? 0})</span></p><p class="dim">${esc((o.audioEmbeddings && o.audioEmbeddings.model) || "—")}</p></div>
-        <div class="card"><h3>Profiles</h3><p><b>${o.profiles.length}</b></p><p class="dim">scoring_profiles</p></div>
+        <div class="card"><h3>Profiles</h3><p><b>${o.profiles.length}</b> базовых · <b>${(o.moodProfiles || []).length}</b> user-mood</p><p class="dim">stats: ${o.featureStats?.features ?? 0} фич (${esc(o.featureStats?.lastUpdated || "—")})</p></div>
         <div class="card"><h3>Events</h3><p><b>${o.events.total}</b></p><p class="dim">${o.events.byType.length} типов</p></div>
       </div>
       <div class="card" style="margin-bottom:16px"><h3>Index jobs</h3><p>${jobs || "<span class=dim>нет</span>"}</p></div>
-      <div class="card" style="margin-bottom:16px"><h3>Scoring profiles</h3><table><thead><tr><th>Label</th><th>Version</th><th>Updated</th></tr></thead><tbody>${profileRows || "<tr><td colspan=3 class=dim>пусто</td></tr>"}</tbody></table></div>
+      <div class="card" style="margin-bottom:16px"><h3>Scoring profiles (глобальные веса и калибровка)</h3><table><thead><tr><th>Label</th><th>Version</th><th>Weights / Params</th><th>Updated</th></tr></thead><tbody>${profileRows || "<tr><td colspan=4 class=dim>пусто</td></tr>"}</tbody></table></div>
+      <div class="card" style="margin-bottom:16px"><h3>User mood profiles (индивидуальные центроиды)</h3><table><thead><tr><th>User</th><th>Preset</th><th>Signals</th><th>Updated</th></tr></thead><tbody>${moodRows || "<tr><td colspan=4 class=dim>пока не накоплено</td></tr>"}</tbody></table></div>
       <div class="card" style="margin-bottom:16px"><h3>События по типам</h3><table><thead><tr><th>Тип</th><th>Кол-во</th><th>Последнее</th></tr></thead><tbody>${eventRows || "<tr><td colspan=3 class=dim>пусто</td></tr>"}</tbody></table></div>
       <div class="card"><h3>Weekly releases</h3><table><thead><tr><th>User</th><th>Playlist</th><th>Tracks</th><th>Updated</th></tr></thead><tbody>${weeklyRows || "<tr><td colspan=4 class=dim>пусто</td></tr>"}</tbody></table></div>`;
+    const recMsg = document.getElementById("recActionMsg");
+    document.getElementById("recRefreshBtn")?.addEventListener("click", async () => {
+      recMsg.className = "msg"; recMsg.textContent = "Пересчёт…";
+      try {
+        await api("/admin/api/recommendations/refresh", { method: "POST" });
+        await loadRecommendations();
+        const m = document.getElementById("recActionMsg");
+        if (m) { m.className = "msg ok"; m.textContent = "Статистика и scoring_profiles обновлены."; }
+      } catch (e) { recMsg.className = "msg err"; recMsg.textContent = e.message; }
+    });
+    document.getElementById("recWeeklyBtn")?.addEventListener("click", async () => {
+      recMsg.className = "msg"; recMsg.textContent = "Синхронизация новинок…";
+      try {
+        const r = await api("/admin/api/recommendations/weekly/run", { method: "POST" });
+        await loadRecommendations();
+        const m = document.getElementById("recActionMsg");
+        if (m) {
+          m.className = "msg ok";
+          m.textContent = `Weekly releases: обработано пользователей ${r.users ?? 0}, треков ${r.tracks ?? 0}.`;
+        }
+      } catch (e) { recMsg.className = "msg err"; recMsg.textContent = e.message; }
+    });
   } catch (e) {
     root.innerHTML = `<p class="msg err">${esc(e.message)}</p>`;
   }
@@ -469,6 +667,13 @@ function renderSource(s) {
   if (s.playback) card.append(el("div", {class:"help", text:s.playback}));
   if (s.effectiveProxy) card.append(el("div", {class:"help", text:`Маршрут: ${s.effectiveProxy}`}));
   card.append(el("p", {class:"help", text:s.help || ""}));
+  if (Array.isArray(s.instructions) && s.instructions.length) {
+    const det = el("details", {class:"src-guide"}, [
+      el("summary", {text:`Инструкция по подключению (${s.instructions.length})`}),
+      el("ol", {}, s.instructions.map(step => el("li", {text: step}))),
+    ]);
+    card.append(det);
+  }
   if (s.profile && Object.keys(s.profile).length) {
     card.append(el("pre", {class:"token", text: JSON.stringify(s.profile, null, 2)}));
   }
@@ -480,10 +685,77 @@ function renderSource(s) {
     const inputs = {};
     const fields = [...(s.fields || []).map(f=>({f, required:true})), ...(s.optional_fields || []).map(f=>({f, required:false})), ...(s.alt_fields || []).map(f=>({f, required:false}))];
     for (const {f, required} of fields) {
-      const type = /password|token|arl|p$|remixnttpid/i.test(f) ? "password" : "text";
-      const input = el("input", {type, autocomplete:"off"});
-      inputs[f] = input;
-      form.append(el("label", {}, [document.createTextNode((s.field_help?.[f] || f) + (required ? "" : " (необязательно)")), input]));
+      let fieldNode;
+      if (f === "cookies") {
+        const input = el("textarea", {
+          class: "cookie-box",
+          rows: 3,
+          autocomplete: "off",
+          placeholder: "Вставьте cookies.txt, JSON (Cookie-Editor), Copy as cURL или загрузите файл",
+        });
+        inputs[f] = input;
+        const fileIn = el("input", {type:"file", accept:".txt,.json,text/plain,application/json"});
+        fileIn.addEventListener("change", async () => {
+          const file = fileIn.files?.[0];
+          if (!file) return;
+          try {
+            let text = (await file.text()).trim();
+            const isVkDomain = d => {
+              const host = String(d || "").replace(/^#httponly_/i, "").trim().replace(/^\.+/, "").toLowerCase();
+              return host === "vk.ru" || host.endsWith(".vk.ru") || host === "vk.com" || host.endsWith(".vk.com");
+            };
+            if (text.startsWith("[") || text.startsWith("{")) {
+              try {
+                const parsed = JSON.parse(text);
+                const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.cookies) ? parsed.cookies : null);
+                if (arr) {
+                  const vkOnly = arr.filter(x => x && typeof x === "object" && (!x.domain || isVkDomain(x.domain)));
+                  if (!vkOnly.length) {
+                    say("В JSON не найдено cookies от vk.ru / vk.com / login.vk.ru", false);
+                    return;
+                  }
+                  text = JSON.stringify(vkOnly);
+                }
+              } catch {}
+            } else {
+              const lines = text.split(/\r?\n/);
+              const looksNetscape = lines.some(l => /^\s*#\s*netscape/i.test(l) || /^\s*#HttpOnly_/i.test(l) || (l.match(/\t/g) || []).length >= 6);
+              if (looksNetscape) {
+                const vkLines = lines.filter(l => {
+                  const parts = l.trim().split("\t");
+                  return parts.length >= 7 && isVkDomain(parts[0]);
+                });
+                if (!vkLines.length) {
+                  say("В файле cookies.txt не найдено cookies от vk.ru / vk.com / login.vk.ru", false);
+                  return;
+                }
+                text = vkLines.join("\n");
+              }
+            }
+            input.value = text;
+            say(`Загружены VK cookies из ${file.name} (${text.length} симв.) — нажмите «Подключить»`);
+          } catch (e) {
+            say(`Не удалось прочитать файл: ${e.message || e}`, false);
+          } finally {
+            fileIn.value = "";
+          }
+        });
+        const pick = el("span", {class:"file-pick"}, [
+          el("button", {type:"button", class:"ghost", text:"Загрузить .txt / .json"}),
+          fileIn,
+        ]);
+        fieldNode = el("label", {}, [
+          document.createTextNode((s.field_help?.[f] || f) + (required ? "" : " (необязательно)")),
+          input,
+          el("div", {class:"row"}, [pick]),
+        ]);
+      } else {
+        const type = /password|token|arl|secret|key|cookies?|p$|remixnttpid/i.test(f) ? "password" : "text";
+        const input = el("input", {type, autocomplete:"off"});
+        inputs[f] = input;
+        fieldNode = el("label", {}, [document.createTextNode((s.field_help?.[f] || f) + (required ? "" : " (необязательно)")), input]);
+      }
+      form.append(fieldNode);
     }
     const btn = el("button", {type:"submit", text:"Подключить"});
     form.addEventListener("submit", async ev => {
@@ -501,11 +773,13 @@ function renderSource(s) {
   }
 
   const row = el("div", {class:"row"});
-  if (s.connected) {
+  if (s.connected || s.env_ready || s.auth === "env") {
     row.append(el("button", {class:"ghost", text:"Проверить", onclick: async () => {
       try { const r = await api(`/admin/api/sources/${s.name}/check`, {method:"POST"}); say(r.message || "ok", r.ok); if (r.ok) setTimeout(loadSources, 500); }
       catch (e) { say(e.message, false); }
     }}));
+  }
+  if (s.connected && s.auth !== "env") {
     row.append(el("button", {class:"ghost", text:"Отключить", onclick: async () => {
       try { await api(`/admin/api/sources/${s.name}`, {method:"DELETE"}); say("отключено"); setTimeout(loadSources, 400); }
       catch (e) { say(e.message, false); }
@@ -552,23 +826,82 @@ async function revokeInvite(id) {
 
 async function loadUsers() {
   const root = document.getElementById("users");
+  const msgEl = document.getElementById("usersMsg");
   root.innerHTML = `<p class="help">загрузка…</p>`;
   try {
     const data = await api("/admin/api/users");
-    const rows = data.items.map(u => `<tr>
-      <td>${esc(u.id)}</td><td>${esc(u.email || "")}</td><td>${esc(u.displayName || "")}</td>
-      <td><select onchange="setUserRole('${esc(u.id)}', this.value)">
+    const rows = data.items.map(u => `<tr data-uid="${esc(u.id)}">
+      <td>${esc(u.id)}</td>
+      <td><input type="email" class="uEmail" value="${esc(u.email || "")}" style="min-width:190px"></td>
+      <td><input type="text" class="uName" value="${esc(u.displayName || "")}" style="min-width:150px"></td>
+      <td><select class="uRole" onchange="setUserRole('${esc(u.id)}', this.value)">
         <option value="user" ${u.role === "user" ? "selected" : ""}>user</option>
         <option value="admin" ${u.role === "admin" ? "selected" : ""}>admin</option>
-      </select></td><td>${esc(u.createdAt || "")}</td>
+      </select></td>
+      <td class="qnum">${u.activeSessions ?? 0}</td>
+      <td class="dim">${fmtDate(u.createdAt)}</td>
+      <td>
+        <div class="row">
+          <button type="button" onclick="saveUserProfile('${esc(u.id)}', this)">Сохранить</button>
+          <button type="button" class="ghost" onclick="resetUserPassword('${esc(u.id)}')">Сбросить пароль</button>
+          <button type="button" class="ghost" onclick="revokeUserSessions('${esc(u.id)}')">Отозвать сессии</button>
+        </div>
+      </td>
     </tr>`).join("");
-    root.innerHTML = `<table><thead><tr><th>ID</th><th>Email</th><th>Имя</th><th>Роль</th><th>Создан</th></tr></thead><tbody>${rows}</tbody></table>`;
+    root.innerHTML = `<table><thead><tr><th>ID</th><th>Email</th><th>Имя</th><th>Роль</th><th>Сессии</th><th>Создан</th><th>Действия</th></tr></thead><tbody>${rows}</tbody></table>`;
   } catch (e) { root.innerHTML = `<p class="msg err">${esc(e.message)}</p>`; }
 }
 
+function sayUserMsg(text, ok = true) {
+  const m = document.getElementById("usersMsg");
+  if (!m) return;
+  m.className = "msg " + (ok ? "ok" : "err");
+  m.textContent = text;
+}
+
+async function saveUserProfile(id, btn) {
+  const row = btn.closest("tr");
+  const email = row.querySelector(".uEmail")?.value.trim() || "";
+  const displayName = row.querySelector(".uName")?.value.trim() || "";
+  const role = row.querySelector(".uRole")?.value || "user";
+  try {
+    await api(`/admin/api/users/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ email, displayName, role }),
+    });
+    sayUserMsg(`Пользователь #${id} обновлён.`);
+    await loadUsers();
+  } catch (e) { sayUserMsg(e.message, false); }
+}
+
 async function setUserRole(id, role) {
-  try { await api(`/admin/api/users/${id}`, {method:"PATCH", body:JSON.stringify({role})}); }
-  catch (e) { alert(e.message); await loadUsers(); }
+  try {
+    await api(`/admin/api/users/${id}`, {method:"PATCH", body:JSON.stringify({role})});
+    sayUserMsg(`Роль пользователя #${id} обновлена: ${role}.`);
+  } catch (e) { sayUserMsg(e.message, false); await loadUsers(); }
+}
+
+async function resetUserPassword(id) {
+  const pw = prompt("Новый пароль для пользователя (минимум 8 символов):\nВсе активные refresh-токены будут отозваны.");
+  if (pw === null) return;
+  if (pw.length < 8) { sayUserMsg("Пароль должен быть не короче 8 символов", false); return; }
+  try {
+    await api(`/admin/api/users/${id}/password`, {
+      method: "POST",
+      body: JSON.stringify({ newPassword: pw }),
+    });
+    sayUserMsg(`Пароль пользователя #${id} сброшен, сессии отозваны.`);
+    await loadUsers();
+  } catch (e) { sayUserMsg(e.message, false); }
+}
+
+async function revokeUserSessions(id) {
+  if (!confirm(`Отозвать все активные refresh-сессии пользователя #${id}?`)) return;
+  try {
+    const r = await api(`/admin/api/users/${id}/sessions/revoke`, { method: "POST" });
+    sayUserMsg(`Отозвано сессий: ${r.revoked ?? 0}.`);
+    await loadUsers();
+  } catch (e) { sayUserMsg(e.message, false); }
 }
 
 async function loadStatus() {
@@ -602,6 +935,10 @@ function qParams() {
   p.set("offset", Q.offset);
   p.set("sort", Q.sort);
   if (Q.query) p.set("q", Q.query);
+  if (Q.filter === "upgrade") p.set("canUpgrade", "true");
+  if (Q.filter === "corrupt") p.set("corrupt", "true");
+  if (Q.filter === "redownloadable") p.set("redownloadable", "true");
+  if (Q.filter === "duplicates") p.set("duplicates", "true");
   if (Q.filter === "low") p.set("maxBitrate", "191");
   if (Q.filter === "lossless") p.set("lossless", "true");
   if (Q.filter === "lossy") p.set("lossless", "false");
@@ -696,15 +1033,23 @@ function renderQualityTable(page) {
       ? `${esc(i.best.label)}${i.canUpgrade ? ` <span class="badge active">можно лучше</span>` : ""}`
       : `<span class="dim">нет источника</span>`;
     const permanent = !!i.permanent;
-    const actions = permanent
-      ? `<span class="badge">загруженный файл</span>`
-      : `<div class="row">
-           <button class="ghost" ${i.canUpgrade ? "" : "disabled"} onclick="qRedownloadOne('${esc(i.id)}')">Перекачать</button>
-           <button class="ghost" onclick="qDeleteOne('${esc(i.id)}')">Удалить</button>
-         </div>`;
+    const canRedownload = !permanent && !!(i.canUpgrade || i.hasRemote);
+    const dupeBadge = (i.localCount || 0) > 1
+      ? ` <span class="badge pending">дублей: ${i.localCount}</span>`
+      : "";
+    const jobBadge = i.job
+      ? ` <span class="badge ${i.job.status === "failed" ? "error" : "pending"}" title="${esc(i.job.error || i.job.status)}">загрузка: ${esc(i.job.status)}</span>`
+      : "";
+    const permBadge = permanent ? `<span class="badge">загруженный файл</span> ` : "";
+    const actions = `<div class="row">
+      ${permBadge}
+      ${!permanent ? `<button class="ghost" ${canRedownload ? "" : "disabled"} onclick="qRedownloadOne('${esc(i.id)}')">Перекачать</button>` : ""}
+      <button class="ghost" onclick="qReplaceOne('${esc(i.id)}')">Заменить файл</button>
+      ${!permanent ? `<button class="ghost" onclick="qDeleteOne('${esc(i.id)}')">Удалить</button>` : ""}
+    </div>`;
     return `<tr>
       <td><input class="qCheck" type="checkbox" data-id="${esc(i.id)}" ${permanent ? "disabled" : ""}></td>
-      <td><b>${esc(i.title)}</b><div class="dim">${esc((i.artists || []).join(", "))}</div></td>
+      <td><b>${esc(i.title)}</b>${dupeBadge}${jobBadge}<div class="dim">${esc((i.artists || []).join(", "))}</div></td>
       <td>${fmtQuality(i.quality)}</td>
       <td>${best}</td>
       <td class="qnum">${i.plays}</td>
@@ -817,8 +1162,22 @@ async function qBulkRedownload(ids) {
       method: "POST",
       body: JSON.stringify({ trackIds: ids.map(Number) }),
     });
-    const skipped = (res.skipped || []).length;
-    alert(`Поставлено в очередь: ${res.queued}. Пропущено: ${skipped}.`);
+    const skippedList = res.skipped || [];
+    const cleaned = res.cleanedDuplicates || 0;
+    const reasonMap = {
+      permanent_upload: "защищённый загруженный файл",
+      no_source: "нет доступного внешнего источника",
+    };
+    const skipDetails = skippedList.slice(0, 5)
+      .map(s => `• #${s.trackId}: ${reasonMap[s.reason] || s.reason}`)
+      .join("\n");
+    const parts = [
+      `Поставлено в очередь: ${res.queued}.`,
+      cleaned ? `Удалено битых дублей: ${cleaned}.` : "",
+      `Пропущено: ${skippedList.length}.`,
+      skipDetails ? `\nПричины:\n${skipDetails}` : "",
+    ].filter(Boolean);
+    alert(parts.join(" "));
     await loadQuality();
   } catch (e) { alert(e.message); }
 }
@@ -839,6 +1198,12 @@ async function qBulkDelete(ids) {
 
 function qRedownloadOne(id) { qBulkRedownload([id]); }
 function qDeleteOne(id) { qBulkDelete([id]); }
+function qReplaceOne(id) {
+  uploadTrackReplacement(`/admin/api/quality/tracks/${id}/replace`, null, () => loadQuality());
+}
+
+document.getElementById("cStatus")?.addEventListener("change", loadCensorship);
+document.getElementById("cRefresh")?.addEventListener("click", loadCensorship);
 
 document.getElementById("qApply").addEventListener("click", () => {
   Q.query = document.getElementById("qSearch").value.trim();

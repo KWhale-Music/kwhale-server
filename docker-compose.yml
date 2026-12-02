@@ -1,3 +1,5 @@
+name: kwhale
+
 services:
   postgres:
     image: pgvector/pgvector:pg16
@@ -17,6 +19,7 @@ services:
     restart: unless-stopped
 
   api:
+    image: kwhale-server:latest
     build:
       context: ./server
       args:
@@ -66,19 +69,27 @@ services:
       EVENTS_RETENTION_DAYS: ${EVENTS_RETENTION_DAYS:-180}
     volumes:
       - ./data/music:/data/music
+      - ./data/app-releases:/data/app-releases
     networks:
       - default
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/v1/health')\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
     mem_limit: 2g
     pids_limit: 512
     restart: unless-stopped
 
   indexer:
+    image: kwhale-server:latest
     build:
       context: ./server
       args:
         PIP_PROXY: ${PIP_PROXY:-}
     depends_on:
-      postgres:
+      api:
         condition: service_healthy
     env_file:
       - .env
@@ -97,6 +108,7 @@ services:
     restart: unless-stopped
 
   downloader:
+    image: kwhale-server:latest
     build:
       context: ./server
       args:

@@ -234,3 +234,18 @@ async def test_dash_fetch_concat_preserves_order_with_out_of_order_delays(tmp_pa
     out = tmp_path / "joined.bin"
     await dash.fetch_concat(FakeSegClient(), list(delays.keys()), out, concurrency=4)
     assert out.read_bytes() == b"[0][1][2][3][4][5]"
+
+
+def test_openapi_schema_has_no_duplicate_operation_id_warnings():
+    import warnings
+
+    from app.main import app
+
+    app.openapi_schema = None
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        schema = app.openapi()
+
+    assert "/v1/tracks/{trackId}/stream" in schema["paths"]
+    dups = [str(w.message) for w in caught if "Duplicate Operation ID" in str(w.message)]
+    assert dups == []

@@ -201,7 +201,7 @@ async def _canonical_meta(sources: list[TrackMeta]) -> TrackMeta | None:
     from dataclasses import replace
 
     from ..v1.priority import metadata_order
-    from .normalize import flatten_artist_names, split_artists_strict
+    from .normalize import flatten_artist_names, is_unambiguous_collab, split_artists_strict
 
     order = await metadata_order()
     rank = {name: idx for idx, name in enumerate(order)}
@@ -221,16 +221,15 @@ async def _canonical_meta(sources: list[TrackMeta]) -> TrackMeta | None:
     album = best.album or next((s.album for s in sources if s.album), "")
     artists = list(best.artists or [])
     # Prefer the richest properly-split collaborator array across sources
-    best_flat = flatten_artist_names(artists)
+    single_unambiguous = len(artists) == 1 and is_unambiguous_collab(artists[0])
     split_candidates = [
         list(s.artists or [])
         for s in sources
-        if len(s.artists or []) >= 2
-        or (len(best.artists or []) == 1 and len(split_artists_strict(best.artists[0])) > 1)
+        if len(s.artists or []) >= 2 or single_unambiguous
     ]
     if split_candidates:
         richest = max(split_candidates, key=lambda lst: len(flatten_artist_names(lst)))
-        if len(richest) > len(artists) or (len(artists) == 1 and len(best_flat) > 1):
+        if len(richest) > len(artists) or single_unambiguous:
             artists = [p for a in richest for p in (split_artists_strict(a) or [a]) if p]
     explicit = True if any(s.explicit is True for s in sources) else best.explicit
     return replace(
@@ -927,8 +926,10 @@ async def _cached_section(name: str, conn, query: str, limit: int, kind: str, fn
             "title": m.title,
             "artist_name": getattr(m, "artist_name", ""),
             "year": getattr(m, "year", None),
+            "release_date": getattr(m, "release_date", None),
             "cover_url": m.cover_url,
             "track_count": getattr(m, "track_count", None),
+            "album_type": getattr(m, "album_type", None),
             "genre": getattr(m, "genre", None),
             "raw": {},
         }

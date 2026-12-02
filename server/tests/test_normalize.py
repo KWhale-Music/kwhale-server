@@ -105,3 +105,36 @@ def test_derive_album_type_title_marker():
     assert derive_album_type("Something (EP)", 12) == "ep"
     assert derive_album_type("Album — EP", 12) == "ep"
     assert derive_album_type("Not A Single Thing", 12) == "album"
+
+
+def test_split_artists_x_and_edge_protections():
+    from app.services.normalize import split_artists_strict, split_connector_artists
+
+    # Real multi-artist 'x' / '×' / 'х' collabs split cleanly
+    assert split_artists_strict("Twitterboy X Pyrokinesis") == ["Twitterboy", "Pyrokinesis"]
+    assert split_artists_strict("егор натс х pyrokinesis") == ["егор натс", "pyrokinesis"]
+    assert split_artists_strict("aikko × INSPACE × КАТАНА") == ["aikko", "INSPACE", "КАТАНА"]
+    assert split_artists_strict("DK x Стас Ай Как Просто") == ["DK", "Стас Ай Как Просто"]
+
+    # Trailing/leading/hyphen/run-together/spaced-letter X and known groups stay whole
+    for intact in (
+        "MONSTA X",
+        "Lil Nas X",
+        "TOMORROW X TOGETHER",
+        "V $ X V PRiNCE",
+        "Asper X Studio",
+        "X-Raided",
+        "XXXTENTACION",
+        "The xx",
+        "B O X B O X",
+        "t h o m a x 99",
+        "М а с к а р а д   Р а з б и т ы х   Л и ц",
+        "Tyler, The Creator",
+    ):
+        assert len(split_artists_strict(intact)) == 1, intact
+        assert len(split_connector_artists(intact)) == 1, intact
+
+    # '&' stays whole at connector level unless corroborated, whereas commas without epithets split
+    assert split_connector_artists("Simon & Garfunkel") == ["Simon & Garfunkel"]
+    assert split_connector_artists("Чиж & Co") == ["Чиж & Co"]
+    assert split_connector_artists("Jamzes, SNAIDEK") == ["Jamzes", "SNAIDEK"]

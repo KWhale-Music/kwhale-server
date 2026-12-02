@@ -100,3 +100,23 @@ async def test_yo_and_plain_e_fold_identically():
     )
     assert row["eq"] is True
     assert row["eq_latin"] is True
+
+
+@pytest.mark.asyncio
+async def test_artist_tokens_and_matches_for_x_collabs():
+    row = await db.fetch_one(
+        """
+        SELECT artist_tokens('Twitterboy X Pyrokinesis') AS toks_lat,
+               artist_tokens('егор натс х pyrokinesis') AS toks_cyr,
+               artist_matches('Twitterboy X Pyrokinesis', 'pyrokinesis') AS match_pyro,
+               artist_matches('Twitterboy X Pyrokinesis', 'Twitterboy') AS match_tw,
+               artist_tokens('MONSTA X') AS toks_monsta,
+               artist_tokens('B O X B O X') AS toks_spaced
+        """
+    )
+    assert "twitterboy" in row["toks_lat"] and "pyrokinesis" in row["toks_lat"]
+    assert "pyrokinesis" in row["toks_cyr"]
+    assert row["match_pyro"] is True
+    assert row["match_tw"] is True
+    assert row["toks_monsta"] == ["monstax"]
+    assert row["toks_spaced"] == ["boxbox"]

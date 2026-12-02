@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Request, Response
 
-from .. import db
 from ..auth import (
     LoginRequest,
     LogoutRequest,
     RefreshRequest,
     RegisterRequest,
+    change_user_password,
     check_login_throttle,
     clear_login_failures,
     current_user,
@@ -19,9 +19,10 @@ from ..auth import (
     record_login_failure,
     refresh_session,
     register,
+    update_user_profile,
 )
 from ..errors import ProblemError
-from .schemas import AuthResponse, User, UserUpdate
+from .schemas import AuthResponse, PasswordChangeRequest, User, UserUpdate
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 me_router = APIRouter(prefix="/me", tags=["me"])
@@ -63,13 +64,23 @@ async def get_me(user: dict = Depends(current_user)) -> User:
 
 @me_router.patch("", response_model=User)
 async def patch_me(body: UserUpdate, user: dict = Depends(current_user)) -> User:
-    if body.display_name is not None:
-        name = body.display_name.strip()
-        if not name:
-            raise ProblemError(400, "validation_failed", "displayName must not be empty")
-        await db.execute(
-            "UPDATE users SET display_name = :n WHERE id = :i",
-            {"n": name, "i": user["id"]},
-        )
-        user = {**user, "display_name": name}
-    return User(**public_user(user))
+    if body.display_name is None and body.email is None:
+        return User(**public_user(user))
+    updated = await update_user_profile(
+        int(user["id"]),
+        display_name=body.display_name,
+        email=body.email,
+    )
+    return User(**public_user(updated))
+
+
+@me_router.put("/password", status_code=204)
+async def change_my_password(
+    body: PasswordChangeRequest, user: dict = Depends(current_user)
+) -> Response:
+    await change_user_password(
+        int(user["id"]),
+        body.new_password,
+        revoke_refresh_tokens=False,
+    )
+    return Response(status_code=204)

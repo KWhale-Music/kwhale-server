@@ -237,6 +237,37 @@ async def finalize(
     return target
 
 
+async def replace_track_file(
+    track_id: int,
+    tmp_path: Path,
+    mime: str,
+    *,
+    quarantine_reason: str = "censorship",
+    permanent: bool = True,
+) -> dict[str, object]:
+    """Verify an admin-uploaded audio file, finalize it for track_id, and quarantine old copies."""
+    from . import quality, stream_service
+
+    info = await quality.verify_file(tmp_path)
+    stream_service.invalidate_cached_stream(track_id)
+    target = await finalize(track_id, tmp_path, mime, permanent=permanent)
+    moved = await quality.quarantine_old_copies(
+        track_id,
+        target,
+        include_permanent=True,
+        subdir=quarantine_reason,
+        prefix=quarantine_reason,
+    )
+    return {
+        "filePath": str(target),
+        "codec": info.codec,
+        "bitrateKbps": info.bitrate_kbps,
+        "lossless": info.lossless,
+        "durationSec": info.duration_sec,
+        "quarantined": moved["moved"],
+    }
+
+
 async def _lazy_track_number(track_id: int) -> int | None:
     """ICM-only: fetch album track list once per album (24h cache)."""
     src = await db.fetch_one(

@@ -138,3 +138,42 @@ async def test_ensure_entities_links_every_participant():
     await db.execute("DELETE FROM track_artists WHERE track_id = :t", {"t": tid})
     await db.execute("DELETE FROM artists WHERE name IN ('Alpha', 'Beta')")
     await db.execute("DELETE FROM tracks WHERE id = :t", {"t": tid})
+
+
+@pytest.mark.asyncio
+async def test_split_x_collab_without_both_existing_and_updates_track_artists_array():
+    shell = await _mk_artist("Twitterboy X Pyrokinesis")
+    existing_pyro = await _mk_artist("Pyrokinesis")
+    t = await db.execute_returning(
+        "INSERT INTO tracks (title, artists, album, duration_sec, last_seen_at) "
+        "VALUES ('Show Legend', ARRAY['Twitterboy X Pyrokinesis'], '', 180, NOW()) RETURNING id"
+    )
+    tid = t[0]["id"]
+    await db.execute(
+        "INSERT INTO track_artists (track_id, artist_id) VALUES (:t, :s)",
+        {"t": tid, "s": shell},
+    )
+
+    try:
+        # Even without 'Twitterboy' in artists, safe 'x' collab resolves to both parts
+        assert await resolve_artist_names(["Twitterboy X Pyrokinesis"]) == ["Twitterboy", "Pyrokinesis"]
+        assert await resolve_artist_names(["TOMORROW X TOGETHER"]) == ["TOMORROW X TOGETHER"]
+        assert await resolve_artist_names(["V $ X V PRiNCE"]) == ["V $ X V PRiNCE"]
+
+        res = await split_collab_artists()
+        assert res["split"] >= 1
+        assert res["tracksUpdated"] >= 1
+        assert await db.fetch_one("SELECT id FROM artists WHERE id = :i", {"i": shell}) is None
+
+        tr = await db.fetch_one("SELECT artists FROM tracks WHERE id = :t", {"t": tid})
+        assert tr is not None and tr["artists"] == ["Twitterboy", "Pyrokinesis"]
+        links = await db.fetch_all(
+            "SELECT ar.name FROM track_artists ta JOIN artists ar ON ar.id = ta.artist_id WHERE ta.track_id = :t",
+            {"t": tid},
+        )
+        assert {x["name"] for x in links} == {"Twitterboy", "Pyrokinesis"}
+        assert existing_pyro is not None
+    finally:
+        await db.execute("DELETE FROM track_artists WHERE track_id = :t", {"t": tid})
+        await db.execute("DELETE FROM tracks WHERE id = :t", {"t": tid})
+        await db.execute("DELETE FROM artists WHERE name IN ('Twitterboy', 'Pyrokinesis', 'Twitterboy X Pyrokinesis')")

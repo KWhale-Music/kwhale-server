@@ -61,7 +61,7 @@ _RMX_WORD_RE = re.compile(r"\brmx\b", re.IGNORECASE)
 # artist separators: "A feat. B", "A & B", "A, B", "A vs B", "A x B"
 # Require non-empty tokens on both sides of "x" so "MONSTA X" / "Lil Nas X" never split.
 _ARTIST_SPLIT_RE = re.compile(
-    r"(?:\s*(?:,|&|\bvs\b\.?|\bfeaturing\b|\bfeat\b\.?|\bft\b\.?|\bпри\s+уч\.?|\bпри\s+участии\b)\s*|(?<=\S)\s+[x×х]\s+(?=\S))",
+    r"(?:\s*(?:,|&|\bvs\b\.?|\bfeaturing\b|\bfeat\b\.?|\bft\b\.?|\bпри\s+уч\.?|\bпри\s+участии\b)\s*|(?<=\S{2})\s+[x×х]\s+(?=\S{2}))",
     re.IGNORECASE,
 )
 _QUOTE_CHARS = "\"'“”‘’«»"
@@ -184,14 +184,50 @@ def split_artists(text: str) -> list[str]:
     return out
 
 
-# Entity-level splitting: only unambiguous collab separators. The bare "x" is
-# deliberately absent — it is part of real band names ("MONSTA X", "AC/DC"
-# semantics), and cutting it would materialise a wrong artist row. The loose
-# `split_artists` above stays for dedup keys only, where a false cut is cheap.
-_ARTIST_SPLIT_STRICT_RE = re.compile(
-    r"\s*(?:,|&|\bvs\b\.?|\bfeaturing\b|\bfeat\b\.?|\bft\b\.?|\bпри\s+уч\.?|\bпри\s+участии\b)\s*",
+# Entity-level splitting: unambiguous collab separators + safe `A x B` collabs.
+# Requiring >=2 non-whitespace chars on both sides (`(?<=\S{2})\s+[x×х]\s+(?=\S{2})`)
+# protects edge X names ("MONSTA X", "Lil Nas X", "Asper X"), hyphens ("X-Raided"),
+# run-together letters ("XXXTENTACION"), and spaced-letter stylings ("B O X B O X",
+# "t h o m a x 99", "М а с к а р а д   Р а з б и т ы х   Л и ц", "V $ X V PRiNCE").
+_X_COLLAB_SEP_RE = re.compile(r"(?<=\S{2})\s+[x×х]\s+(?=\S{2})", re.IGNORECASE)
+_HAS_FEAT_MARKER_RE = re.compile(
+    r"(?:\b(?:feat|ft|featuring)\b\.?|\bпри\s+уч\.?|\bпри\s+участии\b)",
     re.IGNORECASE,
 )
+_COMMA_EPITHET_RE = re.compile(
+    r"^[^,]+,\s*(?:the|jr\.?|sr\.?|co\.?|inc\.?|llc|esq\.?)\b",
+    re.IGNORECASE,
+)
+_ARTIST_SPLIT_STRICT_RE = re.compile(
+    r"(?:\s*(?:,|&|\bvs\b\.?|\bfeaturing\b|\bfeat\b\.?|\bft\b\.?|\bпри\s+уч\.?|\bпри\s+участии\b)\s*|(?<=\S{2})\s+[x×х]\s+(?=\S{2}))",
+    re.IGNORECASE,
+)
+
+# Normalized compact keys (lowercase, alnum only after homoglyph folding) of real bands/
+# projects whose names intentionally contain separators ("TOMORROW X TOGETHER", "Tyler, The Creator").
+_NO_SPLIT_ARTIST_KEYS = frozenset({
+    "tomorrowxtogether",
+    "hunterxhunter",
+    "spxfamily",
+    "spyxfamily",
+    "asperxstudio",
+    "icexfire",
+    "vxvprince",
+    "monstax",
+    "lilnasx",
+    "tylerthecreator",
+    "simongarfunkel",
+    "earthwindfire",
+    "crosbystillsnash",
+    "emersonlakepalmer",
+    "bloodsweattears",
+    "hallandoates",
+    "hallocates",
+    "heavenhell",
+    "tomjame",
+    "чижco",
+    "theчижco",
+})
 
 # Noise tags appended by SoundCloud/YT artist profiles that should not split identity
 _ARTIST_PROFILE_NOISE_RE = re.compile(
@@ -210,11 +246,49 @@ _NON_TITLE_DASH_RIGHT_RE = re.compile(
 )
 
 
+def _protected_key(text: str) -> str:
+    folded = _fold_homoglyphs(normalize_text(text or "")).lower()
+    return re.sub(r"[^\w]", "", folded)
+
+
+def is_protected_compound_artist(text: str | None) -> bool:
+    """True when text is a known single band/alias containing collab-like separators."""
+    key = _protected_key(text or "")
+    return bool(key and key in _NO_SPLIT_ARTIST_KEYS)
+
+
+def is_unambiguous_collab(text: str | None, parts: list[str] | None = None) -> bool:
+    """True when a single artist string is unequivocally multiple collaborators."""
+    raw = normalize_text(text or "")
+    if not raw or is_protected_compound_artist(raw):
+        return False
+    split_parts = parts if parts is not None else split_artists_strict(raw)
+    if len(split_parts) <= 1:
+        return False
+    if _HAS_FEAT_MARKER_RE.search(raw) or _X_COLLAB_SEP_RE.search(raw):
+        return True
+    if "," in raw and "&" not in raw and not _COMMA_EPITHET_RE.match(raw) and len(split_parts) >= 3:
+        return True
+    return False
+
+
+def can_split_comma_collab(text: str | None, parts: list[str], existing_count: int) -> bool:
+    """True when a comma-separated artist list has evidence and is not an epithet/band name."""
+    raw = normalize_text(text or "")
+    if not raw or "," not in raw or "&" in raw:
+        return False
+    if is_protected_compound_artist(raw) or _COMMA_EPITHET_RE.match(raw):
+        return False
+    return len(parts) >= 3 or existing_count >= 1
+
+
 def split_artists_strict(text: str) -> list[str]:
-    """"A feat. B & C" -> ["A","B","C"]; "MONSTA X" stays whole."""
+    """"A feat. B & C" -> ["A","B","C"]; "MONSTA X" / "TOMORROW X TOGETHER" stay whole."""
     text = normalize_text(text)
     if not text:
         return []
+    if is_protected_compound_artist(text):
+        return [text]
     parts = [normalize_text(p) for p in _ARTIST_SPLIT_STRICT_RE.split(text)]
     out: list[str] = []
     for p in parts:
@@ -223,13 +297,31 @@ def split_artists_strict(text: str) -> list[str]:
     return out
 
 
+def split_connector_artists(text: str | None) -> list[str]:
+    """Safe connector-level split for strings carrying multiple collabs in one field.
+
+    Splits feat./ft., safe `A x B` collabs, and comma-separated lists without '&' or
+    stage epithets (', The ...'), while preserving known bands and `&` duos whole.
+    """
+    raw = normalize_text(text or "")
+    if not raw:
+        return []
+    parts = split_artists_strict(raw)
+    if len(parts) <= 1:
+        return [raw]
+    if is_unambiguous_collab(raw, parts):
+        return parts
+    if "," in raw and "&" not in raw and not _COMMA_EPITHET_RE.match(raw):
+        if all(len(p) >= 2 for p in parts):
+            return parts
+    return [raw]
+
+
 def flatten_artist_names(artists: list[str] | None, *, loose: bool = False) -> list[str]:
     """Collab strings inside the array get split too.
 
     Sources disagree on packing: one sends ["Тимати,MOT,ЕГОР КРИД"], another
     ["Тимати","MOT","ЕГОР КРИД"]. Both must yield the same participant list.
-    When `loose=True` (dedup comparison only, never entity creation), also
-    splits "A x B" collabs cleanly.
     """
     splitter = split_artists if loose else split_artists_strict
     out: list[str] = []

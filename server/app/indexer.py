@@ -34,10 +34,14 @@ from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any
 
-import essentia.standard as es
 import httpx
 import mutagen
 import numpy as np
+
+try:
+    import essentia.standard as es
+except ModuleNotFoundError:  # CI / API-only installs omit the optional [indexer] extra
+    es = None
 
 from . import db
 from .config import settings
@@ -83,6 +87,10 @@ class FeaturesNotReady(RuntimeError):
     """The DSP row the audio backend builds on has not landed yet (retry later)."""
 
 
+class EmbeddingsUnavailable(RuntimeError):
+    """Text embeddings sidecar is temporarily unreachable or disabled."""
+
+
 def _clamp01(value: float) -> float:
     return max(0.0, min(1.0, float(value)))
 
@@ -122,63 +130,82 @@ def _extract_embedded_lyrics(path: str) -> str | None:
     return None
 
 
-def _load_audio(path: str):
-    """Load audio with Essentia, falling back to an ffmpeg-decoded WAV."""
-    try:
-        return es.AudioLoader(filename=path)()
-    except Exception as direct_exc:  # noqa: BLE001 — fall back for any decode error
-        ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg:
-            raise AudioDecodeError(
-                f"AudioLoader failed ({direct_exc}); ffmpeg is not installed"
-            ) from direct_exc
+# Native Essentia AudioLoader (bundled libavcodec) segfaults on certain .opus streams;
+# decode them via ffmpeg to WAV upfront so the worker process never aborts.
+_FFMPEG_FIRST_EXTS = frozenset({".opus"})
 
-        fd, wav_path = tempfile.mkstemp(prefix="kwhale-dsp-", suffix=".wav")
-        os.close(fd)
+
+def _require_essentia():
+    if es is None:
+        raise AudioDecodeError("essentia is not installed (install .[indexer] extra)")
+    return es
+
+
+def _load_audio_via_ffmpeg(path: str, cause: Exception | None = None):
+    es_mod = _require_essentia()
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        detail = f" ({cause})" if cause else ""
+        raise AudioDecodeError(f"AudioLoader failed{detail}; ffmpeg is not installed") from cause
+
+    fd, wav_path = tempfile.mkstemp(prefix="kwhale-dsp-", suffix=".wav")
+    os.close(fd)
+    try:
+        proc = subprocess.run(  # noqa: S603 — fixed argv, path is a local file
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                path,
+                "-vn",
+                "-ac",
+                "2",
+                "-ar",
+                str(SAMPLE_RATE),
+                "-f",
+                "wav",
+                wav_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=FFMPEG_TIMEOUT_SEC,
+            check=False,
+        )
+        if proc.returncode != 0 or os.path.getsize(wav_path) == 0:
+            tail = (proc.stderr or "").strip().splitlines()
+            reason = tail[-1][:200] if tail else "unknown ffmpeg error"
+            raise CorruptAudio(f"ffmpeg decode failed: {reason}") from cause
         try:
-            proc = subprocess.run(  # noqa: S603 — fixed argv, path is a local file
-                [
-                    ffmpeg,
-                    "-v",
-                    "error",
-                    "-y",
-                    "-i",
-                    path,
-                    "-vn",
-                    "-ac",
-                    "2",
-                    "-ar",
-                    str(SAMPLE_RATE),
-                    "-f",
-                    "wav",
-                    wav_path,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=FFMPEG_TIMEOUT_SEC,
-                check=False,
-            )
-            if proc.returncode != 0 or os.path.getsize(wav_path) == 0:
-                tail = (proc.stderr or "").strip().splitlines()
-                reason = tail[-1][:200] if tail else "unknown ffmpeg error"
-                raise CorruptAudio(f"ffmpeg decode failed: {reason}") from direct_exc
-            try:
-                return es.AudioLoader(filename=wav_path)()
-            except Exception as wav_exc:  # noqa: BLE001
-                raise AudioDecodeError(
-                    f"AudioLoader failed after ffmpeg transcode: {wav_exc}"
-                ) from wav_exc
-        except subprocess.TimeoutExpired as exc:
-            raise CorruptAudio("ffmpeg decode timed out") from exc
-        finally:
-            try:
-                os.unlink(wav_path)
-            except OSError:
-                pass
+            return es_mod.AudioLoader(filename=wav_path)()
+        except Exception as wav_exc:  # noqa: BLE001
+            raise AudioDecodeError(
+                f"AudioLoader failed after ffmpeg transcode: {wav_exc}"
+            ) from wav_exc
+    except subprocess.TimeoutExpired as exc:
+        raise CorruptAudio("ffmpeg decode timed out") from exc
+    finally:
+        try:
+            os.unlink(wav_path)
+        except OSError:
+            pass
+
+
+def _load_audio(path: str):
+    """Load audio with Essentia, transcoding .opus or failing inputs via ffmpeg WAV."""
+    es_mod = _require_essentia()
+    if Path(path).suffix.lower() in _FFMPEG_FIRST_EXTS and shutil.which("ffmpeg"):
+        return _load_audio_via_ffmpeg(path)
+    try:
+        return es_mod.AudioLoader(filename=path)()
+    except Exception as direct_exc:  # noqa: BLE001 — fall back for any decode error
+        return _load_audio_via_ffmpeg(path, cause=direct_exc)
 
 
 def extract_dsp(path: str) -> dict[str, Any]:
     """Extract comprehensive C++ Essentia DSP features + embedded lyrics."""
+    _require_essentia()
     loaded = _load_audio(path)
     stereo = np.asarray(loaded[0], dtype=np.float32)
     sample_rate = float(loaded[1])
@@ -469,6 +496,13 @@ async def enqueue_tags() -> int:
 
 async def enqueue_text() -> int:
     """Queue Giga text embeddings (`giga-v2-rich`) for local tracks lacking them."""
+    if not settings.giga_embeddings_url:
+        return 0
+    await db.execute(
+        "UPDATE index_jobs SET status = 'pending', last_error = NULL "
+        "WHERE kind = 'text' AND model_version = :v AND status = 'failed' AND attempts < 5",
+        {"v": TEXT_MODEL_VERSION},
+    )
     rows = await db.execute_returning(
         """
         INSERT INTO index_jobs (track_id, kind, model_version)
@@ -663,13 +697,18 @@ async def _text_input(track_id: int) -> str | None:
 
 
 async def embed_text(text: str) -> list[float]:
-    async with httpx.AsyncClient(timeout=settings.giga_embeddings_timeout) as client:
-        response = await client.post(
-            settings.giga_embeddings_url,
-            json={"input": [text]},
-        )
-        response.raise_for_status()
-        data = response.json()
+    url = (settings.giga_embeddings_url or "").strip()
+    if not url:
+        raise EmbeddingsUnavailable("GIGA_EMBEDDINGS_URL is empty")
+    try:
+        async with httpx.AsyncClient(timeout=settings.giga_embeddings_timeout) as client:
+            response = await client.post(url, json={"input": [text]})
+            if response.status_code in (502, 503, 504):
+                raise EmbeddingsUnavailable(f"embeddings HTTP {response.status_code}")
+            response.raise_for_status()
+            data = response.json()
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
+        raise EmbeddingsUnavailable(str(exc)) from exc
     return list(data["data"][0]["embedding"])
 
 
@@ -890,10 +929,14 @@ async def mark(
 
 
 async def drain(limit: int = 0, kinds: tuple[str, ...] = ("dsp", "text")) -> int:
+    if kinds == ("text",) and not (settings.giga_embeddings_url or "").strip():
+        return 0
     processed = 0
     dsp_done = 0
+    defer_text = False
 
     async def _one(job: dict) -> tuple[bool, str | None]:
+        nonlocal defer_text
         kind = job.get("kind")
         try:
             await process(job)
@@ -909,6 +952,10 @@ async def drain(limit: int = 0, kinds: tuple[str, ...] = ("dsp", "text")) -> int
         except DspWorkerCrash as exc:
             log.error("index job %s: DSP worker crash: %s", job["id"], exc)
             await mark(job["id"], "failed", f"dsp_crash: {exc}"[:500], terminal=True)
+        except EmbeddingsUnavailable as exc:
+            log.warning("text embeddings unavailable, deferring job %s: %s", job["id"], exc)
+            await mark(job["id"], "pending", str(exc)[:500])
+            defer_text = True
         except Exception as exc:  # noqa: BLE001
             log.exception("index job %s failed", job["id"])
             await mark(job["id"], "failed", str(exc)[:500])
@@ -940,7 +987,7 @@ async def drain(limit: int = 0, kinds: tuple[str, ...] = ("dsp", "text")) -> int
                     dsp_done += 1
                     if dsp_done % 200 == 0:
                         await rec_features.recompute_corpus_stats()
-        if limit and processed >= limit:
+        if defer_text or (limit and processed >= limit):
             if dsp_done > 0:
                 await rec_features.recompute_corpus_stats()
             return processed

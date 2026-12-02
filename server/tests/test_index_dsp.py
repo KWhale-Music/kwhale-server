@@ -69,6 +69,29 @@ def test_ffmpeg_failure_is_reported_as_corrupt(tmp_path, monkeypatch):
         indexer._load_audio(str(src))
 
 
+def test_opus_transcodes_via_ffmpeg_before_audioloader(tmp_path, monkeypatch):
+    src = tmp_path / "track.opus"
+    src.write_bytes(b"OggS-fake-opus")
+
+    class _NoDirectOpusLoader:
+        def __init__(self, filename: str):
+            if not filename.endswith(".wav"):
+                raise AssertionError(f"direct AudioLoader must not be called on {filename}")
+
+        def __call__(self):
+            return np.zeros((16, 2), dtype=np.float32), 44100.0
+
+    monkeypatch.setattr(indexer.es, "AudioLoader", _NoDirectOpusLoader)
+    calls = _fake_ffmpeg(monkeypatch)
+
+    samples, rate = indexer._load_audio(str(src))
+
+    assert rate == 44100.0
+    assert samples.shape == (16, 2)
+    assert len(calls) == 1
+    assert calls[0][-1].endswith(".wav")
+
+
 @pytest.fixture(autouse=True)
 async def _schema():
     await db.apply_schema()

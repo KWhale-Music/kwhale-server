@@ -387,6 +387,32 @@ async def sync_artist(artist_id: int) -> None:
         )
         for meta in albums or []:
             await upsert_album(meta, artist_id=artist_id)
+
+        # Yandex/VK discographies often omit exact release_date; enrich from ICM/Deezer
+        # sources on the same artist so weekly release filtering has accurate dates.
+        if not albums or any(getattr(m, "release_date", None) is None for m in albums):
+            date_sources = await db.fetch_all(
+                """
+                SELECT connector, external_id FROM artist_sources
+                WHERE artist_id = :i AND available
+                  AND connector IN ('icm', 'deezer')
+                  AND connector != :c
+                  AND external_id NOT LIKE 'album:%'
+                  AND external_id NOT LIKE 'track:%'
+                ORDER BY connector = 'icm' DESC
+                """,
+                {"i": artist_id, "c": src["connector"]},
+            )
+            for ds in date_sources:
+                dconn = get_connector(ds["connector"])
+                if dconn is None:
+                    continue
+                extra_albums = await _best_effort(
+                    dconn.artist_all_albums(ds["external_id"], 100), [], 20.0
+                )
+                for meta in extra_albums or []:
+                    await upsert_album(meta, artist_id=artist_id)
+
         tracks = await _best_effort(
             connector.artist_all_tracks(src["external_id"], 1000), [], 30.0
         )
@@ -398,7 +424,9 @@ async def sync_artist(artist_id: int) -> None:
         liked = await db.fetch_one(
             "SELECT 1 FROM favorite_artists WHERE artist_id = :i LIMIT 1", {"i": artist_id}
         )
-        expires_sql = "NULL" if liked else f"NOW() + INTERVAL '{int(settings.artist_sync_ttl_days)} days'"
+        # Keep liked artists on a 7-day refresh cadence so weekly releases see new drops.
+        ttl_days = min(7, int(settings.artist_sync_ttl_days)) if liked else int(settings.artist_sync_ttl_days)
+        expires_sql = f"NOW() + INTERVAL '{max(1, ttl_days)} days'"
         await db.execute(
             f"""
             UPDATE artist_sync_state
@@ -412,11 +440,11 @@ async def sync_artist(artist_id: int) -> None:
         clear_detail_cache()
         _latest_cache.pop(artist_id, None)
         log.info(
-            "artist %s synced: %s albums, %s tracks (expires %s)",
+            "artist %s synced: %s albums, %s tracks (expires %sd)",
             artist_id,
             len(album_ids),
             len(all_track_ids),
-            "never" if liked else f"{settings.artist_sync_ttl_days}d",
+            max(1, ttl_days),
         )
     except Exception as exc:  # noqa: BLE001
         log.exception("artist %s sync failed", artist_id)

@@ -7,6 +7,7 @@ import base64
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import time
 from collections import OrderedDict, defaultdict
@@ -434,7 +435,18 @@ async def revoke_invite(invite_id: int) -> bool:
 
 async def list_users() -> list[dict[str, Any]]:
     rows = await db.fetch_all(
-        "SELECT * FROM users ORDER BY id"
+        """
+        SELECT u.*,
+               (
+                   SELECT COUNT(*)
+                   FROM refresh_tokens rt
+                   WHERE rt.user_id = u.id
+                     AND rt.revoked_at IS NULL
+                     AND rt.expires_at > NOW()
+               ) AS active_sessions
+        FROM users u
+        ORDER BY u.id
+        """
     )
     return [
         {
@@ -442,22 +454,120 @@ async def list_users() -> list[dict[str, Any]]:
             "email": r.get("email"),
             "displayName": r.get("display_name") or r.get("username"),
             "role": r.get("role") or "user",
+            "activeSessions": int(r.get("active_sessions") or 0),
             "createdAt": r["created_at"].isoformat() if r.get("created_at") else None,
         }
         for r in rows
     ]
 
 
-async def set_role(user_id: int, role: str) -> bool:
-    if role not in ("user", "admin"):
-        raise ProblemError(400, "validation_failed", "role must be user or admin")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def normalize_valid_email(raw: str) -> str:
+    """Validate and normalize email to lowercased stripped form."""
+    email = raw.strip().lower()
+    if len(email) < 3 or len(email) > 320 or not _EMAIL_RE.match(email):
+        raise ProblemError(400, "validation_failed", "Invalid email address")
+    return email
+
+
+async def update_user_profile(
+    user_id: int,
+    *,
+    display_name: str | None = None,
+    email: str | None = None,
+    role: str | None = None,
+) -> dict[str, Any]:
+    """Update a user's displayName, email, and/or role with uniqueness & last-admin guards."""
+    current = await db.fetch_one("SELECT * FROM users WHERE id = :i", {"i": user_id})
+    if current is None:
+        raise ProblemError(404, "not_found", "User not found")
+
+    sets: list[str] = []
+    params: dict[str, Any] = {"i": user_id}
+
+    if display_name is not None:
+        clean_name = display_name.strip()
+        if not clean_name or len(clean_name) > 80:
+            raise ProblemError(400, "validation_failed", "displayName must be 1..80 characters")
+        sets.append("display_name = :d")
+        params["d"] = clean_name
+
+    if email is not None:
+        clean_email = normalize_valid_email(email)
+        conflict = await db.fetch_one(
+            "SELECT id FROM users WHERE lower(email) = lower(:e) AND id <> :i LIMIT 1",
+            {"e": clean_email, "i": user_id},
+        )
+        if conflict is not None:
+            raise ProblemError(409, "conflict", "Email is already registered")
+        sets.append("email = :e")
+        params["e"] = clean_email
+
+    if role is not None:
+        if role not in ("user", "admin"):
+            raise ProblemError(400, "validation_failed", "role must be user or admin")
+        if role == "user" and (current.get("role") or "user") == "admin":
+            admins = await db.fetch_one("SELECT COUNT(*) AS n FROM users WHERE role = 'admin'")
+            if admins and int(admins["n"]) <= 1:
+                raise ProblemError(409, "conflict", "Cannot demote the last admin")
+        sets.append("role = :r")
+        params["r"] = role
+
+    if not sets:
+        return dict(current)
+
+    rows = await db.execute_returning(
+        f"UPDATE users SET {', '.join(sets)} WHERE id = :i RETURNING *",
+        params,
+    )
+    clear_user_cache(user_id)
+    return dict(rows[0])
+
+
+async def change_user_password(
+    user_id: int,
+    new_password: str,
+    *,
+    revoke_refresh_tokens: bool = False,
+) -> None:
+    """Update password hash; optionally revoke all refresh tokens for this user."""
+    if len(new_password) < 8 or len(new_password) > 128:
+        raise ProblemError(400, "validation_failed", "Password must be 8..128 characters")
+    rows = await db.execute_returning(
+        "UPDATE users SET password_hash = :p WHERE id = :i RETURNING id",
+        {"p": hash_password(new_password), "i": user_id},
+    )
+    if not rows:
+        raise ProblemError(404, "not_found", "User not found")
+    clear_user_cache(user_id)
+    if revoke_refresh_tokens:
+        await db.execute(
+            "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE user_id = :i",
+            {"i": user_id},
+        )
+
+
+async def revoke_user_sessions(user_id: int) -> int:
+    """Revoke every active refresh token owned by user_id."""
     row = await db.fetch_one("SELECT id FROM users WHERE id = :i", {"i": user_id})
     if row is None:
-        return False
-    if role == "user":
-        admins = await db.fetch_one("SELECT COUNT(*) AS n FROM users WHERE role = 'admin'")
-        current = await db.fetch_one("SELECT role FROM users WHERE id = :i", {"i": user_id})
-        if current and current["role"] == "admin" and admins and admins["n"] <= 1:
-            raise ProblemError(409, "conflict", "Cannot demote the last admin")
-    await db.execute("UPDATE users SET role = :r WHERE id = :i", {"r": role, "i": user_id})
+        raise ProblemError(404, "not_found", "User not found")
+    rows = await db.execute_returning(
+        "UPDATE refresh_tokens SET revoked_at = NOW() "
+        "WHERE user_id = :i AND revoked_at IS NULL RETURNING id",
+        {"i": user_id},
+    )
+    clear_user_cache(user_id)
+    return len(rows)
+
+
+async def set_role(user_id: int, role: str) -> bool:
+    try:
+        await update_user_profile(user_id, role=role)
+    except ProblemError as e:
+        if e.status == 404:
+            return False
+        raise
     return True

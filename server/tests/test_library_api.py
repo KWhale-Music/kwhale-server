@@ -392,3 +392,114 @@ async def test_artist_latest_release_and_sync_status(client, auth_headers, offli
         assert isinstance(status.json()["artistId"], str)
     finally:
         await _cleanup_entities(track_id, artist_id, album_id)
+
+
+@pytest.mark.asyncio
+async def test_library_tracks_reorder_preserves_unlisted_tail(client, auth_headers):
+    rows = await db.execute_returning(
+        """
+        INSERT INTO tracks (title, artists, album, duration_sec, last_seen_at)
+        VALUES ('Reorder One', ARRAY['Artist R'], 'Alb', 180, NOW()),
+               ('Reorder Two', ARRAY['Artist R'], 'Alb', 181, NOW()),
+               ('Reorder Three', ARRAY['Artist R'], 'Alb', 182, NOW())
+        RETURNING id
+        """
+    )
+    tids = [int(r["id"]) for r in rows]
+    try:
+        for tid in tids:
+            r = await client.put(f"/v1/tracks/{tid}/like", headers=auth_headers)
+            assert r.status_code in (200, 204)
+
+        res = await client.put(
+            "/v1/library/tracks/order",
+            headers=auth_headers,
+            json={"trackIds": [str(tids[1]), str(tids[0]), "99999999"]},
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["matched"] == 2
+        assert body["total"] >= 3
+
+        listed = await client.get("/v1/library/tracks?limit=50&sort=default", headers=auth_headers)
+        assert listed.status_code == 200
+        got_ids = [int(item["id"]) for item in listed.json()["items"] if int(item["id"]) in tids]
+        assert got_ids == [tids[1], tids[0], tids[2]]
+    finally:
+        for tid in tids:
+            await db.execute("DELETE FROM favorites WHERE track_id = :t", {"t": tid})
+            await db.execute("DELETE FROM tracks WHERE id = :t", {"t": tid})
+
+
+@pytest.mark.asyncio
+async def test_library_revision_tracks_and_collections_independently(client, auth_headers):
+    track_id, artist_id, album_id = await _entities("RevCheck")
+    extra = await db.execute_returning(
+        "INSERT INTO tracks (title, artists, album, duration_sec, last_seen_at) "
+        "VALUES ('RevCheck Two', ARRAY['Artist Rev'], 'Alb Rev', 190, NOW()) RETURNING id"
+    )
+    track2_id = int(extra[0]["id"])
+    playlist_id: str | None = None
+    try:
+        r0 = await client.get("/v1/library/revision", headers=auth_headers)
+        assert r0.status_code == 200, r0.text
+        rev0 = r0.json()
+        assert {"revision", "tracksRevision", "collectionsRevision", "totalTracks", "playlistCount", "albumCount"} <= set(rev0)
+
+        # Stable when nothing changed
+        r0_again = await client.get("/v1/library/revision", headers=auth_headers)
+        assert r0_again.json() == rev0
+
+        # Like a track -> tracksRevision changes, collectionsRevision stays identical
+        await client.put(f"/v1/tracks/{track_id}/like", headers=auth_headers)
+        await client.put(f"/v1/tracks/{track2_id}/like", headers=auth_headers)
+        rev1 = (await client.get("/v1/library/revision", headers=auth_headers)).json()
+        assert rev1["tracksRevision"] != rev0["tracksRevision"]
+        assert rev1["collectionsRevision"] == rev0["collectionsRevision"]
+        assert rev1["totalTracks"] == rev0["totalTracks"] + 2
+
+        # Reorder tracks -> tracksRevision changes even though totalTracks is unchanged
+        await client.put(
+            "/v1/library/tracks/order",
+            headers=auth_headers,
+            json={"trackIds": [str(track_id), str(track2_id)]},
+        )
+        rev2 = (await client.get("/v1/library/revision", headers=auth_headers)).json()
+        assert rev2["tracksRevision"] != rev1["tracksRevision"]
+        assert rev2["totalTracks"] == rev1["totalTracks"]
+        assert rev2["collectionsRevision"] == rev1["collectionsRevision"]
+
+        # Create playlist & add track -> collectionsRevision changes, tracksRevision stays identical
+        pl = await client.post(
+            "/v1/playlists",
+            headers=auth_headers,
+            json={"title": "Rev Playlist", "visibility": "private"},
+        )
+        assert pl.status_code == 201
+        playlist_id = pl.json()["id"]
+        rev3 = (await client.get("/v1/library/revision", headers=auth_headers)).json()
+        assert rev3["tracksRevision"] == rev2["tracksRevision"]
+        assert rev3["collectionsRevision"] != rev2["collectionsRevision"]
+
+        await client.post(
+            f"/v1/playlists/{playlist_id}/tracks",
+            headers=auth_headers,
+            json={"trackIds": [str(track_id)]},
+        )
+        rev4 = (await client.get("/v1/library/revision", headers=auth_headers)).json()
+        assert rev4["tracksRevision"] == rev2["tracksRevision"]
+        assert rev4["collectionsRevision"] != rev3["collectionsRevision"]
+
+        # Album like -> collectionsRevision changes, tracksRevision untouched
+        await client.put(f"/v1/albums/{album_id}/like", headers=auth_headers)
+        rev5 = (await client.get("/v1/library/revision", headers=auth_headers)).json()
+        assert rev5["tracksRevision"] == rev2["tracksRevision"]
+        assert rev5["collectionsRevision"] != rev4["collectionsRevision"]
+    finally:
+        if playlist_id:
+            await client.delete(f"/v1/playlists/{playlist_id}", headers=auth_headers)
+        await db.execute("DELETE FROM favorite_albums WHERE album_id = :a", {"a": album_id})
+        await db.execute("DELETE FROM favorites WHERE track_id = ANY(:ids)", {"ids": [track_id, track2_id]})
+        await db.execute("DELETE FROM tracks WHERE id = ANY(:ids)", {"ids": [track_id, track2_id]})
+        await db.execute("DELETE FROM albums WHERE id = :a", {"a": album_id})
+        await db.execute("DELETE FROM artists WHERE id = :a", {"a": artist_id})

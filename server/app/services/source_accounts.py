@@ -38,7 +38,13 @@ SOURCE_SPECS: dict[str, dict[str, Any]] = {
         "optional_fields": ["partner_key"],
         "field_help": {"partner_key": "ICM_PARTNER_KEY (оставьте пустым, если задан в .env)"},
         "env_keys": ["ICM_PARTNER_KEY"],
+        "playback": "MP3 320 / AAC; метаданные, альбомы и точные даты релиза",
         "help": "partner-ключ ICM из админки или .env (ICM_PARTNER_KEY)",
+        "instructions": [
+            "Если ICM_PARTNER_KEY уже задан в server/.env — оставьте поле пустым и нажмите «Подключить» или «Проверить».",
+            "Либо введите partner key от вашего API-шлюза Apple Music (byicloud.online) для хранения в БД.",
+            "Keepalive продлевает сессию автоматически (статус — во вкладке «Статус»).",
+        ],
     },
     "yandex": {
         "label": "Яндекс Музыка",
@@ -48,20 +54,36 @@ SOURCE_SPECS: dict[str, dict[str, Any]] = {
         "env_keys": ["YANDEX_MUSIC_TOKEN"],
         "playback": "FLAC / MP3 320 с подпиской Плюс",
         "help": "OAuth-токен из админки или .env (YANDEX_MUSIC_TOKEN)",
+        "instructions": [
+            "Войдите в music.yandex.ru в браузере (с активным Яндекс Плюсом для FLAC/320).",
+            "Откройте DevTools → Network → любой запрос к api.music.yandex.net и скопируйте токен вида y0_... из «Authorization: OAuth ...».",
+            "Вставьте токен сюда либо задайте YANDEX_MUSIC_TOKEN в .env. Для РФ оставьте маршрут yandex=direct.",
+        ],
     },
     "soundcloud": {
         "label": "SoundCloud",
         "auth": "env",
         "env_keys": ["SOUNDCLOUD_CLIENT_ID"],
         "optional": True,
+        "playback": "стримы Go+/обычные (MP3/Opus/AAC) + yt-dlp fallback",
         "help": "работает автоматически (авто-скрапинг client_id + yt-dlp fallback)",
+        "instructions": [
+            "Учётная запись не требуется — сервер сам добывает client_id из JS-бандлов soundcloud.com.",
+            "Если в РФ soundcloud.com недоступен напрямую — включите прокси (defaultProxy или soundcloud=socks5h://singbox:2080).",
+            "Опционально можно закрепить SOUNDCLOUD_CLIENT_ID в .env.",
+        ],
     },
     "ytmusic": {
         "label": "YouTube Music",
         "auth": "env",
         "env_keys": [],
         "optional": True,
+        "playback": "поиск InnerTube + поток через yt-dlp (M4A/Opus)",
         "help": "поиск InnerTube + поток через yt-dlp, ключи не нужны",
+        "instructions": [
+            "Логин и ключи не требуются: поиск идёт через InnerTube WEB_REMIX, аудио — через yt-dlp.",
+            "Для стабильной загрузки без блокировок оставьте маршрут ytmusic через VPN-прокси.",
+        ],
     },
     "deezer": {
         "label": "Deezer",
@@ -70,6 +92,11 @@ SOURCE_SPECS: dict[str, dict[str, Any]] = {
         "field_help": {"arl": "cookie arl с deezer.com (DevTools → Application → Cookies)"},
         "playback": "MP3 320 — бесплатно; FLAC — подписка Hi-Fi",
         "help": "вставьте cookie arl — остальное сервер получит сам",
+        "instructions": [
+            "Откройте deezer.com (при необходимости под VPN) и войдите в аккаунт.",
+            "DevTools (F12) → Application/Storage → Cookies → https://www.deezer.com.",
+            "Скопируйте длинную hex-строку cookie «arl» и вставьте сюда (для РФ включите прокси deezer=socks5h://singbox:2080).",
+        ],
     },
     "zvuk": {
         "label": "Звук (SberZvuk)",
@@ -83,17 +110,27 @@ SOURCE_SPECS: dict[str, dict[str, Any]] = {
         },
         "playback": "каталог по подписке; поиск доступен всем",
         "help": "логин email/пароль или вставьте токен",
+        "instructions": [
+            "Вариант 1: введите email и пароль от zvuk.com — сервер получит токен автоматически.",
+            "Вариант 2 (вход через Сбер ID / телефон): войдите на zvuk.com, в DevTools → Network/Cookies скопируйте заголовок «x-auth-token» (32 символа) в поле token.",
+        ],
     },
     "vk": {
         "label": "ВКонтакте",
-        "auth": "cookie",
-        "fields": ["p", "remixnttpid"],
+        "auth": "token",
+        "optional_fields": ["token", "cookies"],
         "field_help": {
-            "p": "cookie p с login.vk.ru",
-            "remixnttpid": "cookie remixnttpid с vk.ru",
+            "token": "access_token (vk1.a..., URL с #access_token=... или JSON ответа web_token)",
+            "cookies": "JSON из Cookie-Editor, файл cookies.txt, Copy as cURL или строка cookie",
         },
         "playback": "поиск и стрим по доступным аудиозаписям",
-        "help": "войдите в VK в браузере и скопируйте две cookie",
+        "help": "загрузите JSON из Cookie-Editor (или cookies.txt / access_token)",
+        "instructions": [
+            "Самый простой способ (~1 год без продлений): откройте https://vk.ru/audio (войдя в аккаунт), в расширении Cookie-Editor нажмите Export → Export as JSON и вставьте JSON в поле cookies (или сохраните в файл и выберите через «Загрузить .txt / .json»). Поле token оставьте пустым — сервер сам возьмёт httpOnly-куки remixnsid и remixsid (отсекая посторонние домены) и будет искать/стримить через веб-сессию vk.ru.",
+            "Также поддерживается расширение Get cookies.txt LOCALLY («Export All Cookies» → загрузка cookies.txt через кнопку ниже).",
+            "Через DevTools (если нужен именно API token / web_token): откройте https://vk.ru/audio в окне Инкогнито → F12 → Network → фильтр «web_token» → скопируйте data.access_token в token (~24 ч) или ПКМ → Copy → Copy as cURL (bash) в cookies (автообновление каждые 6 часов).",
+            "Обычное копирование заголовка cookie из запросов к api.vk.ru не содержит httpOnly-куку remixnsid (она видна только для vk.ru и в экспортах Cookie-Editor / cookies.txt).",
+        ],
     },
     "qobuz": {
         "label": "Qobuz",
@@ -107,6 +144,11 @@ SOURCE_SPECS: dict[str, dict[str, Any]] = {
         },
         "playback": "стриминг — только с подпиской (иначе каталог и поиск)",
         "help": "без подписки доступны поиск и метаданные (ISRC)",
+        "instructions": [
+            "Войдите в play.qobuz.com под поддерживаемой страной.",
+            "DevTools → Network → любой запрос /api.json/0.2/ → Request Headers → скопируйте «x-user-auth-token».",
+            "Поля app_id и app_secret оставьте пустыми — сервер достанет их из bundle.js сам.",
+        ],
     },
     "tidal": {
         "label": "Tidal",
@@ -119,6 +161,11 @@ SOURCE_SPECS: dict[str, dict[str, Any]] = {
         },
         "playback": "стриминг — только Premium (иначе каталог и поиск)",
         "help": "без Premium доступны поиск и метаданные (ISRC)",
+        "instructions": [
+            "Получите OAuth2 refresh_token через tidal-dl / tiddl / PKCE-сессию auth.tidal.com.",
+            "Укажите 2-буквенный ISO-код страны аккаунта в license_country (например US, GB, DE, TR).",
+            "В РФ задайте прокси (tidal=socks5h://singbox:2080).",
+        ],
     },
 }
 
@@ -325,7 +372,8 @@ async def admin_view() -> list[dict[str, Any]]:
                 "field_help": spec.get("field_help") or {},
                 "help": spec.get("help", ""),
                 "playback": spec.get("playback", ""),
-                "connected": has_db_payload or env_ready,
+                "instructions": spec.get("instructions") or [],
+                "connected": has_db_payload or env_ready or is_avail,
                 "enabled": bool(acc.enabled) if acc else True,
                 "status": status,
                 "profile": acc.profile if acc else {},

@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import logging
+import uuid
+from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query, Request, Response
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
+from pydantic import BaseModel, Field
 
 from ..auth import (
+    change_user_password,
     create_invite,
     list_invites,
     list_users,
     require_admin,
     revoke_invite,
-    set_role,
+    revoke_user_sessions,
+    update_user_profile,
 )
 from ..errors import ProblemError
-from ..services import quality
+from ..services import library, manual, quality, stream_service
 from ..services import source_accounts as accounts
 from ..services.rec import analytics as rec_analytics
 from ..services.source_accounts import SOURCE_SPECS
@@ -39,8 +43,14 @@ class InviteRequest(BaseModel):
     days: int = 7
 
 
-class RoleRequest(BaseModel):
-    role: Literal["user", "admin"]
+class AdminUserUpdateRequest(BaseModel):
+    role: Literal["user", "admin"] | None = None
+    email: str | None = None
+    displayName: str | None = None
+
+
+class AdminPasswordResetRequest(BaseModel):
+    newPassword: str = Field(min_length=8, max_length=128)
 
 
 class PriorityRequest(BaseModel):
@@ -115,9 +125,10 @@ async def connect_source(
     required = list(spec.get("fields") or [])
     alt = list(spec.get("alt_fields") or [])
     opt = list(spec.get("optional_fields") or [])
+    env_keys = list(spec.get("env_keys") or [])
     if required and not any(f in fields for f in required) and not (alt and any(f in fields for f in alt)):
         raise ProblemError(422, "validation_failed", f"missing fields: {'/'.join(required)}")
-    if not required and opt and not any(f in fields for f in opt):
+    if not required and opt and not fields and not env_keys:
         raise ProblemError(422, "validation_failed", f"missing fields: {'/'.join(opt)}")
 
     from ..connectors import get_connector
@@ -125,7 +136,10 @@ async def connect_source(
     conn = get_connector(name)
     if conn is None or not hasattr(conn, "connect"):
         raise ProblemError(501, "not_implemented", f"connector {name} has no connect flow")
-    state = await conn.connect(fields)
+    if not fields and env_keys:
+        state = await conn.check_account()
+    else:
+        state = await conn.connect(fields)
     if not state.ok:
         raise ProblemError(422, "validation_failed", state.message or "connect failed")
     payload = {**fields, **state.payload_updates}
@@ -139,9 +153,15 @@ async def check_source(name: str, admin: dict = Depends(require_admin)) -> dict[
     from ..connectors import get_connector
 
     conn = get_connector(name)
-    if conn is None or not hasattr(conn, "check_account"):
-        raise ProblemError(501, "not_implemented", f"connector {name} has no account check")
-    state = await conn.check_account()
+    if conn is None:
+        raise ProblemError(404, "not_found", f"unknown source {name}")
+    try:
+        state = await conn.check_account()
+    except NotImplementedError:
+        avail = await conn.is_available()
+        status = accounts.S_CONNECTED if avail else "disconnected"
+        msg = "работает без учётной записи" if avail else "источник не настроен"
+        return {"ok": avail, "status": status, "profile": {}, "message": msg}
     if state.payload_updates:
         await accounts.update_payload(name, state.payload_updates)
     await accounts.set_profile(name, profile=state.profile, status=state.status)
@@ -231,12 +251,38 @@ async def users(admin: dict = Depends(require_admin)) -> dict[str, Any]:
 
 
 @router.patch("/users/{user_id}")
-async def update_user_role(
-    user_id: int, body: RoleRequest, admin: dict = Depends(require_admin)
+async def update_user(
+    user_id: int, body: AdminUserUpdateRequest, admin: dict = Depends(require_admin)
 ) -> dict[str, Any]:
-    if not await set_role(user_id, body.role):
-        raise ProblemError(404, "not_found", "User not found")
-    return {"ok": True, "id": str(user_id), "role": body.role}
+    updated = await update_user_profile(
+        user_id,
+        display_name=body.displayName,
+        email=body.email,
+        role=body.role,
+    )
+    return {
+        "ok": True,
+        "id": str(updated["id"]),
+        "email": updated.get("email"),
+        "displayName": updated.get("display_name") or updated.get("username"),
+        "role": updated.get("role") or "user",
+    }
+
+
+@router.post("/users/{user_id}/password")
+async def reset_user_password(
+    user_id: int, body: AdminPasswordResetRequest, admin: dict = Depends(require_admin)
+) -> dict[str, Any]:
+    await change_user_password(user_id, body.newPassword, revoke_refresh_tokens=True)
+    return {"ok": True, "id": str(user_id), "sessionsRevoked": True}
+
+
+@router.post("/users/{user_id}/sessions/revoke")
+async def revoke_sessions_endpoint(
+    user_id: int, admin: dict = Depends(require_admin)
+) -> dict[str, Any]:
+    revoked = await revoke_user_sessions(user_id)
+    return {"ok": True, "id": str(user_id), "revoked": revoked}
 
 
 @router.get("/status")
@@ -273,6 +319,10 @@ async def quality_tracks(
     q: str | None = Query(None, max_length=200),
     played: bool | None = Query(None),
     downloaded: bool | None = Query(None),
+    canUpgrade: bool | None = Query(None),
+    corrupt: bool | None = Query(None),
+    redownloadable: bool | None = Query(None),
+    duplicates: bool | None = Query(None),
     sort: str = Query("worst"),
     admin: dict = Depends(require_admin),
 ) -> dict[str, Any]:
@@ -288,6 +338,10 @@ async def quality_tracks(
         query=q,
         played=played,
         downloaded=downloaded,
+        can_upgrade=canUpgrade,
+        corrupt=corrupt,
+        redownloadable=redownloadable,
+        duplicates=duplicates,
         sort=sort,
     )
 
@@ -330,6 +384,69 @@ async def quality_delete(
     return await quality.delete_local(_quality_ids(body))
 
 
+_MAX_REPLACE_UPLOAD = 300 * 1024 * 1024
+
+
+async def _replace_uploaded_track_audio(
+    track_id: int,
+    file: UploadFile,
+    *,
+    quarantine_reason: str,
+) -> dict[str, Any]:
+    if not file.filename:
+        raise ProblemError(400, "validation_failed", "filename is required")
+    suffix = Path(file.filename).suffix.lower()
+    if suffix not in manual._AUDIO_EXTS:
+        raise ProblemError(400, "validation_failed", f"unsupported audio type: {suffix or 'none'}")
+
+    dest_dir = library.staging_dir() / quarantine_reason / uuid.uuid4().hex[:12]
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"replace{suffix}"
+    total = 0
+    try:
+        with dest.open("wb") as handle:
+            while chunk := await file.read(1024 * 1024):
+                total += len(chunk)
+                if total > _MAX_REPLACE_UPLOAD:
+                    raise ProblemError(413, "upload_too_large", "file is larger than 300 MB")
+                handle.write(chunk)
+        mime = stream_service.mime_for_path(dest)
+        return await library.replace_track_file(
+            track_id, dest, mime, quarantine_reason=quarantine_reason, permanent=True
+        )
+    except ProblemError:
+        dest.unlink(missing_ok=True)
+        raise
+    except ValueError as exc:
+        dest.unlink(missing_ok=True)
+        raise ProblemError(422, "validation_failed", str(exc)) from exc
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    finally:
+        try:
+            dest_dir.rmdir()
+        except OSError:
+            pass
+
+
+@router.post("/quality/tracks/{track_id}/replace")
+async def quality_replace_track(
+    track_id: int,
+    file: UploadFile = File(...),
+    admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    from .. import db
+
+    track = await db.fetch_one("SELECT id FROM tracks WHERE id = :i", {"i": track_id})
+    if not track:
+        raise ProblemError(404, "not_found", "track not found")
+    replaced = await _replace_uploaded_track_audio(
+        track_id, file, quarantine_reason="quality"
+    )
+    return {"ok": True, "trackId": str(track_id), **replaced}
+
+
 # ── Recommendations ────────────────────────────────────────────────────────
 
 
@@ -338,6 +455,26 @@ async def recommendations_overview(
     admin: dict = Depends(require_admin),
 ) -> dict[str, Any]:
     return await rec_analytics.overview()
+
+
+@router.post("/recommendations/refresh")
+async def recommendations_refresh(
+    admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    from ..services.rec.stats import refresh_stats
+
+    await refresh_stats()
+    return {"ok": True, "overview": await rec_analytics.overview()}
+
+
+@router.post("/recommendations/weekly/run")
+async def recommendations_weekly_run(
+    admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    from ..services import weekly_releases
+
+    result = await weekly_releases.run(force=True)
+    return {"ok": True, **result}
 
 
 # ── Censorship review ──────────────────────────────────────────────────────
@@ -354,33 +491,43 @@ async def list_censorship_reports(
     rows = await db.fetch_all(
         """
         SELECT cr.id, cr.track_id, cr.reason, cr.comment, cr.position_ms,
-               cr.status, cr.created_at, u.username,
-               t.title, t.artists
+               cr.status, cr.created_at, u.username, u.display_name, u.email,
+               t.title, t.artists, t.album,
+               EXISTS (
+                   SELECT 1 FROM track_sources s
+                   WHERE s.track_id = t.id AND s.connector = 'local' AND s.available
+               ) AS has_local
         FROM censorship_reports cr
         JOIN users u ON u.id = cr.user_id
         JOIN tracks t ON t.id = cr.track_id
         WHERE (:s = 'all' OR cr.status = :s)
-        ORDER BY cr.created_at DESC
+        ORDER BY (cr.status = 'pending') DESC, cr.created_at DESC
         LIMIT 200
         """,
         {"s": status},
     )
+    pending_row = await db.fetch_one(
+        "SELECT COUNT(*) AS n FROM censorship_reports WHERE status = 'pending'"
+    )
     return {
+        "pendingCount": int((pending_row or {}).get("n") or 0),
         "items": [
             {
                 "id": r["id"],
                 "trackId": r["track_id"],
                 "title": r["title"],
-                "artists": r["artists"],
+                "artists": list(r.get("artists") or []),
+                "album": r.get("album"),
+                "hasLocal": bool(r.get("has_local")),
                 "reason": r["reason"],
                 "comment": r["comment"],
                 "positionMs": r["position_ms"],
                 "status": r["status"],
-                "user": r["username"],
+                "user": r.get("display_name") or r.get("email") or r["username"],
                 "createdAt": r["created_at"].isoformat() if r.get("created_at") else None,
             }
             for r in rows
-        ]
+        ],
     }
 
 
@@ -400,12 +547,51 @@ async def resolve_censorship_report(
     new_status = body.status if body.status in allowed else "resolved"
     rows = await db.execute_returning(
         "UPDATE censorship_reports SET status = :s, updated_at = NOW() "
-        "WHERE id = :i RETURNING id, status",
+        "WHERE id = :i RETURNING id, track_id, status",
         {"s": new_status, "i": report_id},
     )
     if not rows:
         raise ProblemError(404, "not_found", "report not found")
-    return {"id": rows[0]["id"], "status": rows[0]["status"]}
+    return {
+        "id": rows[0]["id"],
+        "trackId": rows[0]["track_id"],
+        "status": rows[0]["status"],
+    }
+
+
+@router.post("/censorship/{report_id}/replace")
+async def replace_censored_track(
+    report_id: int,
+    file: UploadFile = File(...),
+    admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    from .. import db
+
+    report = await db.fetch_one(
+        "SELECT id, track_id FROM censorship_reports WHERE id = :i",
+        {"i": report_id},
+    )
+    if not report:
+        raise ProblemError(404, "not_found", "report not found")
+    track_id = int(report["track_id"])
+    replaced = await _replace_uploaded_track_audio(
+        track_id, file, quarantine_reason="censorship"
+    )
+    await db.execute(
+        """
+        UPDATE censorship_reports
+        SET status = 'resolved', updated_at = NOW()
+        WHERE track_id = :t AND status = 'pending'
+        """,
+        {"t": track_id},
+    )
+    return {
+        "ok": True,
+        "id": report_id,
+        "trackId": track_id,
+        "status": "resolved",
+        **replaced,
+    }
 
 
 async def _service_status(name: str) -> dict[str, Any] | None:

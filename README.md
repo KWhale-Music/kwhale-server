@@ -127,8 +127,9 @@ server/app/
 
 ## Status
 
-Beta — used daily by the author against a real library (3,000+ local tracks / 47k+ catalogue entries).
-The API is stable; migrations in `schema.sql` will keep evolving.
+Beta — used daily in production against a live multi-user library; API `/v1` routes
+and edge-cache contracts are verified by OpenAPI drift and regression tests. Migrations
+in `schema.sql` evolve additively.
 
 ## License
 

@@ -79,3 +79,59 @@ async def test_catalog_upsert_enqueues_text():
         {"t": ids[0]},
     )
     assert [r["kind"] for r in rows] == ["text"]
+
+
+@pytest.mark.asyncio
+async def test_text_job_defers_without_failing_when_embeddings_unreachable(monkeypatch):
+    from dataclasses import replace
+
+    import httpx
+
+    from app import indexer
+
+    tid = await _track("Deferred Embedding")
+    await db.execute(
+        "INSERT INTO track_sources (track_id, connector, external_id, file_path) "
+        "VALUES (:t, 'local', 'ext-defer', '/tmp/nonexistent.mp3')",
+        {"t": tid},
+    )
+    await db.execute(
+        "INSERT INTO index_jobs (track_id, kind, model_version, status, attempts, last_error) "
+        "VALUES (:t, 'text', :v, 'failed', 1, 'old ConnectError')",
+        {"t": tid, "v": MODEL_VERSIONS["text"]},
+    )
+    monkeypatch.setattr(
+        indexer,
+        "settings",
+        replace(indexer.settings, giga_embeddings_url="http://127.0.0.1:9/v1/embeddings"),
+    )
+
+    requeued = await indexer.enqueue_text()
+    assert requeued == 0  # already exists, only status reset from failed(attempts=1) -> pending
+
+    class _DownClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return None
+
+        async def post(self, *a, **kw):
+            raise httpx.ConnectError("Name or service not known")
+
+    monkeypatch.setattr(indexer.httpx, "AsyncClient", _DownClient)
+
+    done = await indexer.drain(kinds=("text",), limit=5)
+    assert done == 0
+
+    row = await db.fetch_one(
+        "SELECT status, attempts, last_error FROM index_jobs WHERE track_id = :t AND kind = 'text'",
+        {"t": tid},
+    )
+    assert row is not None
+    assert row["status"] == "pending"
+    assert row["attempts"] == 1  # untouched by defer (not incremented to 2)
+    assert "Name or service not known" in (row["last_error"] or "")

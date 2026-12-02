@@ -219,3 +219,27 @@ async def test_artist_norm_functions_work_with_empty_search_path():
             await conn.execute(text("SELECT artists_norm FROM tmp_norm_restore_check"))
         ).scalar_one()
         assert gen == "temhыипpиhц"
+
+
+@pytest.mark.asyncio
+async def test_apply_schema_creates_fk_cascade_indexes():
+    expected = {
+        "artist_sources_artist",
+        "album_sources_album",
+        "favorite_albums_album",
+        "favorite_artists_artist",
+        "playlist_tracks_track",
+        "dislikes_track",
+        "censorship_reports_track",
+        "track_enrichment_proposals_track",
+    }
+    for idx in expected:
+        await db.execute(f"DROP INDEX IF EXISTS {idx}")
+
+    await db.apply_schema()
+
+    rows = await db.fetch_all(
+        "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = ANY(:names)",
+        {"names": sorted(expected)},
+    )
+    assert {r["indexname"] for r in rows} == expected

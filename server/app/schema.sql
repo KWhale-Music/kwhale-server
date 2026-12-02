@@ -20,17 +20,22 @@ LANGUAGE sql STABLE PARALLEL SAFE AS $$
         'ABEKMHOPCTYXIJSabekmhopctyxijseE')), 'йЙ', 'иИ'), '[^\w]', '', 'g'))
 $$;
 
--- Artist strings from SoundCloud/ICM sometimes contain "A & B" in one field.
+-- Artist strings from SoundCloud/ICM sometimes contain "A & B" or "A x B" in one field.
 -- Matching against either the whole string or one of its tokens keeps tracks
--- findable without rewriting group names such as "MONSTA X" or "AC/DC".
+-- findable without rewriting group names such as "MONSTA X", "AC/DC", or spaced letters.
 CREATE OR REPLACE FUNCTION artist_tokens(text) RETURNS text[]
 LANGUAGE sql STABLE PARALLEL SAFE AS $$
     SELECT array_remove(
         ARRAY(
             SELECT public.artist_norm(part)
             FROM regexp_split_to_table(
-                $1,
-                '\s*(?:,|&|\bvs\b\.?|\bfeaturing\b|\bfeat\b\.?|\bft\b\.?)\s*',
+                regexp_replace(
+                    regexp_replace($1, '(\S{2})\s+[x×х]\s+(?=\S{2})', E'\\1\x1f', 'gi'),
+                    '(\S{2})\s+[x×х]\s+(?=\S{2})',
+                    E'\\1\x1f',
+                    'gi'
+                ),
+                E'\x1f|\\s*(?:,|&|\\bvs\\b\\.?|\\bfeaturing\\b|\\bfeat\\b\\.?|\\bft\\b\\.?|\\bпри\\s+уч\\.?|\\bпри\\s+участии\\b)\\s*',
                 'i'
             ) AS part
         ),
@@ -228,6 +233,7 @@ CREATE TABLE IF NOT EXISTS artist_sources (
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (connector, external_id)
 );
+CREATE INDEX IF NOT EXISTS artist_sources_artist ON artist_sources (artist_id);
 
 CREATE TABLE IF NOT EXISTS artist_sync_state (
     artist_id   BIGINT PRIMARY KEY REFERENCES artists(id) ON DELETE CASCADE,
@@ -263,6 +269,7 @@ CREATE TABLE IF NOT EXISTS album_sources (
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (connector, external_id)
 );
+CREATE INDEX IF NOT EXISTS album_sources_album ON album_sources (album_id);
 
 CREATE INDEX IF NOT EXISTS albums_artist ON albums (artist_id);
 CREATE INDEX IF NOT EXISTS albums_title_trgm ON albums USING gin (title gin_trgm_ops);
@@ -277,6 +284,7 @@ CREATE TABLE IF NOT EXISTS favorite_albums (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (user_id, album_id)
 );
+CREATE INDEX IF NOT EXISTS favorite_albums_album ON favorite_albums (album_id);
 
 CREATE TABLE IF NOT EXISTS favorite_artists (
     user_id    INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -284,6 +292,7 @@ CREATE TABLE IF NOT EXISTS favorite_artists (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (user_id, artist_id)
 );
+CREATE INDEX IF NOT EXISTS favorite_artists_artist ON favorite_artists (artist_id);
 
 -- ── Playlists (user + future recommendation system playlists) ────────────────
 
@@ -315,6 +324,7 @@ CREATE TABLE IF NOT EXISTS playlist_tracks (
     PRIMARY KEY (playlist_id, track_id)
 );
 CREATE INDEX IF NOT EXISTS playlist_tracks_pos ON playlist_tracks (playlist_id, position);
+CREATE INDEX IF NOT EXISTS playlist_tracks_track ON playlist_tracks (track_id);
 -- ── Dislikes (per-user, no download side effects) ────────────────────────────
 
 CREATE TABLE IF NOT EXISTS dislikes (
@@ -323,6 +333,7 @@ CREATE TABLE IF NOT EXISTS dislikes (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (user_id, track_id)
 );
+CREATE INDEX IF NOT EXISTS dislikes_track ON dislikes (track_id);
 
 -- ── Playlist visibility + follows ────────────────────────────────────────────
 
@@ -483,6 +494,7 @@ CREATE TABLE IF NOT EXISTS censorship_reports (
     UNIQUE (user_id, track_id)
 );
 CREATE INDEX IF NOT EXISTS censorship_reports_status ON censorship_reports (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS censorship_reports_track ON censorship_reports (track_id);
 
 -- App releases for the in-app updater. APK bytes live on disk
 -- (data/app-releases/{id}.apk), the row holds version + metadata.
@@ -780,6 +792,8 @@ CREATE TABLE IF NOT EXISTS track_enrichment_proposals (
 );
 CREATE INDEX IF NOT EXISTS track_enrichment_proposals_user
     ON track_enrichment_proposals (user_id, status);
+CREATE INDEX IF NOT EXISTS track_enrichment_proposals_track
+    ON track_enrichment_proposals (track_id);
 
 -- ── Public share links for tracks, albums and artists (canonical + TTL) ────
 CREATE TABLE IF NOT EXISTS share_links (

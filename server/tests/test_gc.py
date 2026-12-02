@@ -238,3 +238,36 @@ async def test_liked_album_and_artist_covers_are_pinned():
         await db.execute("DELETE FROM albums WHERE id = :a", {"a": album_id})
         await db.execute("DELETE FROM artists WHERE id = :a", {"a": artist_id})
         await db.execute("DELETE FROM images WHERE id = ANY(:ids)", {"ids": [artist_image, album_image]})
+
+
+@pytest.mark.asyncio
+async def test_run_gc_batches_across_multiple_transactions(monkeypatch):
+    from app.services import gc
+
+    monkeypatch.setattr(gc, "_GC_BATCH_SIZE", 2)
+    tids = [await _mk_old_track(f"Batch Track {i}") for i in range(5)]
+    uid = await _mk_user()
+    pinned_tid = await _mk_old_track("Batch Pinned Track")
+    await db.execute(
+        "INSERT INTO favorites (user_id, track_id) VALUES (:u, :t)",
+        {"u": uid, "t": pinned_tid},
+    )
+    artist = await db.execute_returning(
+        "INSERT INTO artists (name, last_seen_at) VALUES ('Old Swept Artist', NOW() - INTERVAL '30 days') RETURNING id"
+    )
+    artist_id = artist[0]["id"]
+    try:
+        stats = await run_gc()
+        assert stats["tracks_deleted"] >= 5
+        assert stats["artists_deleted"] >= 1
+        remaining = await db.fetch_all(
+            "SELECT id FROM tracks WHERE id = ANY(:ids)", {"ids": tids}
+        )
+        assert remaining == []
+        assert await db.fetch_one("SELECT 1 FROM tracks WHERE id = :t", {"t": pinned_tid}) is not None
+        assert await db.fetch_one("SELECT 1 FROM artists WHERE id = :a", {"a": artist_id}) is None
+    finally:
+        await db.execute("DELETE FROM favorites WHERE track_id = :t", {"t": pinned_tid})
+        await db.execute("DELETE FROM users WHERE id = :u", {"u": uid})
+        await db.execute("DELETE FROM tracks WHERE id = ANY(:ids)", {"ids": [*tids, pinned_tid]})
+        await db.execute("DELETE FROM artists WHERE id = :a", {"a": artist_id})

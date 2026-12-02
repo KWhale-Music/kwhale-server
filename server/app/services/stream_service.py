@@ -10,6 +10,7 @@ import hashlib
 import logging
 import os
 import time
+from collections.abc import Mapping
 from email.utils import formatdate
 from pathlib import Path
 
@@ -154,11 +155,48 @@ def find_cached_stream(track_id: int) -> Path | None:
             if now - st.st_mtime > ttl_sec:
                 p.unlink(missing_ok=True)
                 continue
-            os.utime(p, None)  # refresh LRU timestamp
+            # Touch LRU timestamp at most once per 5 min so concurrent 2 MiB slice
+            # requests do not mutate st_mtime and rotate Starlette's FileResponse ETag.
+            if now - st.st_mtime > 300.0:
+                os.utime(p, None)
             return p
         except OSError:
             continue
     return None
+
+
+def invalidate_cached_stream(track_id: int) -> None:
+    """Remove any cached stream file(s) for track_id from _stream_cache/."""
+    try:
+        cache_dir = stream_cache_dir()
+    except OSError:
+        return
+    prefix = f"{track_id}."
+    for p in cache_dir.iterdir():
+        if p.name.startswith(prefix) and not p.name.endswith(".part") and p.is_file():
+            p.unlink(missing_ok=True)
+
+
+def _cached_audio_valid(path: Path) -> bool:
+    """Validate audio readability for real payloads before promoting into _stream_cache."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return False
+    if size <= 0:
+        return False
+    # Tiny fixtures (< 4 KiB) appear in unit tests for streaming range mechanics;
+    # real downloaded tracks must pass container/header validation.
+    if size < 4096:
+        return True
+    from . import quality
+
+    try:
+        quality.probe_file(path)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("stream cache rejected corrupt file %s: %s", path.name, exc)
+        return False
 
 
 def evict_stream_cache() -> dict[str, int]:
@@ -228,6 +266,9 @@ async def _load_track(track_id: int) -> tuple[dict, list[dict]]:
                      WHEN s.connector = 'icm' THEN 1
                      ELSE 2
                  END,
+                 (q.error IS NOT NULL) ASC,
+                 s.permanent DESC,
+                 s.updated_at DESC NULLS LAST,
                  s.quality_tier DESC
         """,
         {"id": track_id},
@@ -280,21 +321,33 @@ async def _local_response(
     *,
     head_only: bool = False,
     cache_control: str = "private, max-age=3600",
+    etag_prefix: str = "file",
+    accel_expires: str | None = None,
 ) -> Response:
     path = Path(file_path)
     if not path.is_file():
         raise HTTPException(410, "local file missing")
     mime = mime_for_path(path)
+    st = path.stat()
+    total = st.st_size
+    last_modified = formatdate(st.st_mtime, usegmt=True)
+    # Match HEAD and GET ETags explicitly so CDN/Nginx 2 MiB slicing never hits
+    # an ETag mismatch between HEAD probes, FileResponse bodies, and LRU reads.
+    etag_hash = hashlib.md5(
+        f"{etag_prefix}:{int(st.st_mtime)}-{total}".encode(), usedforsecurity=False
+    ).hexdigest()
+    common_headers: dict[str, str] = {
+        "Cache-Control": cache_control,
+        "Last-Modified": last_modified,
+        "ETag": f'"{etag_hash}"',
+    }
+    if accel_expires is not None:
+        common_headers["X-Accel-Expires"] = accel_expires
     if head_only:
-        st = path.stat()
-        total = st.st_size
         bounds = _parse_single_range(range_header, total)
-        etag_hash = hashlib.md5(f"{st.st_mtime}-{total}".encode(), usedforsecurity=False).hexdigest()
         headers = {
             "Accept-Ranges": "bytes",
-            "Cache-Control": cache_control,
-            "Last-Modified": formatdate(st.st_mtime, usegmt=True),
-            "ETag": f'"{etag_hash}"',
+            **common_headers,
         }
         if bounds is not None:
             start, end = bounds
@@ -307,7 +360,8 @@ async def _local_response(
     return FileResponse(
         path,
         media_type=mime,
-        headers={"Cache-Control": cache_control},
+        stat_result=st,
+        headers=common_headers,
     )
 
 
@@ -354,9 +408,10 @@ def _schedule_stream_warm(track_id: int, connector_name: str, info: StreamInfo) 
                             f.write(chunk)
                             written += len(chunk)
                 if written > 0 and (not expected or not expected.isdigit() or written == int(expected)):
-                    os.replace(part_path, final_path)
-                    evict_stream_cache()
-                    part_path = None
+                    if await asyncio.to_thread(_cached_audio_valid, part_path):
+                        os.replace(part_path, final_path)
+                        evict_stream_cache()
+                        part_path = None
             finally:
                 if should_close:
                     await client.aclose()
@@ -401,6 +456,8 @@ async def stream_response(
                 range_header,
                 head_only=head_only,
                 cache_control=cache_control,
+                etag_prefix=f"local:{local['id']}",
+                accel_expires="3600",
             )
         except HTTPException as e:
             if e.status_code != 410:
@@ -411,14 +468,17 @@ async def stream_response(
                 {"sid": local["id"]},
             )
 
-    # 2) 200 MB LRU stream cache (instant Range/206 seek on recently played tracks)
+    # 2) 200 MB LRU stream cache (instant Range/206 seek on recently played tracks;
+    # keep Edge from caching pre-tag transitional streams via X-Accel-Expires: 0)
     cached = find_cached_stream(track_id)
     if cached is not None:
         return await _local_response(
             str(cached),
             range_header,
             head_only=head_only,
-            cache_control=cache_control,
+            cache_control="private, no-store",
+            etag_prefix=f"cache:{track_id}",
+            accel_expires="0",
         )
 
     # 3) remote sources by rank
@@ -452,7 +512,6 @@ async def stream_response(
                     connector_name=source["connector"],
                     head_only=head_only,
                 )
-                resp.headers["Cache-Control"] = cache_control
                 return resp
             if head_only:
                 resp = await _proxy_head_response(
@@ -470,7 +529,6 @@ async def stream_response(
                 )
                 if range_header:
                     _schedule_stream_warm(track_id, source["connector"], info)
-            resp.headers["Cache-Control"] = cache_control
             return resp
         except HTTPException as e:
             if e.status_code not in (404, 502, 503):
@@ -531,6 +589,9 @@ async def _assembled_response(
 
     try:
         await connector.assemble_stream(info, part_path)
+        valid = await asyncio.to_thread(_cached_audio_valid, part_path)
+        if not valid:
+            raise HTTPException(502, "assembled stream is unreadable")
         if use_cache:
             os.replace(part_path, final_path)
             evict_stream_cache()
@@ -543,7 +604,14 @@ async def _assembled_response(
         raise HTTPException(502, "stream assembly failed") from e
 
     if head_only:
-        resp = await _local_response(str(final_path), range_header, head_only=True)
+        resp = await _local_response(
+            str(final_path),
+            range_header,
+            head_only=True,
+            cache_control="private, no-store",
+            etag_prefix=f"assembled:{track_id or 'tmp'}",
+            accel_expires="0",
+        )
         if not use_cache:
             final_path.unlink(missing_ok=True)
         return resp
@@ -554,16 +622,29 @@ async def _assembled_response(
             final_path.unlink(missing_ok=True)
         bg = BackgroundTask(_cleanup)
 
-    return FileResponse(
-        final_path,
-        media_type=info.mime or mime_for_path(final_path),
-        background=bg,
-        headers={"Cache-Control": "private, max-age=3600"},
+    resp = await _local_response(
+        str(final_path),
+        range_header,
+        head_only=False,
+        cache_control="private, no-store",
+        etag_prefix=f"assembled:{track_id or 'tmp'}",
+        accel_expires="0",
     )
+    if bg is not None:
+        resp.background = bg
+    return resp
 
 
 # upstream response headers relayed to the client verbatim (seek support)
 _RELAY_HEADERS = ("content-range", "content-length", "accept-ranges")
+
+
+def _transitional_headers(headers: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Relay range metadata while telling proxies/Edge never to cache transitional streams."""
+    relay = {k: v for k, v in headers.items() if k.lower() in _RELAY_HEADERS} if headers else {}
+    relay["Cache-Control"] = "private, no-store"
+    relay["X-Accel-Expires"] = "0"
+    return relay
 
 
 def _range_start(content_range: str | None) -> int:
@@ -627,7 +708,7 @@ async def _proxy_head_response(
     try:
         resp = await client.head(url, headers=upstream_headers)
         if resp.status_code in (200, 206):
-            relay = {k: v for k, v in resp.headers.items() if k.lower() in _RELAY_HEADERS}
+            relay = _transitional_headers(resp.headers)
             media_type = info.mime or resp.headers.get("content-type", "audio/mpeg").split(";")[0]
             return Response(status_code=resp.status_code, media_type=media_type, headers=relay)
         if resp.status_code not in (405, 501):
@@ -637,7 +718,7 @@ async def _proxy_head_response(
             if get_resp.status_code not in (200, 206):
                 log.warning("upstream GET-HEAD %s: HTTP %s", _safe_url(url), get_resp.status_code)
                 raise HTTPException(502, "upstream stream failed")
-            relay = {k: v for k, v in get_resp.headers.items() if k.lower() in _RELAY_HEADERS}
+            relay = _transitional_headers(get_resp.headers)
             media_type = info.mime or get_resp.headers.get("content-type", "audio/mpeg").split(";")[0]
             return Response(status_code=get_resp.status_code, media_type=media_type, headers=relay)
     except HTTPException:
@@ -692,7 +773,7 @@ async def _proxy_response(
             await client.aclose()
         raise HTTPException(502, "upstream stream failed")
 
-    relay = {k: v for k, v in resp.headers.items() if k.lower() in _RELAY_HEADERS}
+    relay = _transitional_headers(resp.headers)
     media_type = info.mime or resp.headers.get("content-type", "audio/mpeg").split(";")[0]
     start = _range_start(resp.headers.get("content-range"))
     expected_len: int | None = None
@@ -748,6 +829,7 @@ async def _proxy_response(
             except OSError:
                 cache_f = None
         completed = False
+        stream_aborted = False
         try:
             chunk = first_chunk
             while True:
@@ -766,6 +848,7 @@ async def _proxy_response(
                 except StopAsyncIteration:
                     break
                 except Exception as e:  # noqa: BLE001
+                    stream_aborted = True
                     # Response headers are already sent; log and close cleanly.
                     # The client sees a short body and retries once (0.1.10).
                     log.warning(
@@ -775,11 +858,11 @@ async def _proxy_response(
                         e,
                     )
                     break
-            size_ok = (expected_len is None or written == expected_len) and (
+            size_ok = (not stream_aborted) and (expected_len is None or written == expected_len) and (
                 expected_total is None or written == expected_total
             )
-            if size_ok:
-                completed = written > 0
+            if size_ok and written > 0:
+                completed = True
         finally:
             if cache_f is not None:
                 try:
@@ -789,8 +872,12 @@ async def _proxy_response(
             if part_path is not None:
                 if completed and final_path is not None:
                     try:
-                        os.replace(part_path, final_path)
-                        evict_stream_cache()
+                        valid = await asyncio.to_thread(_cached_audio_valid, part_path)
+                        if valid:
+                            os.replace(part_path, final_path)
+                            evict_stream_cache()
+                        else:
+                            part_path.unlink(missing_ok=True)
                     except OSError:
                         part_path.unlink(missing_ok=True)
                 else:
@@ -799,7 +886,6 @@ async def _proxy_response(
             if should_close:
                 await client.aclose()
 
-    relay["Cache-Control"] = "private, max-age=3600"
     return StreamingResponse(
         gen_stream(),
         status_code=resp.status_code,

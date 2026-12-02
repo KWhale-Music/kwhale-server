@@ -50,6 +50,11 @@ class UserRef(ApiModel):
 
 class UserUpdate(ApiModel):
     display_name: str | None = None
+    email: str | None = None
+
+
+class PasswordChangeRequest(ApiModel):
+    new_password: str = Field(min_length=8, max_length=128)
 
 
 class AuthResponse(ApiModel):
@@ -236,6 +241,21 @@ class PlaylistTracksAdd(ApiModel):
 
 class PlaylistReorder(ApiModel):
     track_ids: list[str] = Field(min_length=1, max_length=5000)
+
+
+class TracksReorderResult(ApiModel):
+    updated: int
+    matched: int
+    total: int
+
+
+class LibraryRevision(ApiModel):
+    revision: str
+    tracks_revision: str
+    collections_revision: str
+    total_tracks: int
+    playlist_count: int
+    album_count: int
 
 
 class LikeAllResult(ApiModel):

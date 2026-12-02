@@ -66,7 +66,20 @@ async def overview() -> dict[str, Any]:
         """
     )
     profiles = await db.fetch_all(
-        "SELECT label, version, updated_at FROM scoring_profiles ORDER BY label"
+        "SELECT label, params, version, updated_at FROM scoring_profiles ORDER BY label"
+    )
+    mood_profiles = await db.fetch_all(
+        """
+        SELECT ump.user_id, COALESCE(u.display_name, u.email, u.username) AS user_label,
+               ump.preset, ump.pos_count, ump.neg_count, ump.updated_at
+        FROM user_mood_profiles ump
+        LEFT JOIN users u ON u.id = ump.user_id
+        ORDER BY ump.updated_at DESC, ump.user_id, ump.preset
+        LIMIT 100
+        """
+    )
+    feature_stats = await db.fetch_one(
+        "SELECT count(*) AS total, max(updated_at) AS last_updated FROM rec_feature_stats"
     )
     event_rows = await db.fetch_all(
         """
@@ -122,10 +135,26 @@ async def overview() -> dict[str, Any]:
             {
                 "label": r["label"],
                 "version": int(r["version"]),
+                "params": r.get("params") or {},
                 "updatedAt": _iso(r.get("updated_at")),
             }
             for r in profiles
         ],
+        "moodProfiles": [
+            {
+                "userId": int(r["user_id"]),
+                "user": r.get("user_label") or str(r["user_id"]),
+                "preset": r["preset"],
+                "posCount": int(r.get("pos_count") or 0),
+                "negCount": int(r.get("neg_count") or 0),
+                "updatedAt": _iso(r.get("updated_at")),
+            }
+            for r in mood_profiles
+        ],
+        "featureStats": {
+            "features": int((feature_stats or {}).get("total") or 0),
+            "lastUpdated": _iso((feature_stats or {}).get("last_updated")),
+        },
         "events": {
             "total": sum(int(r["n"]) for r in event_rows),
             "byType": [

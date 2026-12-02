@@ -95,8 +95,14 @@ async def _sources_for(track_id: int) -> list[dict[str, Any]]:
     rows = await db.fetch_all(
         """
         SELECT connector, external_id, quality_tier
-        FROM track_sources
-        WHERE track_id = :t AND connector != 'local' AND available
+        FROM track_sources ts
+        WHERE ts.track_id = :t
+          AND ts.connector != 'local'
+          AND ts.available
+          AND NOT EXISTS (
+              SELECT 1 FROM source_accounts sa
+              WHERE sa.connector = ts.connector AND sa.enabled = FALSE
+          )
         ORDER BY quality_tier DESC
         """,
         {"t": track_id},
@@ -142,14 +148,152 @@ async def content_mismatch(track_id: int, measured_sec: float | None) -> str | N
     only the duration betrays them. A wrong recording must never enter the
     managed library under the right tags.
     """
-    if measured_sec is None or measured_sec <= 0:
-        return None
     row = await db.fetch_one("SELECT duration_sec FROM tracks WHERE id = :i", {"i": track_id})
     want = (row or {}).get("duration_sec")
     if not want or int(want) <= _MIN_RELIABLE_DURATION_SEC:
         return None
+    if measured_sec is None:
+        return None
+    if measured_sec <= 0:
+        return f"content mismatch: unreadable or 0s file while track is {int(want)}s"
     if abs(float(measured_sec) - float(want)) > _DURATION_TOLERANCE_SEC:
         return f"content mismatch: file is {float(measured_sec):.0f}s but track is {int(want)}s"
+    return None
+
+
+async def _try_candidate_download(
+    track_id: int,
+    connector: Any,
+    connector_name: str,
+    external_id: str,
+    *,
+    verified: Any,
+    finalize: Any,
+    drop_on_mismatch: bool,
+) -> tuple[Path, str] | None:
+    log.info("downloading track %s via %s", track_id, connector_name)
+    downloaded = await connector.download(external_id, staging_dir())
+    if not downloaded:
+        return None
+    path, mime = downloaded
+    try:
+        await verified(path)
+    except ContentMismatch as exc:
+        log.warning(
+            "source %s/%s serves wrong content for track %s: %s",
+            connector_name,
+            external_id,
+            track_id,
+            exc,
+        )
+        Path(path).unlink(missing_ok=True)
+        if drop_on_mismatch:
+            await db.execute(
+                "UPDATE track_sources SET available = FALSE "
+                "WHERE track_id = :t AND connector = :c AND external_id = :e",
+                {"t": track_id, "c": connector_name, "e": external_id},
+            )
+        return None
+    except Exception as exc:  # noqa: BLE001 — unreadable, try next source
+        log.warning(
+            "source %s/%s failed audio verification for track %s: %s",
+            connector_name,
+            external_id,
+            track_id,
+            exc,
+        )
+        Path(path).unlink(missing_ok=True)
+        return None
+    final = await finalize(track_id, path, mime)
+    log.info("library: track %s -> %s", track_id, final)
+    return (final, mime)
+
+
+async def _try_neighbor_sources(
+    track_id: int,
+    *,
+    verified: Any,
+    finalize: Any,
+    already_tried: set[tuple[str, str]],
+) -> tuple[Path, str] | None:
+    """When attached sources are missing or unusable, search neighboring services."""
+    from . import search_service
+    from .search_rank import match_score
+
+    track = await db.fetch_one(
+        "SELECT title, artists, duration_sec FROM tracks WHERE id = :t", {"t": track_id}
+    )
+    if not track or not track.get("title"):
+        return None
+    artists = track.get("artists") or []
+    query = " ".join([track["title"], artists[0] if artists else ""]).strip()
+    if not query:
+        return None
+    try:
+        metas = await search_service._fan_out(query, 8)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("neighbor fallback search failed for track %s: %s", track_id, exc)
+        return None
+    if not metas:
+        return None
+
+    dead_rows = await db.fetch_all(
+        "SELECT connector, external_id FROM track_sources WHERE track_id = :t AND available = FALSE",
+        {"t": track_id},
+    )
+    dead = {(r["connector"], r["external_id"]) for r in dead_rows} | already_tried
+    row_dur = int(track.get("duration_sec") or 0)
+    ranked: list[tuple[int, float, Any]] = []
+    for meta in metas:
+        if (meta.connector, meta.external_id) in dead:
+            continue
+        score = match_score(track["title"], meta.title, *meta.artists)
+        if score < 0.65:
+            continue
+        artist_score = match_score(artists[0], *meta.artists) if artists else 1.0
+        if artist_score < 0.55:
+            continue
+        meta_dur = int(meta.duration_sec or 0)
+        if row_dur >= _MIN_RELIABLE_DURATION_SEC and meta_dur >= _MIN_RELIABLE_DURATION_SEC:
+            if abs(row_dur - meta_dur) > _DURATION_TOLERANCE_SEC:
+                continue
+        ranked.append((int(meta.quality_tier or 0), score, meta))
+
+    ranked.sort(key=lambda item: (-item[0], -item[1]))
+    for _tier, _score, meta in ranked[:5]:
+        connector = get_connector(meta.connector)
+        if connector is None:
+            continue
+        res = await _try_candidate_download(
+            track_id,
+            connector,
+            meta.connector,
+            meta.external_id,
+            verified=verified,
+            finalize=finalize,
+            drop_on_mismatch=False,
+        )
+        if res:
+            await db.execute(
+                """
+                INSERT INTO track_sources (track_id, connector, external_id, quality_tier, available)
+                VALUES (:t, :c, :e, :q, TRUE)
+                ON CONFLICT (connector, external_id) DO NOTHING
+                """,
+                {
+                    "t": track_id,
+                    "c": meta.connector,
+                    "e": meta.external_id,
+                    "q": int(meta.quality_tier or 0),
+                },
+            )
+            log.info(
+                "library (neighbor fallback %s/%s): track %s",
+                meta.connector,
+                meta.external_id,
+                track_id,
+            )
+            return res
     return None
 
 
@@ -162,7 +306,7 @@ async def _process_one(job: dict[str, Any]) -> None:
 
         from . import quality
         from .library import finalize
-        from .stream_service import find_cached_stream, mime_for_path
+        from .stream_service import find_cached_stream, invalidate_cached_stream, mime_for_path
 
         track_id = int(job["track_id"])
         replace_local = bool(job.get("replace_local"))
@@ -181,72 +325,56 @@ async def _process_one(job: dict[str, Any]) -> None:
             if reason:
                 raise ContentMismatch(reason)
 
-        async def drop_source(src: dict[str, Any]) -> None:
-            # A source that serves a different recording must not stay linked.
-            await db.execute(
-                "UPDATE track_sources SET available = FALSE "
-                "WHERE track_id = :t AND connector = :c AND external_id = :e",
-                {"t": track_id, "c": src["connector"], "e": src["external_id"]},
-            )
-
-        # Promote from 200 MB LRU stream cache if already played and cached
-        cached = find_cached_stream(track_id)
-        if cached is not None and cached.is_file():
-            dest_stage = staging_dir() / f"cached_{track_id}{cached.suffix}"
-            dest_stage.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(cached, dest_stage)
-            mime = mime_for_path(dest_stage)
-            try:
-                await verified(dest_stage)
-            except Exception as exc:  # noqa: BLE001 — fall through to sources
-                log.warning("stream-cache promotion rejected for track %s: %s", track_id, exc)
-                dest_stage.unlink(missing_ok=True)
-                cached.unlink(missing_ok=True)  # the cache entry itself is poison
-            else:
-                final = await finalize(track_id, dest_stage, mime)
-                cached.unlink(missing_ok=True)
-                log.info("library (promoted from stream cache): track %s -> %s", track_id, final)
-                result = (final, mime)
+        # Forced re-downloads must bypass any pre-existing _stream_cache entry so
+        # stale/truncated streams are never promoted back into the library.
+        if replace_local:
+            invalidate_cached_stream(track_id)
+        else:
+            # Promote from 200 MB LRU stream cache if already played and cached
+            cached = find_cached_stream(track_id)
+            if cached is not None and cached.is_file():
+                dest_stage = staging_dir() / f"cached_{track_id}{cached.suffix}"
+                dest_stage.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cached, dest_stage)
+                mime = mime_for_path(dest_stage)
+                try:
+                    await verified(dest_stage)
+                except Exception as exc:  # noqa: BLE001 — fall through to sources
+                    log.warning("stream-cache promotion rejected for track %s: %s", track_id, exc)
+                    dest_stage.unlink(missing_ok=True)
+                    cached.unlink(missing_ok=True)  # the cache entry itself is poison
+                else:
+                    final = await finalize(track_id, dest_stage, mime)
+                    cached.unlink(missing_ok=True)
+                    log.info("library (promoted from stream cache): track %s -> %s", track_id, final)
+                    result = (final, mime)
 
         if not result:
             sources = await _sources_for(track_id)
+            tried: set[tuple[str, str]] = set()
             for src in sources:
+                tried.add((src["connector"], src["external_id"]))
                 connector = get_connector(src["connector"])
                 if connector is None:
                     continue
-                log.info("downloading track %s via %s", track_id, src["connector"])
-                result = await connector.download(src["external_id"], staging_dir())
+                result = await _try_candidate_download(
+                    track_id,
+                    connector,
+                    src["connector"],
+                    src["external_id"],
+                    verified=verified,
+                    finalize=finalize,
+                    drop_on_mismatch=True,
+                )
                 if result:
-                    path, mime = result
-                    try:
-                        await verified(path)
-                    except ContentMismatch as exc:
-                        log.warning(
-                            "source %s/%s serves wrong content for track %s: %s",
-                            src["connector"],
-                            src["external_id"],
-                            track_id,
-                            exc,
-                        )
-                        Path(path).unlink(missing_ok=True)
-                        await drop_source(src)
-                        result = None
-                        continue
-                    except Exception as exc:  # noqa: BLE001 — unreadable, try next source
-                        log.warning(
-                            "source %s/%s failed audio verification for track %s: %s",
-                            src["connector"],
-                            src["external_id"],
-                            track_id,
-                            exc,
-                        )
-                        Path(path).unlink(missing_ok=True)
-                        result = None
-                        continue
-                    # auto-tag + atomic move into the managed tree
-                    final = await finalize(track_id, path, mime)
-                    log.info("library: track %s -> %s", track_id, final)
                     break
+            if not result:
+                result = await _try_neighbor_sources(
+                    track_id,
+                    verified=verified,
+                    finalize=finalize,
+                    already_tried=tried,
+                )
         if result and replace_local:
             try:
                 await quality.quarantine_old_copies(track_id, result[0])

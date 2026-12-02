@@ -12,23 +12,56 @@ from datetime import date, timedelta
 
 from .. import db
 from . import albums as albums_service
+from . import artists as artists_service
 from . import playlists as playlists_service
+from .normalize import strip_version_junk
 
 log = logging.getLogger("kwhale.weekly")
 
 PLAYLIST_NAME = "Новинки пятницы"
 MAX_TRACKS = 100
+_SYNC_BATCH_LIMIT = 25
+
+
+async def _sync_stale_favorites(user_id: int) -> None:
+    """Refresh stale/unsynced favorite artists so recent release_date rows exist in DB."""
+    stale_rows = await db.fetch_all(
+        """
+        SELECT fa.artist_id
+        FROM favorite_artists fa
+        LEFT JOIN artist_sync_state st ON st.artist_id = fa.artist_id
+        WHERE fa.user_id = :u
+          AND (
+              st.artist_id IS NULL
+              OR st.status != 'done'
+              OR st.expires_at IS NULL
+              OR st.expires_at <= NOW()
+          )
+        ORDER BY fa.created_at DESC
+        LIMIT :lim
+        """,
+        {"u": user_id, "lim": _SYNC_BATCH_LIMIT},
+    )
+    for row in stale_rows:
+        aid = int(row["artist_id"])
+        try:
+            await asyncio.wait_for(artists_service.sync_artist(aid), timeout=30.0)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("weekly sync skipped artist %s: %s", aid, exc)
 
 
 async def _album_track_ids(album_id: int, user_id: int) -> list[int]:
     rows = await db.fetch_all(
         """
-        SELECT t.id
+        SELECT t.id, t.album, a.title AS album_title
         FROM tracks t
         JOIN albums a ON a.id = :a
         JOIN artists ar ON ar.id = a.artist_id
-        WHERE lower(regexp_replace(t.album, '\\s+', '', 'g'))
-            = lower(regexp_replace(a.title, '\\s+', '', 'g'))
+        WHERE (
+            lower(regexp_replace(t.album, '\\s+', '', 'g'))
+                = lower(regexp_replace(a.title, '\\s+', '', 'g'))
+            OR lower(t.album) LIKE lower(a.title) || '%'
+        )
           AND EXISTS (
               SELECT 1 FROM unnest(t.artists) AS an(name)
               WHERE artist_matches(an.name, ar.name)
@@ -38,9 +71,16 @@ async def _album_track_ids(album_id: int, user_id: int) -> list[int]:
         {"a": album_id},
     )
     if rows:
+        matched = [
+            int(row["id"])
+            for row in rows
+            if strip_version_junk(row["album"]).lower() == strip_version_junk(row["album_title"]).lower()
+        ]
+        if matched:
+            return matched
         return [int(row["id"]) for row in rows]
     detail = await asyncio.wait_for(
-        albums_service.get_album(album_id, user_id), timeout=6.0
+        albums_service.get_album(album_id, user_id), timeout=12.0
     )
     if not detail:
         return []
@@ -49,6 +89,7 @@ async def _album_track_ids(album_id: int, user_id: int) -> list[int]:
 
 
 async def _run_user(user_id: int, cutoff: date, today: date) -> int:
+    await _sync_stale_favorites(user_id)
     release_rows = await db.fetch_all(
         """
         SELECT a.id
@@ -137,8 +178,7 @@ async def _run_user(user_id: int, cutoff: date, today: date) -> int:
 
 async def run(force: bool = False) -> dict[str, int]:
     today = date.today()
-    if not force and today.weekday() != 4:  # Friday
-        return {"users": 0, "tracks": 0, "skipped": 1}
+    last_friday = today - timedelta(days=(today.weekday() - 4) % 7)
     users = await db.fetch_all(
         "SELECT DISTINCT user_id FROM favorite_artists ORDER BY user_id"
     )
@@ -147,16 +187,20 @@ async def run(force: bool = False) -> dict[str, int]:
     for row in users:
         user_id = int(row["user_id"])
         state = await db.fetch_one(
-            "SELECT updated_at FROM weekly_release_playlists WHERE user_id = :u",
+            """
+            SELECT w.updated_at,
+                   (SELECT count(*) FROM playlist_tracks pt WHERE pt.playlist_id = w.playlist_id) AS tracks
+            FROM weekly_release_playlists w
+            WHERE w.user_id = :u
+            """,
             {"u": user_id},
         )
-        if (
-            state
-            and state.get("updated_at") is not None
-            and state["updated_at"].date() == today
-            and not force
-        ):
-            continue
+        updated_date = state["updated_at"].date() if (state and state.get("updated_at") is not None) else None
+        tracks_cnt = int((state or {}).get("tracks") or 0)
+        # Skip only when already refreshed for this Friday week (or retried today if empty).
+        if not force and updated_date is not None:
+            if updated_date >= last_friday and (tracks_cnt > 0 or updated_date >= today):
+                continue
         try:
             total_tracks += await _run_user(user_id, today - timedelta(days=7), today)
             processed += 1

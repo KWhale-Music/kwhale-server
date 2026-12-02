@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import logging
 import time
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -79,6 +79,25 @@ async def _warm_counts(user_id: int, mix_ids: list[str]) -> None:
                 continue
     finally:
         _warming.discard(user_id)
+
+
+async def _user_active_preset(user_id: int) -> str:
+    """Resolve the active time-of-day scoring preset from the user's latest timezone."""
+    from .stats import _preset_for_local_hour
+
+    row = await db.fetch_one(
+        """
+        SELECT COALESCE((payload->>'timezoneOffsetMinutes')::int, 180) AS tz
+        FROM events
+        WHERE user_id = :u
+        ORDER BY COALESCE(occurred_at, received_at) DESC
+        LIMIT 1
+        """,
+        {"u": user_id},
+    )
+    tz_min = int((row or {}).get("tz") if (row and row.get("tz") is not None) else 180)
+    local_now = datetime.now(UTC) + timedelta(minutes=tz_min)
+    return _preset_for_local_hour(local_now.hour)
 
 
 async def _load_profile_params(label: str = "default") -> dict:
@@ -530,7 +549,12 @@ async def _assemble(
         raise UnknownMix(mix_id)
 
     profile = await profile_service.load_profile(user_id)
-    base = await _load_profile_params()
+    profile_label = (
+        value
+        if (kind == "mood" and value in llm_service.PRESETS)
+        else await _user_active_preset(user_id)
+    )
+    base = await _load_profile_params(profile_label)
     seed = _seed(user_id, mix_id, prompt)
 
     plan: QueryPlan | None = plan_override

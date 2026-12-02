@@ -66,6 +66,34 @@ async def _icm_loop() -> None:
         await asyncio.sleep(max(1, settings.icm_keepalive_hours) * 3600)
 
 
+async def _vk_refresh_once() -> None:
+    """Proactively refresh VK token via web_token when cookies exist; track expiry status."""
+    from . import source_accounts
+
+    connectors = get_connectors()
+    vk = connectors.get("vk")
+    if vk is None or not await vk.is_available():
+        return
+    if "vk" not in await source_accounts.enabled_connectors():
+        return
+    try:
+        state = await vk.check_account()
+    except Exception:
+        log.exception("vk refresh error")
+        return
+    if state.payload_updates:
+        await source_accounts.update_payload("vk", state.payload_updates)
+    await source_accounts.set_profile("vk", profile=state.profile, status=state.status)
+    log.info("vk refresh: %s (%s)", state.status, state.message or "ok")
+
+
+async def _vk_loop() -> None:
+    await asyncio.sleep(120)
+    while True:
+        await _vk_refresh_once()
+        await asyncio.sleep(6 * 3600)
+
+
 async def _cycle() -> None:
     try:
         await run_gc()
@@ -162,6 +190,7 @@ async def start() -> None:
     asyncio.create_task(_cache_cleanup_loop())
     asyncio.create_task(_dropbox_loop())
     asyncio.create_task(_icm_loop())
+    asyncio.create_task(_vk_loop())
     log.info(
         "maintenance started (icm keepalive every %sh, dropbox poll %ss)",
         settings.icm_keepalive_hours,

@@ -114,21 +114,41 @@ async def get_track_info(trackId: str, user: dict = Depends(current_user)) -> Tr
     )
 
 
-@router.api_route("/tracks/{trackId}/stream", methods=["GET", "HEAD"], tags=["tracks"])
-async def stream_track(
+async def _stream_track_response(
     trackId: str,
     request: Request,
-    range_header: Annotated[str | None, Header(alias="Range")] = None,
-    user: dict = Depends(media_access),
+    range_header: str | None,
+    *,
+    head_only: bool,
 ) -> Response:
     signed = bool(getattr(request.state, "media_signed", False))
     cache_control = "public, max-age=3600" if signed else "private, max-age=3600"
     return await stream_service.stream_response(
         parse_id(trackId, "trackId"),
         range_header,
-        head_only=(request.method == "HEAD"),
+        head_only=head_only,
         cache_control=cache_control,
     )
+
+
+@router.get("/tracks/{trackId}/stream", tags=["tracks"])
+async def stream_track(
+    trackId: str,
+    request: Request,
+    range_header: Annotated[str | None, Header(alias="Range")] = None,
+    user: dict = Depends(media_access),
+) -> Response:
+    return await _stream_track_response(trackId, request, range_header, head_only=False)
+
+
+@router.head("/tracks/{trackId}/stream", tags=["tracks"], include_in_schema=False)
+async def head_stream_track(
+    trackId: str,
+    request: Request,
+    range_header: Annotated[str | None, Header(alias="Range")] = None,
+    user: dict = Depends(media_access),
+) -> Response:
+    return await _stream_track_response(trackId, request, range_header, head_only=True)
 
 
 @router.get("/tracks/{trackId}/download", tags=["tracks"])

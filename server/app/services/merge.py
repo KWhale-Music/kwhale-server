@@ -20,6 +20,7 @@ from typing import Any
 
 from .. import db
 from .dedup import duration_close, normalize_artist, normalize_title
+from .identity import identity_hash
 from .normalize import (
     album_title_key,
     compact_artist_key,
@@ -397,12 +398,28 @@ async def merge_duplicate_albums(dry_run: bool = False) -> dict[str, Any]:
 # and deletes the shell row.
 
 
+def _splice_artist_list(current: list[str], target_norm: str, replacement: list[str]) -> list[str]:
+    """Replace an unsplit collab entry inside `tracks.artists` with its resolved parts."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in current:
+        nk = normalize_artist(raw)
+        items = replacement if nk and nk == target_norm else [raw]
+        for item in items:
+            key = normalize_artist(item) or item.lower()
+            if item and key not in seen:
+                seen.add(key)
+                out.append(item)
+    return out
+
+
 async def split_collab_artists(dry_run: bool = False) -> dict[str, Any]:
     from .entity_upsert import ensure_artist_by_name, resolve_artist_names
 
     rows = await db.fetch_all("SELECT id, name FROM artists")
     split_count = 0
     deleted = 0
+    tracks_updated = 0
     for r in rows:
         name = r["name"] or ""
         # Corroboration: per-source metadata of the shell's tracks often has
@@ -421,18 +438,41 @@ async def split_collab_artists(dry_run: bool = False) -> dict[str, Any]:
         if len(resolved) <= 1:
             continue
         split_count += 1
+        dupe = int(r["id"])
+        linked_tracks = await db.fetch_all(
+            """
+            SELECT t.id, t.title, t.artists
+            FROM tracks t
+            JOIN track_artists ta ON ta.track_id = t.id
+            WHERE ta.artist_id = :d
+            """,
+            {"d": dupe},
+        )
         if dry_run:
             deleted += 1
+            tracks_updated += len(linked_tracks)
             continue
         participant_ids: list[int] = []
         for p in resolved:
             pid = await ensure_artist_by_name(p)
             if pid:
                 participant_ids.append(pid)
-        dupe = int(r["id"])
         participant_ids = [pid for pid in participant_ids if pid != dupe]
         if not participant_ids:
             continue
+        target_norm = normalize_artist(name)
+        for tr in linked_tracks:
+            new_artists = _splice_artist_list(list(tr["artists"] or []), target_norm, resolved)
+            if new_artists and new_artists != list(tr["artists"] or []):
+                await db.execute(
+                    "UPDATE tracks SET artists = :a, identity_hash = :ih WHERE id = :t",
+                    {
+                        "a": new_artists,
+                        "ih": identity_hash(tr["title"], new_artists),
+                        "t": int(tr["id"]),
+                    },
+                )
+                tracks_updated += 1
         canon = participant_ids[0]
         for pid in participant_ids:
             await db.execute(
@@ -467,4 +507,9 @@ async def split_collab_artists(dry_run: bool = False) -> dict[str, Any]:
         deleted += 1
         log.info("split collab artist %r -> %s (deleted shell %s)", name, resolved, dupe)
 
-    return {"split": split_count, "deleted": deleted, "dry_run": dry_run}
+    return {
+        "split": split_count,
+        "deleted": deleted,
+        "tracksUpdated": tracks_updated,
+        "dry_run": dry_run,
+    }

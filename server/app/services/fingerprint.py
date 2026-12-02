@@ -30,6 +30,7 @@ def _read_existing_tags(filepath: Path) -> dict[str, Any]:
         v = mf.get(key)
         return str(v[0]) if v else ""
 
+    raw_artists = [str(x).strip() for x in (mf.get("artist") or []) if str(x).strip()]
     track_number = 0
     if _get("tracknumber"):
         try:
@@ -40,7 +41,8 @@ def _read_existing_tags(filepath: Path) -> dict[str, Any]:
     duration = int(mf.info.length) if getattr(mf, "info", None) and mf.info.length else None
     return {
         "title": _get("title"),
-        "artist": _get("artist"),
+        "artist": ", ".join(raw_artists) if len(raw_artists) > 1 else _get("artist"),
+        "artists": raw_artists,
         "albumartist": _get("albumartist"),
         "album": _get("album"),
         "track_number": track_number,
@@ -193,14 +195,15 @@ async def _acoustid_lookup(filepath: Path) -> dict[str, Any] | None:
     if not results:
         return None
     rec = (results[0].get("recordings") or [{}])[0]
-    artists = rec.get("artists") or [{}]
+    artists = [str(a.get("name", "")).strip() for a in (rec.get("artists") or []) if str(a.get("name", "")).strip()]
     releases = rec.get("releases") or [{}]
     release = releases[0] if releases else {}
     year = (release.get("date") or {}).get("year")
     return {
         "title": rec.get("title", ""),
-        "artist": ", ".join(a.get("name", "") for a in artists),
-        "albumartist": artists[0].get("name", "") if artists else "",
+        "artist": ", ".join(artists),
+        "artists": artists,
+        "albumartist": artists[0] if artists else "",
         "album": release.get("title", ""),
         "year": year,
         "_source": "acoustid",

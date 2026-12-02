@@ -19,7 +19,13 @@ from typing import Any
 
 from .. import db
 from .dedup import normalize_artist, normalize_title_or_raw
-from .normalize import album_title_key, compact_artist_key, split_artists_strict
+from .normalize import (
+    album_title_key,
+    can_split_comma_collab,
+    compact_artist_key,
+    is_unambiguous_collab,
+    split_artists_strict,
+)
 
 # TTL cache for the artist/album id indexes: build_track_dtos used to run a full
 # SELECT over artists/albums on EVERY call (O(library) per request). These maps
@@ -160,7 +166,6 @@ def _expand_artist_entries(
             if name and name not in out:
                 out.append(name)
             continue
-        has_feat = any(m in name.lower() for m in ("feat.", "feat ", "ft.", "ft ", "featuring", "при уч."))
         known = sum(
             1
             for p in parts
@@ -168,7 +173,12 @@ def _expand_artist_entries(
             or compact_artist_key(p) in artist_index
             or normalize_artist(p) in single_names
         )
-        chosen = parts if (has_feat or known >= 2) else [name]
+        should_split = (
+            is_unambiguous_collab(name, parts)
+            or known >= 2
+            or can_split_comma_collab(name, parts, known)
+        )
+        chosen = parts if should_split else [name]
         for p in chosen:
             if p and p not in out:
                 out.append(p)

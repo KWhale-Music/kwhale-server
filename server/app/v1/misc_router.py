@@ -17,7 +17,7 @@ from ..services import collections as collections_service
 from ..services import playlists as playlists_service
 from ..services.rec import llm as rec_llm
 from ..services.rec import mixes as rec_mixes
-from .deps import make_cursor, page_params
+from .deps import make_cursor, page_params, parse_id
 from .schemas import (
     AlbumsPage,
     Artist,
@@ -31,14 +31,17 @@ from .schemas import (
     HomeItem,
     HomeResponse,
     HomeSection,
+    LibraryRevision,
     Mix,
     MixesPage,
     Onboarding,
+    PlaylistReorder,
     PlaylistsPage,
     PromptMixRequest,
     TrackRecommendation,
     TrackRecommendationsPage,
     TracksPage,
+    TracksReorderResult,
 )
 from .serializers import (
     album_dto_by_ids,
@@ -110,6 +113,20 @@ async def library_tracks(
         next_cursor=make_cursor(offset, int(page.get("total") or 0), lim),
         total=int(page.get("total") or 0),
     )
+
+
+@router.put("/library/tracks/order", response_model=TracksReorderResult)
+async def reorder_library_tracks(
+    body: PlaylistReorder, user: dict = Depends(current_user)
+) -> TracksReorderResult:
+    ids = [parse_id(t, "trackId") for t in body.track_ids]
+    res = await collections_service.reorder_favorites(user["id"], ids)
+    return TracksReorderResult(**res)
+
+
+@router.get("/library/revision", response_model=LibraryRevision)
+async def library_revision(user: dict = Depends(current_user)) -> LibraryRevision:
+    return LibraryRevision(**await collections_service.library_revision(user["id"]))
 
 
 @router.get("/library/playlists", response_model=PlaylistsPage)

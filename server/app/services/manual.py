@@ -16,6 +16,7 @@ from . import fingerprint
 from .genres import normalize_genres
 from .identity import identity_hash
 from .library import failed_dir, finalize, staging_dir
+from .normalize import flatten_artist_names, split_connector_artists
 
 log = logging.getLogger("kwhale.manual")
 
@@ -57,9 +58,15 @@ async def process_manual_file(
     isrc = str(meta.get("isrc") or "") or None
 
     # 2. dedup vs existing library: fuzzy title+artist+duration ±2s
-    track_id = await _match_existing(title, artist, duration)
+    meta_artists = [str(a).strip() for a in (meta.get("artists") or []) if str(a).strip()]
+    manual_artists = [
+        p
+        for raw in (meta_artists or [artist])
+        for p in (split_connector_artists(raw) or [raw])
+        if p
+    ] or ["Unknown"]
+    track_id = await _match_existing(title, manual_artists, duration)
     if track_id is None:
-        manual_artists = [a.strip() for a in artist.split(",") if a.strip()] or ["Unknown"]
         rows = await db.execute_returning(
             """
             INSERT INTO tracks
@@ -125,18 +132,19 @@ async def process_manual_file(
     return track_id
 
 
-async def _match_existing(title: str, artist: str, duration: int | None) -> int | None:
-    """Fuzzy match against tracks: normalized title + ANY artist overlap (±2s).
-
-    Artist strings may contain multiple comma-separated names on either side;
-    a match is any pairwise overlap of their normalized name parts.
-    """
+async def _match_existing(title: str, artist: str | list[str], duration: int | None) -> int | None:
+    """Fuzzy match against tracks: normalized title + ANY artist overlap (±2s)."""
     from .dedup import normalize_artist, normalize_title
 
     nt = normalize_title(title)
     if not nt:
         return None
-    wanted = {normalize_artist(a) for a in artist.split(",") if normalize_artist(a)}
+    raw_list = [artist] if isinstance(artist, str) else list(artist)
+    wanted = {
+        normalize_artist(p)
+        for p in flatten_artist_names(raw_list, loose=True)
+        if normalize_artist(p)
+    }
     if not wanted:
         return None
 
@@ -144,7 +152,11 @@ async def _match_existing(title: str, artist: str, duration: int | None) -> int 
     for r in rows:
         if normalize_title(r["title"]) != nt:
             continue
-        have = {normalize_artist(a) for a in (r["artists"] or []) if a}
+        have = {
+            normalize_artist(a)
+            for a in flatten_artist_names(list(r["artists"] or []), loose=True)
+            if normalize_artist(a)
+        }
         if not wanted & have:
             continue
         if duration and r["duration_sec"] and abs(duration - r["duration_sec"]) > 2:

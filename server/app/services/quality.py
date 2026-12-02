@@ -97,6 +97,67 @@ def _float(value: Any) -> float | None:
         return None
 
 
+def _probe_packet_duration_ffprobe(ffprobe: str, path: Path) -> float | None:
+    """Sum audio packet durations when container header lacks format.duration (fragmented m4a)."""
+    try:
+        proc = subprocess.run(  # noqa: S603 — fixed argv, local file
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "packet=duration_time,pts_time",
+                "-of",
+                "csv=p=0",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    total_dur = 0.0
+    max_end = 0.0
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(",")
+        if not parts:
+            continue
+        pts = _float(parts[0]) if len(parts) >= 1 and parts[0] not in ("", "N/A") else None
+        dur = _float(parts[1]) if len(parts) >= 2 and parts[1] not in ("", "N/A") else None
+        if dur and dur > 0:
+            total_dur += dur
+        if pts is not None and dur is not None and pts + dur > max_end:
+            max_end = pts + dur
+    out = max(total_dur, max_end)
+    return out if out > 0 else None
+
+
+def _verify_decode_with_ffmpeg(path: Path) -> None:
+    """Verify audio frames decode cleanly with ffmpeg (catches truncated/corrupt streams)."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return
+    try:
+        proc = subprocess.run(  # noqa: S603 — fixed argv, local file
+            [ffmpeg, "-v", "error", "-i", str(path), "-f", "null", "-"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"audio decode verification failed: {exc}") from exc
+    if proc.returncode != 0:
+        msg = (proc.stderr or "").strip().splitlines()[-1:] or ["decode error"]
+        raise ValueError(f"corrupt audio stream: {msg[0][:200]}")
+
+
 def _probe_with_ffprobe(path: Path) -> AudioQuality:
     """Fallback probe for containers mutagen cannot parse (fragmented m4a)."""
     ffprobe = shutil.which("ffprobe")
@@ -139,6 +200,8 @@ def _probe_with_ffprobe(path: Path) -> AudioQuality:
     channels = _int(stream.get("channels"))
     bits = _int(stream.get("bits_per_raw_sample") or stream.get("bits_per_sample"))
     duration = _float(fmt.get("duration"))
+    if duration is None or duration <= 0:
+        duration = _probe_packet_duration_ffprobe(ffprobe, path)
     bitrate = _int(fmt.get("bit_rate"))
     if bitrate:
         bitrate //= 1000
@@ -223,6 +286,10 @@ def probe_file(path: Path) -> AudioQuality:
     if bitrate is not None:
         bitrate = max(0, int(bitrate))
 
+    if duration is None or duration <= 0 or (bitrate in (None, 0) and not lossless):
+        if shutil.which("ffprobe"):
+            return _probe_with_ffprobe(path)
+
     return AudioQuality(
         container=container,
         codec=codec,
@@ -238,8 +305,11 @@ def probe_file(path: Path) -> AudioQuality:
 
 
 async def verify_file(path: str | Path) -> AudioQuality:
-    """Probe a staged download before it is allowed to replace a good copy."""
-    return await asyncio.to_thread(probe_file, Path(path))
+    """Probe and decode-check a staged file before it replaces a library copy."""
+    file_path = Path(path)
+    info = await asyncio.to_thread(probe_file, file_path)
+    await asyncio.to_thread(_verify_decode_with_ffmpeg, file_path)
+    return info
 
 
 async def _source_id(track_id: int, path: str | Path) -> int | None:
@@ -260,7 +330,7 @@ async def _source_id(track_id: int, path: str | Path) -> int | None:
         """
         SELECT id FROM track_sources
         WHERE connector = 'local' AND track_id = :t
-        ORDER BY updated_at DESC
+        ORDER BY permanent DESC, updated_at DESC NULLS LAST
         LIMIT 1
         """,
         {"t": track_id},
@@ -392,7 +462,7 @@ async def scan(
         FROM track_sources s
         LEFT JOIN track_quality q ON q.track_id = s.track_id
         WHERE {where}
-        ORDER BY s.track_id, s.updated_at DESC
+        ORDER BY s.track_id, s.permanent DESC, s.updated_at DESC NULLS LAST
         LIMIT :limit
         """,
         params,
@@ -547,7 +617,7 @@ async def overview(days: int = 30) -> dict[str, Any]:
             SELECT DISTINCT ON (track_id) id, track_id, updated_at
             FROM track_sources
             WHERE connector = 'local' AND file_path IS NOT NULL AND available
-            ORDER BY track_id, updated_at DESC
+            ORDER BY track_id, permanent DESC, updated_at DESC NULLS LAST
         )
     """
     library_row = await db.fetch_one(
@@ -638,6 +708,19 @@ def _iso(value: Any) -> str | None:
     return value.isoformat() if hasattr(value, "isoformat") else str(value)
 
 
+_CURRENT_EQUIV_SQL = """
+    (CASE
+        WHEN q.track_id IS NULL OR q.error IS NOT NULL OR COALESCE(q.tier, 0) = 0 THEN NULL
+        WHEN q.lossless THEN CASE WHEN COALESCE(q.bit_depth, 16) >= 24 THEN 95 ELSE 85 END
+        WHEN COALESCE(q.bitrate_kbps, 0) >= 318 THEN 65
+        WHEN COALESCE(q.bitrate_kbps, 0) >= 254 THEN 60
+        WHEN COALESCE(q.bitrate_kbps, 0) >= 190 THEN 55
+        WHEN COALESCE(q.bitrate_kbps, 0) >= 126 THEN 50
+        ELSE 40
+    END)
+"""
+
+
 async def list_tracks(
     *,
     days: int = 30,
@@ -651,6 +734,10 @@ async def list_tracks(
     query: str | None = None,
     played: bool | None = None,
     downloaded: bool | None = None,
+    can_upgrade: bool | None = None,
+    corrupt: bool | None = None,
+    redownloadable: bool | None = None,
+    duplicates: bool | None = None,
     sort: str = "worst",
 ) -> dict[str, Any]:
     days = max(0, int(days))
@@ -661,54 +748,81 @@ async def list_tracks(
     params: dict[str, Any] = {"days": window_days, "limit": limit, "offset": offset}
 
     if max_bitrate is not None:
-        clauses.append("q.bitrate_kbps IS NOT NULL AND q.bitrate_kbps <= :max_bitrate")
+        clauses.append("e.bitrate_kbps IS NOT NULL AND e.bitrate_kbps <= :max_bitrate")
         params["max_bitrate"] = int(max_bitrate)
     if min_bitrate is not None:
-        clauses.append("q.bitrate_kbps IS NOT NULL AND q.bitrate_kbps >= :min_bitrate")
+        clauses.append("e.bitrate_kbps IS NOT NULL AND e.bitrate_kbps >= :min_bitrate")
         params["min_bitrate"] = int(min_bitrate)
     if lossless is not None:
-        clauses.append("q.lossless = :lossless")
+        clauses.append("e.lossless = :lossless")
         params["lossless"] = bool(lossless)
     if codec:
-        clauses.append("lower(coalesce(q.codec, '')) = :codec")
+        clauses.append("lower(coalesce(e.codec, '')) = :codec")
         params["codec"] = codec.lower()
     if tier is not None:
         if int(tier) == TIER_UNKNOWN:
             clauses.append(
-                "(q.track_id IS NULL OR q.error IS NOT NULL OR q.tier = 0)"
+                "(e.quality_missing OR e.error IS NOT NULL OR e.tier = 0)"
             )
         else:
-            clauses.append("q.tier = :tier")
+            clauses.append("e.tier = :tier")
             params["tier"] = int(tier)
+    if corrupt is True:
+        clauses.append("e.error IS NOT NULL")
+    elif corrupt is False:
+        clauses.append("e.error IS NULL")
     if query:
         clauses.append(
-            "(t.title ILIKE :query OR t.artists_text ILIKE :query)"
+            "(e.title ILIKE :query OR e.artists_text ILIKE :query)"
         )
         params["query"] = f"%{query.strip()}%"
     if played is True:
-        clauses.append("ev.track_id IS NOT NULL")
+        clauses.append("e.played")
     elif played is False:
-        clauses.append("ev.track_id IS NULL")
+        clauses.append("NOT e.played")
     if downloaded is True:
-        clauses.append("l.updated_at >= NOW() - make_interval(days => :days)")
+        clauses.append("e.updated_at >= NOW() - make_interval(days => :days)")
+    if can_upgrade is True:
+        clauses.append("e.can_upgrade")
+    elif can_upgrade is False:
+        clauses.append("NOT e.can_upgrade")
+    if redownloadable is True:
+        clauses.append("(NOT e.any_permanent AND e.best_tier IS NOT NULL)")
+    elif redownloadable is False:
+        clauses.append("(e.any_permanent OR e.best_tier IS NULL)")
+    if duplicates is True:
+        clauses.append("e.local_count > 1")
 
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     order = {
-        "worst": "q.tier ASC NULLS LAST, q.bitrate_kbps ASC NULLS LAST, ev.plays DESC NULLS LAST",
-        "bitrate_asc": "q.bitrate_kbps ASC NULLS LAST",
-        "bitrate_desc": "q.bitrate_kbps DESC NULLS LAST",
-        "plays_desc": "ev.plays DESC NULLS LAST",
-        "downloaded_desc": "l.updated_at DESC",
-        "title": "t.title ASC",
-    }.get(sort, "q.tier ASC NULLS LAST, q.bitrate_kbps ASC NULLS LAST")
+        "worst": "(e.error IS NOT NULL) DESC, e.tier ASC NULLS LAST, e.bitrate_kbps ASC NULLS LAST, e.plays DESC NULLS LAST",
+        "can_upgrade_desc": "e.can_upgrade DESC, (COALESCE(e.best_tier, 0) - COALESCE(e.current_equiv, 0)) DESC, e.plays DESC NULLS LAST, e.tier ASC NULLS LAST",
+        "best_tier_desc": "e.best_tier DESC NULLS LAST, e.can_upgrade DESC, e.tier ASC NULLS LAST",
+        "bitrate_asc": "e.bitrate_kbps ASC NULLS LAST",
+        "bitrate_desc": "e.bitrate_kbps DESC NULLS LAST",
+        "plays_desc": "e.plays DESC NULLS LAST",
+        "downloaded_desc": "e.updated_at DESC",
+        "title": "e.title ASC",
+    }.get(sort, "(e.error IS NOT NULL) DESC, e.tier ASC NULLS LAST, e.bitrate_kbps ASC NULLS LAST")
 
     rows = await db.fetch_all(
         f"""
-        WITH local AS (
-            SELECT DISTINCT ON (track_id) id, track_id, file_path, updated_at, permanent
+        WITH local_agg AS (
+            SELECT track_id,
+                   count(*) AS local_count,
+                   bool_or(permanent) AS any_permanent
             FROM track_sources
             WHERE connector = 'local' AND file_path IS NOT NULL AND available
-            ORDER BY track_id, updated_at DESC
+            GROUP BY track_id
+        ),
+        local AS (
+            SELECT DISTINCT ON (s.track_id)
+                   s.id, s.track_id, s.file_path, s.updated_at, s.permanent,
+                   la.local_count, la.any_permanent
+            FROM track_sources s
+            JOIN local_agg la ON la.track_id = s.track_id
+            WHERE s.connector = 'local' AND s.file_path IS NOT NULL AND s.available
+            ORDER BY s.track_id, s.permanent DESC, s.updated_at DESC NULLS LAST
         ),
         plays AS (
             SELECT track_id, count(*) AS plays,
@@ -717,26 +831,46 @@ async def list_tracks(
             WHERE type = 'play' AND track_id IS NOT NULL
               AND COALESCE(occurred_at, received_at) >= NOW() - make_interval(days => :days)
             GROUP BY track_id
+        ),
+        enriched AS (
+            SELECT t.id, t.title, t.artists, t.artists_text, t.album, t.duration_sec,
+                   l.id AS source_id, l.file_path, l.updated_at, l.permanent,
+                   l.local_count, l.any_permanent,
+                   (q.track_id IS NULL) AS quality_missing,
+                   q.container, q.codec, q.bitrate_kbps, q.sample_rate, q.bit_depth,
+                   q.channels, q.lossless, q.tier, q.measured_at, q.error,
+                   {_CURRENT_EQUIV_SQL} AS current_equiv,
+                   (ev.track_id IS NOT NULL) AS played,
+                   COALESCE(ev.plays, 0) AS plays,
+                   ev.last_played,
+                   best.connector AS best_connector, best.quality_tier AS best_tier,
+                   j.status AS job_status, j.error AS job_error, j.updated_at AS job_updated_at,
+                   (
+                       NOT l.any_permanent
+                       AND best.quality_tier IS NOT NULL
+                       AND best.quality_tier > 0
+                       AND ({_CURRENT_EQUIV_SQL} IS NULL OR best.quality_tier > {_CURRENT_EQUIV_SQL})
+                   ) AS can_upgrade
+            FROM local l
+            JOIN tracks t ON t.id = l.track_id
+            LEFT JOIN track_quality q ON q.track_id = l.track_id
+            LEFT JOIN plays ev ON ev.track_id = l.track_id
+            LEFT JOIN download_jobs j ON j.track_id = l.track_id
+            LEFT JOIN LATERAL (
+                SELECT s2.connector, s2.quality_tier
+                FROM track_sources s2
+                WHERE s2.track_id = l.track_id
+                  AND s2.connector != 'local' AND s2.available
+                  AND NOT EXISTS (
+                      SELECT 1 FROM source_accounts sa
+                      WHERE sa.connector = s2.connector AND sa.enabled = FALSE
+                  )
+                ORDER BY s2.quality_tier DESC, s2.connector
+                LIMIT 1
+            ) best ON TRUE
         )
-        SELECT t.id, t.title, t.artists, t.album, t.duration_sec,
-               l.id AS source_id, l.file_path, l.updated_at, l.permanent,
-               q.container, q.codec, q.bitrate_kbps, q.sample_rate, q.bit_depth,
-               q.channels, q.lossless, q.tier, q.measured_at, q.error,
-               ev.plays, ev.last_played,
-               best.connector AS best_connector, best.quality_tier AS best_tier,
-               count(*) OVER() AS total
-        FROM local l
-        JOIN tracks t ON t.id = l.track_id
-        LEFT JOIN track_quality q ON q.track_id = l.track_id
-        LEFT JOIN plays ev ON ev.track_id = l.track_id
-        LEFT JOIN LATERAL (
-            SELECT s2.connector, s2.quality_tier
-            FROM track_sources s2
-            WHERE s2.track_id = l.track_id
-              AND s2.connector != 'local' AND s2.available
-            ORDER BY s2.quality_tier DESC, s2.connector
-            LIMIT 1
-        ) best ON TRUE
+        SELECT e.*, count(*) OVER() AS total
+        FROM enriched e
         {where}
         ORDER BY {order}
         LIMIT :limit OFFSET :offset
@@ -748,22 +882,11 @@ async def list_tracks(
     total = 0
     for row in rows:
         total = int(row.get("total") or 0)
-        current_equiv = _current_equiv(
-            row.get("tier"),
-            row.get("lossless"),
-            row.get("bit_depth"),
-            row.get("bitrate_kbps"),
-        )
         best_tier = row.get("best_tier")
-        permanent = bool(row.get("permanent"))
-        can_upgrade = bool(
-            not permanent
-            and best_tier is not None
-            and int(best_tier) > 0
-            and (current_equiv is None or int(best_tier) > current_equiv)
-        )
+        permanent = bool(row.get("any_permanent") or row.get("permanent"))
+        can_upgrade_val = bool(row.get("can_upgrade"))
         quality = None
-        if row.get("codec") is not None or row.get("tier") is not None:
+        if not row.get("quality_missing") and (row.get("codec") is not None or row.get("tier") is not None):
             quality = {
                 "container": row.get("container"),
                 "codec": row.get("codec"),
@@ -776,6 +899,16 @@ async def list_tracks(
                 "measuredAt": _iso(row.get("measured_at")),
                 "error": row.get("error"),
             }
+        job_status = row.get("job_status")
+        job_info = (
+            {
+                "status": job_status,
+                "error": row.get("job_error"),
+                "updatedAt": _iso(row.get("job_updated_at")),
+            }
+            if job_status
+            else None
+        )
         items.append(
             {
                 "id": str(row["id"]),
@@ -785,6 +918,7 @@ async def list_tracks(
                 "durationSec": row.get("duration_sec"),
                 "filePath": row.get("file_path"),
                 "permanent": permanent,
+                "localCount": int(row.get("local_count") or 1),
                 "downloadedAt": _iso(row.get("updated_at")),
                 "quality": quality,
                 "plays": int(row.get("plays") or 0),
@@ -798,7 +932,9 @@ async def list_tracks(
                     if best_tier is not None
                     else None
                 ),
-                "canUpgrade": can_upgrade,
+                "hasRemote": best_tier is not None,
+                "canUpgrade": can_upgrade_val,
+                "job": job_info,
             }
         )
     return {"items": items, "total": total, "limit": limit, "offset": offset}
@@ -818,8 +954,10 @@ async def _drop_orphan_quality(track_id: int) -> None:
     )
 
 
-async def _quarantine_file(track_id: int, path: Path, prefix: str) -> int:
-    root = Path(settings.music_dir) / "_orphaned" / "quality"
+async def _quarantine_file(
+    track_id: int, path: Path, prefix: str, *, subdir: str = "quality"
+) -> int:
+    root = Path(settings.music_dir) / "_orphaned" / subdir
     root.mkdir(parents=True, exist_ok=True)
     destination = root / f"{prefix}-{track_id}-{uuid.uuid4().hex[:8]}-{path.name}"
     size = path.stat().st_size if path.is_file() else 0
@@ -827,8 +965,15 @@ async def _quarantine_file(track_id: int, path: Path, prefix: str) -> int:
     return size
 
 
-async def quarantine_old_copies(track_id: int, keep_path: str | Path) -> dict[str, int]:
-    """Remove other local rows/files after a force re-download.
+async def quarantine_old_copies(
+    track_id: int,
+    keep_path: str | Path,
+    *,
+    include_permanent: bool = False,
+    subdir: str = "quality",
+    prefix: str = "replaced",
+) -> dict[str, int]:
+    """Remove other local rows/files after a force re-download or replacement.
 
     The new file is already finalized and measured; old files are moved to
     _orphaned (reversible), never unlinked.
@@ -845,13 +990,13 @@ async def quarantine_old_copies(track_id: int, keep_path: str | Path) -> dict[st
     moved = 0
     bytes_moved = 0
     for row in rows:
-        if row["permanent"]:
+        if row["permanent"] and not include_permanent:
             continue
         path = Path(row["file_path"]) if row["file_path"] else None
         try:
             if path and path.is_file():
                 size = path.stat().st_size
-                await _quarantine_file(track_id, path, "replaced")
+                await _quarantine_file(track_id, path, prefix, subdir=subdir)
                 bytes_moved += size
                 moved += 1
         except Exception as exc:  # noqa: BLE001 — the new copy is already in place
@@ -907,10 +1052,80 @@ async def delete_local(track_ids: list[int]) -> dict[str, Any]:
     }
 
 
+async def quarantine_corrupt_nonpermanent_duplicates(
+    track_ids: list[int] | None = None,
+) -> dict[str, int]:
+    """Quarantine corrupt non-permanent local copies when the track has a permanent/valid copy."""
+    params: dict[str, Any] = {}
+    filter_sql = ""
+    if track_ids:
+        names = []
+        for idx, tid in enumerate(track_ids):
+            k = f"tid{idx}"
+            names.append(f":{k}")
+            params[k] = int(tid)
+        filter_sql = f"AND track_id IN ({', '.join(names)})"
+
+    multi_rows = await db.fetch_all(
+        f"""
+        SELECT track_id
+        FROM track_sources
+        WHERE connector = 'local' AND available {filter_sql}
+        GROUP BY track_id
+        HAVING count(*) > 1
+        """,
+        params,
+    )
+    cleaned = 0
+    re_measured = 0
+    for mr in multi_rows:
+        tid = int(mr["track_id"])
+        copies = await db.fetch_all(
+            """
+            SELECT id, file_path, permanent
+            FROM track_sources
+            WHERE track_id = :t AND connector = 'local' AND available
+            ORDER BY permanent DESC, updated_at DESC NULLS LAST
+            """,
+            {"t": tid},
+        )
+        good_copy: dict[str, Any] | None = None
+        bad_nonperm: list[dict[str, Any]] = []
+        for c in copies:
+            p = Path(c["file_path"]) if c.get("file_path") else None
+            is_ok = False
+            if p and p.is_file():
+                try:
+                    await asyncio.to_thread(probe_file, p)
+                    is_ok = True
+                except Exception:  # noqa: BLE001
+                    is_ok = False
+            if is_ok and good_copy is None:
+                good_copy = c
+            elif not is_ok and not c["permanent"]:
+                bad_nonperm.append(c)
+
+        if good_copy is not None and bad_nonperm:
+            for bad in bad_nonperm:
+                p = Path(bad["file_path"]) if bad.get("file_path") else None
+                try:
+                    if p and p.is_file():
+                        await _quarantine_file(tid, p, "corrupt-dup")
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("quarantine corrupt dup %s: %s", p, exc)
+                await db.execute("DELETE FROM track_sources WHERE id = :i", {"i": bad["id"]})
+                cleaned += 1
+            if good_copy.get("file_path"):
+                await measure_track(tid, good_copy["file_path"], source_id=int(good_copy["id"]))
+                re_measured += 1
+    return {"cleanedDuplicates": cleaned, "reMeasured": re_measured}
+
+
 async def redownload(track_ids: list[int]) -> dict[str, Any]:
     from . import downloader
 
     queued = 0
+    cleaned_duplicates = 0
     skipped: list[dict[str, str]] = []
     for track_id in dict.fromkeys(int(v) for v in track_ids):
         local = await db.fetch_all(
@@ -921,16 +1136,26 @@ async def redownload(track_ids: list[int]) -> dict[str, Any]:
             {"t": track_id},
         )
         if local and any(row["permanent"] for row in local):
-            skipped.append(
-                {"trackId": str(track_id), "reason": "загруженный пользователем файл защищён"}
-            )
+            dup_res = await quarantine_corrupt_nonpermanent_duplicates([track_id])
+            if dup_res["cleanedDuplicates"] > 0:
+                cleaned_duplicates += dup_res["cleanedDuplicates"]
+                skipped.append(
+                    {
+                        "trackId": str(track_id),
+                        "reason": f"битый дубль убран ({dup_res['cleanedDuplicates']}), сохранён загруженный файл",
+                    }
+                )
+            else:
+                skipped.append(
+                    {"trackId": str(track_id), "reason": "загруженный пользователем файл защищён"}
+                )
             continue
         job_id = await downloader.enqueue(track_id, force=True)
         if job_id is None:
             skipped.append({"trackId": str(track_id), "reason": "уже в очереди"})
         else:
             queued += 1
-    return {"queued": queued, "skipped": skipped}
+    return {"queued": queued, "cleanedDuplicates": cleaned_duplicates, "skipped": skipped}
 
 
 async def _cli() -> None:

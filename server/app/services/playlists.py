@@ -147,8 +147,15 @@ async def list_playlists(
         where = f"WHERE {visible}"
         total_sql = f"SELECT COUNT(*) AS n FROM playlists p WHERE {visible}"
     else:
-        where = "WHERE p.user_id = :u"
-        total_sql = "SELECT COUNT(*) AS n FROM playlists p WHERE p.user_id = :u"
+        visible_own = """
+            p.user_id = :u
+            AND NOT (
+                p.source = 'recommendation' AND p.is_system = TRUE
+                AND NOT EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.playlist_id = p.id)
+            )
+        """
+        where = f"WHERE {visible_own}"
+        total_sql = f"SELECT COUNT(*) AS n FROM playlists p WHERE {visible_own}"
 
     total = await db.fetch_one(total_sql, {"u": user_id})
     rows = await db.fetch_all(

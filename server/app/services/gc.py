@@ -16,11 +16,17 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
+
+import sqlalchemy
 
 from .. import db
 from ..config import settings
 
 log = logging.getLogger("kwhale.gc")
+
+_GC_BATCH_SIZE = 500
+_GC_STATEMENT_TIMEOUT_MS = 120_000
 
 # a track belongs to a liked album (normalized album title + element-wise artist)
 TRACK_IN_LIKED_ALBUM_SQL = """
@@ -61,6 +67,25 @@ TRACK_IN_LIKED_ARTIST_SQL = """
         )
     )
 """
+
+
+async def _delete_in_batches(sql: str, params: dict[str, Any] | None = None) -> int:
+    """Delete matching rows in bounded transactions to avoid statement timeouts and long locks."""
+    total = 0
+    payload: dict[str, Any] = {**(params or {}), "batch": _GC_BATCH_SIZE}
+    while True:
+        async with db.batch() as conn:
+            if settings.db_statement_timeout_ms > 0:
+                timeout_ms = max(settings.db_statement_timeout_ms, _GC_STATEMENT_TIMEOUT_MS)
+                await conn.execute(
+                    sqlalchemy.text(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+                )
+            rows = await db.execute_returning(sql, payload)
+        if not rows:
+            return total
+        total += len(rows)
+        if len(rows) < _GC_BATCH_SIZE:
+            return total
 
 
 async def purge_search_cache() -> int:
@@ -114,85 +139,129 @@ async def run_gc() -> dict[str, int]:
         await db.execute("DELETE FROM track_sources WHERE id = :i", {"i": row["id"]})
 
     # 2. ephemeral tracks (favorites, liked albums, playlists, and active embeds pin their tracks)
-    deleted = await db.execute_returning(
+    stats["tracks_deleted"] = await _delete_in_batches(
         f"""
+        WITH victims AS (
+            SELECT t.id
+            FROM tracks t
+            WHERE t.last_seen_at < NOW() - make_interval(days => :ttl)
+              AND NOT EXISTS (SELECT 1 FROM favorites f WHERE f.track_id = t.id)
+              AND NOT EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.track_id = t.id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM embed_widget_tracks ewt
+                  JOIN embed_widgets ew ON ew.id = ewt.widget_id
+                  WHERE ew.active AND ewt.track_id = t.id
+              )
+              AND NOT EXISTS (SELECT 1 FROM download_jobs dj
+                              WHERE dj.track_id = t.id AND dj.status IN ('pending', 'running'))
+              AND NOT EXISTS (SELECT 1 FROM track_sources s
+                              WHERE s.track_id = t.id AND s.connector = 'local')
+              AND NOT {TRACK_IN_LIKED_ALBUM_SQL}
+              AND NOT {TRACK_IN_LIKED_ARTIST_SQL}
+            LIMIT :batch
+        )
         DELETE FROM tracks t
-        WHERE t.last_seen_at < NOW() - make_interval(days => :ttl)
-          AND NOT EXISTS (SELECT 1 FROM favorites f WHERE f.track_id = t.id)
-          AND NOT EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.track_id = t.id)
-          AND NOT EXISTS (
-              SELECT 1 FROM embed_widget_tracks ewt
-              JOIN embed_widgets ew ON ew.id = ewt.widget_id
-              WHERE ew.active AND ewt.track_id = t.id
-          )
-          AND NOT EXISTS (SELECT 1 FROM download_jobs dj
-                          WHERE dj.track_id = t.id AND dj.status IN ('pending', 'running'))
-          AND NOT EXISTS (SELECT 1 FROM track_sources s
-                          WHERE s.track_id = t.id AND s.connector = 'local')
-          AND NOT {TRACK_IN_LIKED_ALBUM_SQL}
-          AND NOT {TRACK_IN_LIKED_ARTIST_SQL}
+        USING victims v
+        WHERE t.id = v.id
         RETURNING t.id
         """,
         {"ttl": settings.ephemeral_ttl_days},
     )
-    stats["tracks_deleted"] = len(deleted)
 
     # 3. ephemeral albums: keep if liked, if the artist is liked, pinned by an
     #    active embed widget, if a local track matches, or if a liked track's album matches
-    deleted_albums = await db.execute_returning(
+    stats["albums_deleted"] = await _delete_in_batches(
         """
+        WITH victims AS (
+            SELECT a.id
+            FROM albums a
+            WHERE a.last_seen_at < NOW() - make_interval(days => :ttl)
+              AND NOT EXISTS (SELECT 1 FROM favorite_albums fa WHERE fa.album_id = a.id)
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM favorite_artists far
+                  JOIN artists liked ON liked.id = far.artist_id
+                  JOIN artists aar ON aar.id = a.artist_id
+                  WHERE public.artist_matches(aar.name, liked.name)
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM embed_widgets ew
+                  WHERE ew.active
+                    AND ((ew.kind = 'album' AND ew.entity_id = a.id)
+                         OR (ew.kind = 'artist' AND ew.entity_id = a.artist_id))
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM tracks t
+                  JOIN track_sources s ON s.track_id = t.id AND s.connector = 'local'
+                  WHERE lower(regexp_replace(t.album, '\\s+', '', 'g'))
+                      = lower(regexp_replace(a.title, '\\s+', '', 'g'))
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM favorites f
+                  JOIN tracks t ON t.id = f.track_id
+                  WHERE t.album IS NOT NULL
+                    AND lower(regexp_replace(t.album, '\\s+', '', 'g'))
+                        = lower(regexp_replace(a.title, '\\s+', '', 'g'))
+                    AND EXISTS (
+                        SELECT 1 FROM unnest(t.artists) AS an
+                        JOIN artists ar2 ON ar2.id = a.artist_id
+                        WHERE artist_matches(an, ar2.name)
+                    )
+              )
+            LIMIT :batch
+        )
         DELETE FROM albums a
-        WHERE a.last_seen_at < NOW() - make_interval(days => :ttl)
-          AND NOT EXISTS (SELECT 1 FROM favorite_albums fa WHERE fa.album_id = a.id)
-          AND NOT EXISTS (SELECT 1 FROM favorite_artists far WHERE far.artist_id = a.artist_id)
-          AND NOT EXISTS (
-              SELECT 1 FROM embed_widgets ew
-              WHERE ew.active
-                AND ((ew.kind = 'album' AND ew.entity_id = a.id)
-                     OR (ew.kind = 'artist' AND ew.entity_id = a.artist_id))
-          )
-          AND NOT EXISTS (
-              SELECT 1 FROM tracks t
-              JOIN track_sources s ON s.track_id = t.id AND s.connector = 'local'
-              WHERE lower(regexp_replace(t.album, '\\s+', '', 'g'))
-                  = lower(regexp_replace(a.title, '\\s+', '', 'g'))
-          )
-          AND NOT EXISTS (
-              SELECT 1 FROM favorites f
-              JOIN tracks t ON t.id = f.track_id
-              WHERE t.album IS NOT NULL
-                AND lower(regexp_replace(t.album, '\\s+', '', 'g'))
-                    = lower(regexp_replace(a.title, '\\s+', '', 'g'))
-                AND EXISTS (
-                    SELECT 1 FROM unnest(t.artists) AS an
-                    JOIN artists ar2 ON ar2.id = a.artist_id
-                    WHERE artist_matches(an, ar2.name)
-                )
-          )
+        USING victims v
+        WHERE a.id = v.id
         RETURNING a.id
         """,
         {"ttl": settings.ephemeral_ttl_days},
     )
-    stats["albums_deleted"] = len(deleted_albums)
 
     # 4. ephemeral artists (no albums left after the album sweep; liked artists,
-    #    active artist embeds, and artists of liked tracks are pinned)
-    deleted_artists = await db.execute_returning(
-        f"""
+    #    active artist embeds, and artists of liked tracks are pinned).
+    #    Precompute liked-artist norms once per batch so Postgres hash-probes instead of
+    #    running artist_tokens() per artist x favorite track.
+    stats["artists_deleted"] = await _delete_in_batches(
+        """
+        WITH liked_artist_norms AS (
+            SELECT DISTINCT norm
+            FROM (
+                SELECT public.artist_norm_imm(an) AS norm
+                FROM favorites f
+                JOIN tracks t ON t.id = f.track_id
+                CROSS JOIN LATERAL unnest(t.artists) AS an
+                UNION ALL
+                SELECT tok AS norm
+                FROM favorites f
+                JOIN tracks t ON t.id = f.track_id
+                CROSS JOIN LATERAL unnest(t.artists) AS an
+                CROSS JOIN LATERAL unnest(public.artist_tokens(an)) AS tok
+            ) s
+        ),
+        victims AS (
+            SELECT ar.id
+            FROM artists ar
+            WHERE ar.last_seen_at < NOW() - make_interval(days => :ttl)
+              AND NOT EXISTS (SELECT 1 FROM albums al WHERE al.artist_id = ar.id)
+              AND NOT EXISTS (SELECT 1 FROM favorite_artists far WHERE far.artist_id = ar.id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM embed_widgets ew
+                  WHERE ew.active AND ew.kind = 'artist' AND ew.entity_id = ar.id
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM liked_artist_norms lan
+                  WHERE lan.norm = public.artist_norm_imm(ar.name)
+              )
+            LIMIT :batch
+        )
         DELETE FROM artists ar
-        WHERE ar.last_seen_at < NOW() - make_interval(days => :ttl)
-          AND NOT EXISTS (SELECT 1 FROM albums al WHERE al.artist_id = ar.id)
-          AND NOT EXISTS (SELECT 1 FROM favorite_artists far WHERE far.artist_id = ar.id)
-          AND NOT EXISTS (
-              SELECT 1 FROM embed_widgets ew
-              WHERE ew.active AND ew.kind = 'artist' AND ew.entity_id = ar.id
-          )
-          AND NOT {ARTIST_IN_LIKED_TRACK_SQL}
+        USING victims v
+        WHERE ar.id = v.id
         RETURNING ar.id
         """,
         {"ttl": settings.ephemeral_ttl_days},
     )
-    stats["artists_deleted"] = len(deleted_artists)
 
     # 5. search cache
     stats["cache_deleted"] = await purge_search_cache()
@@ -232,28 +301,34 @@ async def run_gc() -> dict[str, int]:
         JOIN tracks t ON t.id = ewt.track_id
         WHERE ew.active AND COALESCE(t.cover_url, '') <> ''
     """
-    deleted_images = await db.execute_returning(
+    stats["images_deleted"] = await _delete_in_batches(
         f"""
-        WITH pinned AS ({pinned_urls})
+        WITH pinned AS ({pinned_urls}),
+        victims AS (
+            SELECT i.id
+            FROM images i
+            WHERE i.id <> 'placeholder'
+              AND COALESCE(i.last_accessed_at, i.fetched_at, i.created_at)
+                  < NOW() - make_interval(days => :ttl)
+              AND NOT EXISTS (SELECT 1 FROM pinned p WHERE p.url = i.source_url)
+              AND NOT EXISTS (SELECT 1 FROM playlists pl WHERE pl.cover_image_id = i.id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM share_links sl
+                  WHERE sl.image_id = i.id AND sl.expires_at > NOW()
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM embed_widgets ew
+                  WHERE ew.active AND ew.image_id = i.id
+              )
+            LIMIT :batch
+        )
         DELETE FROM images i
-        WHERE i.id <> 'placeholder'
-          AND COALESCE(i.last_accessed_at, i.fetched_at, i.created_at)
-              < NOW() - make_interval(days => :ttl)
-          AND NOT EXISTS (SELECT 1 FROM pinned p WHERE p.url = i.source_url)
-          AND NOT EXISTS (SELECT 1 FROM playlists pl WHERE pl.cover_image_id = i.id)
-          AND NOT EXISTS (
-              SELECT 1 FROM share_links sl
-              WHERE sl.image_id = i.id AND sl.expires_at > NOW()
-          )
-          AND NOT EXISTS (
-              SELECT 1 FROM embed_widgets ew
-              WHERE ew.active AND ew.image_id = i.id
-          )
+        USING victims v
+        WHERE i.id = v.id
         RETURNING i.id
         """,
         {"ttl": settings.image_cache_ttl_days},
     )
-    stats["images_deleted"] = len(deleted_images)
 
     # Stale artist sync states (one row per artist) are tiny, but keep the
     # table bounded: non-liked states older than a month can be dropped.
@@ -269,15 +344,21 @@ async def run_gc() -> dict[str, int]:
     )
 
     # 7. raw events retention (§10: default 180 days), idempotency keys & expired refresh tokens
-    deleted_events = await db.execute_returning(
+    stats["events_deleted"] = await _delete_in_batches(
         """
-        DELETE FROM events
-        WHERE COALESCE(occurred_at, received_at) < NOW() - make_interval(days => :days)
-        RETURNING id
+        WITH victims AS (
+            SELECT e.id
+            FROM events e
+            WHERE COALESCE(e.occurred_at, e.received_at) < NOW() - make_interval(days => :days)
+            LIMIT :batch
+        )
+        DELETE FROM events e
+        USING victims v
+        WHERE e.id = v.id
+        RETURNING e.id
         """,
         {"days": settings.events_retention_days},
     )
-    stats["events_deleted"] = len(deleted_events)
 
     await db.execute(
         "DELETE FROM idempotency_keys WHERE created_at < NOW() - INTERVAL '7 days'"

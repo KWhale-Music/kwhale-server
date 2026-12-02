@@ -81,7 +81,7 @@ async def _censorship_states(track_ids: list[int], user_id: int | None) -> set[i
     params["u"] = user_id
     rows = await db.fetch_all(
         f"SELECT track_id FROM censorship_reports "
-        f"WHERE user_id = :u AND track_id IN ({', '.join(placeholders)})",
+        f"WHERE user_id = :u AND status = 'pending' AND track_id IN ({', '.join(placeholders)})",
         params,
     )
     return {int(r["track_id"]) for r in rows}

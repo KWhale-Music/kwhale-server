@@ -8,7 +8,6 @@ last_seen_at and merge sources; nothing is duplicated.
 from __future__ import annotations
 
 import logging
-import re
 from datetime import date
 from typing import Any
 
@@ -17,8 +16,10 @@ from ..connectors.base import AlbumMeta, ArtistMeta
 from .dedup import normalize_artist
 from .normalize import (
     album_title_key,
+    can_split_comma_collab,
     derive_album_type,
     flatten_artist_names,
+    is_unambiguous_collab,
     split_artists_strict,
 )
 
@@ -306,24 +307,18 @@ async def ensure_album_by_title(
     return album_id
 
 
-_HAS_FEAT_RE = re.compile(r"\b(?:feat|ft|featuring)\b", re.IGNORECASE)
-
-
 async def resolve_artist_names(
     raw_names: list[str],
     corroborating: list[list[str]] | None = None,
 ) -> list[str]:
-    """Turn collab-packed names into participants — only with evidence.
+    """Turn collab-packed names into participants using unambiguous markers or evidence.
 
-    Sources pack collabs inconsistently: one sends ["Тимати,MOT,ЕГОР КРИД"],
-    another ["Тимати","MOT","ЕГОР КРИД"]. But some real names contain
-    separators ("Tyler, The Creator", "Simon & Garfunkel"), so blind splitting
-    materialises junk artists. Rules:
-      - "feat./ft./featuring" ALWAYS splits — the marker is unambiguous;
-      - comma/&/vs split only when supported: another source's artist list
-        carries ≥2 of the parts separately, or ≥2 parts already exist as
-        artist rows. Otherwise the name stays whole — a wrong whole beats a
-        shredded band.
+    Rules:
+      - Unambiguous markers ("feat./ft./при уч.", safe "A x B" with >=2 chars per side,
+        or 3+ clean comma items) split directly unless in the protected band allowlist.
+      - Two-part commas without '&' or epithets (", The ...") split when another source
+        confirms or >=1 participant already exists in `artists`.
+      - '&' / 'vs' split only when another source confirms >=2 parts or >=2 exist in DB.
     """
     names: list[str] = []
     for name in raw_names:
@@ -332,7 +327,7 @@ async def resolve_artist_names(
             if name and name not in names:
                 names.append(name)
             continue
-        if _HAS_FEAT_RE.search(name or ""):
+        if is_unambiguous_collab(name, parts):
             corroborated = True
         else:
             part_keys = {normalize_artist(p) for p in parts}
@@ -352,7 +347,7 @@ async def resolve_artist_names(
                     )
                     if row:
                         existing += 1
-                corroborated = existing >= 2
+                corroborated = existing >= 2 or can_split_comma_collab(name, parts, existing)
         chosen = parts if corroborated else [name]
         for p in chosen:
             if p and p not in names:
