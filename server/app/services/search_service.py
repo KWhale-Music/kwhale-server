@@ -737,6 +737,9 @@ async def search(
     user_id: int | None = None,
     wait_all: bool = False,
     with_dtos: bool = True,
+    *,
+    sections: tuple[str, ...] | None = None,
+    fast_wave_sec: float | None = None,
 ) -> dict[str, Any]:
     """Progressive two-wave pipeline:
     - wait_all=False (default): returns as soon as the first fast connector(s)
@@ -744,10 +747,13 @@ async def search(
       the remaining connectors and deduplicates/merges them into PostgreSQL.
     - wait_all=True: awaits all connectors (or any in-flight background merge)
       and returns the complete deduplicated result.
+    - ``sections`` restricts connector fan-out (e.g. ``("tracks",)`` avoids spawning
+      album/artist connector requests when only tracks are requested).
     """
     import asyncio
 
-    inflight_key = (query.strip().lower(), limit)
+    want_sections = tuple(dict.fromkeys(sections or ("tracks", "albums", "artists")))
+    inflight_key = (query.strip().lower(), limit, want_sections)
     # The ids-only cache is consumed by the API router (with_dtos=False).
     # Callers asking for full DTOs keep the old always-fresh behaviour.
     if not with_dtos:
@@ -771,27 +777,30 @@ async def search(
     connectors = await _active_connectors()
     task_entries: list[tuple[str, str, asyncio.Task]] = []
     for name, conn in connectors.items():
-        task_entries.append(
-            (name, "tracks", asyncio.create_task(_connector_search(name, conn, query, limit)))
-        )
-        task_entries.append(
-            (
-                name,
-                "albums",
-                asyncio.create_task(
-                    _cached_section(name, conn, query, limit, "albums", conn.search_albums)
-                ),
+        if "tracks" in want_sections:
+            task_entries.append(
+                (name, "tracks", asyncio.create_task(_connector_search(name, conn, query, limit)))
             )
-        )
-        task_entries.append(
-            (
-                name,
-                "artists",
-                asyncio.create_task(
-                    _cached_section(name, conn, query, limit, "artists", conn.search_artists)
-                ),
+        if "albums" in want_sections:
+            task_entries.append(
+                (
+                    name,
+                    "albums",
+                    asyncio.create_task(
+                        _cached_section(name, conn, query, limit, "albums", conn.search_albums)
+                    ),
+                )
             )
-        )
+        if "artists" in want_sections:
+            task_entries.append(
+                (
+                    name,
+                    "artists",
+                    asyncio.create_task(
+                        _cached_section(name, conn, query, limit, "artists", conn.search_artists)
+                    ),
+                )
+            )
 
     if not task_entries:
         result = await _persist_and_format(
@@ -808,7 +817,8 @@ async def search(
         )
     else:
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + FIRST_WAVE_TIMEOUT_SEC
+        wave_budget = FIRST_WAVE_TIMEOUT_SEC if fast_wave_sec is None else max(0.1, float(fast_wave_sec))
+        deadline = loop.time() + wave_budget
         task_map = {t: (name, kind) for name, kind, t in task_entries}
         track_tasks = [t for _n, kind, t in task_entries if kind == "tracks"]
         pending = set(task_map.keys())
@@ -832,9 +842,10 @@ async def search(
                         got_first_tracks = True
             if got_first_tracks:
                 if pending:
-                    _, pending = await asyncio.wait(pending, timeout=FIRST_WAVE_COALESCE_SEC)
+                    coalesce = min(FIRST_WAVE_COALESCE_SEC, wave_budget)
+                    _, pending = await asyncio.wait(pending, timeout=coalesce)
                 break
-            if all(t.done() for t in track_tasks):
+            if track_tasks and all(t.done() for t in track_tasks):
                 break
 
     track_metas: list[TrackMeta] = []
@@ -978,3 +989,30 @@ async def search_local_ids(query: str, limit: int = 50) -> list[int]:
         {"q": q, "l": limit},
     )
     return [r["id"] for r in rows]
+
+
+async def search_catalog_track_ids(query: str, limit: int = 25) -> list[int]:
+    """Instant Postgres-only search across local + cached catalog tracks (local first)."""
+    clean = query.strip()
+    if not clean:
+        return []
+    q = f"%{clean}%"
+    prefix = f"{clean}%"
+    rows = await db.fetch_all(
+        """
+        SELECT t.id
+        FROM tracks t
+        LEFT JOIN track_sources s
+          ON s.track_id = t.id AND s.connector = 'local' AND s.available
+        WHERE t.title ILIKE :q
+           OR t.artists_text ILIKE :q
+           OR COALESCE(t.album, '') ILIKE :q
+        GROUP BY t.id, t.title
+        ORDER BY bool_or(s.id IS NOT NULL) DESC,
+                 (t.title ILIKE :prefix) DESC,
+                 t.id DESC
+        LIMIT :l
+        """,
+        {"q": q, "prefix": prefix, "l": limit},
+    )
+    return [int(r["id"]) for r in rows]

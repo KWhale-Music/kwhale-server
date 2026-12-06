@@ -119,3 +119,13 @@ def test_canonical_path_collision():
     assert p.name == "Song [deadbeef].mp3"
     p2 = c.file_path("mp3", existing={"a/song [deadbeef].mp3"})
     assert "[deadbeef]" not in p2.name
+
+
+def test_canonical_path_never_produces_empty_artist_or_root_path():
+    for raw_artist in (".", ":/", "///", "   ", ""):
+        c = Canonical(title=":", artists=[raw_artist], album="..")
+        p = c.file_path("mp3")
+        assert not p.is_absolute()
+        assert p.parts[0] == "Unknown Artist"
+        assert p.parts[1] == "_Singles"
+        assert p.name == "Unknown Title.mp3"

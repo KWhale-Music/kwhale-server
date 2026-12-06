@@ -655,11 +655,30 @@ async def overview(days: int = 30) -> dict[str, Any]:
     )
     played = _shape_stats(played_row or {})
     played["estimated"] = played["unknown"]
+    pinned_row = await db.fetch_one(
+        local_cte
+        + """
+        , pinned AS (
+            SELECT track_id FROM favorites
+            UNION
+            SELECT track_id FROM playlist_tracks
+            UNION
+            SELECT track_id FROM embed_widget_tracks
+        )
+        SELECT
+            (SELECT count(*) FROM pinned p LEFT JOIN local l ON l.track_id = p.track_id WHERE l.track_id IS NULL) AS missing,
+            (SELECT count(*) FROM download_jobs WHERE status = 'failed') AS failed,
+            (SELECT count(*) FROM download_jobs WHERE status IN ('pending', 'running')) AS pending
+        """,
+    )
     return {
         "days": days,
         "library": _shape_stats(library_row or {}, with_bytes=True),
         "downloaded": _shape_stats(downloaded_row or {}, with_bytes=True),
         "played": played,
+        "missingCount": int((pinned_row or {}).get("missing") or 0),
+        "failedCount": int((pinned_row or {}).get("failed") or 0),
+        "pendingCount": int((pinned_row or {}).get("pending") or 0),
         "generatedAt": datetime.now(UTC).isoformat(),
     }
 
@@ -726,6 +745,8 @@ async def list_tracks(
     days: int = 30,
     limit: int = 50,
     offset: int = 0,
+    presence: str = "local",
+    connector: str | None = None,
     max_bitrate: int | None = None,
     min_bitrate: int | None = None,
     lossless: bool | None = None,
@@ -744,8 +765,32 @@ async def list_tracks(
     window_days = days if days > 0 else 36500
     limit = max(1, min(200, int(limit)))
     offset = max(0, int(offset))
+    presence_val = (presence or "local").strip().lower()
+    if presence_val not in {"local", "all", "missing", "failed", "pending"}:
+        presence_val = "local"
+    connector_val = (connector or "").strip().lower() or None
+
     clauses: list[str] = []
     params: dict[str, Any] = {"days": window_days, "limit": limit, "offset": offset}
+
+    if presence_val == "local":
+        clauses.append("e.has_local")
+    elif presence_val == "missing":
+        clauses.append("NOT e.has_local")
+    elif presence_val == "failed":
+        clauses.append("e.job_status = 'failed'")
+    elif presence_val == "pending":
+        clauses.append("e.job_status IN ('pending', 'running')")
+
+    if connector_val == "none":
+        clauses.append("e.best_tier IS NULL")
+    elif connector_val == "local":
+        clauses.append("e.has_local")
+    elif connector_val:
+        clauses.append(
+            "EXISTS (SELECT 1 FROM track_sources sc WHERE sc.track_id = e.id AND sc.connector = :connector)"
+        )
+        params["connector"] = connector_val
 
     if max_bitrate is not None:
         clauses.append("e.bitrate_kbps IS NOT NULL AND e.bitrate_kbps <= :max_bitrate")
@@ -772,10 +817,18 @@ async def list_tracks(
     elif corrupt is False:
         clauses.append("e.error IS NULL")
     if query:
-        clauses.append(
-            "(e.title ILIKE :query OR e.artists_text ILIKE :query)"
-        )
-        params["query"] = f"%{query.strip()}%"
+        q_clean = query.strip()
+        q_num = q_clean.lstrip("#")
+        if q_num.isdigit():
+            clauses.append(
+                "(e.id = :qid OR e.title ILIKE :query OR e.artists_text ILIKE :query)"
+            )
+            params["qid"] = int(q_num)
+        else:
+            clauses.append(
+                "(e.title ILIKE :query OR e.artists_text ILIKE :query)"
+            )
+        params["query"] = f"%{q_clean}%"
     if played is True:
         clauses.append("e.played")
     elif played is False:
@@ -795,15 +848,37 @@ async def list_tracks(
 
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     order = {
-        "worst": "(e.error IS NOT NULL) DESC, e.tier ASC NULLS LAST, e.bitrate_kbps ASC NULLS LAST, e.plays DESC NULLS LAST",
+        "worst": "(e.error IS NOT NULL) DESC, (e.job_status = 'failed') DESC, (NOT e.has_local) DESC, e.tier ASC NULLS LAST, e.bitrate_kbps ASC NULLS LAST, e.plays DESC NULLS LAST",
         "can_upgrade_desc": "e.can_upgrade DESC, (COALESCE(e.best_tier, 0) - COALESCE(e.current_equiv, 0)) DESC, e.plays DESC NULLS LAST, e.tier ASC NULLS LAST",
         "best_tier_desc": "e.best_tier DESC NULLS LAST, e.can_upgrade DESC, e.tier ASC NULLS LAST",
         "bitrate_asc": "e.bitrate_kbps ASC NULLS LAST",
         "bitrate_desc": "e.bitrate_kbps DESC NULLS LAST",
         "plays_desc": "e.plays DESC NULLS LAST",
-        "downloaded_desc": "e.updated_at DESC",
+        "downloaded_desc": "e.updated_at DESC NULLS LAST, e.id DESC",
         "title": "e.title ASC",
     }.get(sort, "(e.error IS NOT NULL) DESC, e.tier ASC NULLS LAST, e.bitrate_kbps ASC NULLS LAST")
+
+    if presence_val == "local":
+        base_cte = """
+        base_ids AS (
+            SELECT track_id FROM local
+        ),"""
+    else:
+        base_cte = """
+        pinned AS (
+            SELECT track_id FROM favorites
+            UNION
+            SELECT track_id FROM playlist_tracks
+            UNION
+            SELECT track_id FROM embed_widget_tracks
+            UNION
+            SELECT track_id FROM download_jobs
+        ),
+        base_ids AS (
+            SELECT track_id FROM local
+            UNION
+            SELECT track_id FROM pinned
+        ),"""
 
     rows = await db.fetch_all(
         f"""
@@ -824,6 +899,7 @@ async def list_tracks(
             WHERE s.connector = 'local' AND s.file_path IS NOT NULL AND s.available
             ORDER BY s.track_id, s.permanent DESC, s.updated_at DESC NULLS LAST
         ),
+        {base_cte}
         plays AS (
             SELECT track_id, count(*) AS plays,
                    max(COALESCE(occurred_at, received_at)) AS last_played
@@ -834,8 +910,9 @@ async def list_tracks(
         ),
         enriched AS (
             SELECT t.id, t.title, t.artists, t.artists_text, t.album, t.duration_sec,
-                   l.id AS source_id, l.file_path, l.updated_at, l.permanent,
-                   l.local_count, l.any_permanent,
+                   (l.track_id IS NOT NULL) AS has_local,
+                   l.id AS source_id, l.file_path, l.updated_at, COALESCE(l.permanent, FALSE) AS permanent,
+                   COALESCE(l.local_count, 0) AS local_count, COALESCE(l.any_permanent, FALSE) AS any_permanent,
                    (q.track_id IS NULL) AS quality_missing,
                    q.container, q.codec, q.bitrate_kbps, q.sample_rate, q.bit_depth,
                    q.channels, q.lossless, q.tier, q.measured_at, q.error,
@@ -843,31 +920,66 @@ async def list_tracks(
                    (ev.track_id IS NOT NULL) AS played,
                    COALESCE(ev.plays, 0) AS plays,
                    ev.last_played,
-                   best.connector AS best_connector, best.quality_tier AS best_tier,
+                   best.connector AS best_connector,
+                   best.external_id AS best_external_id,
+                   best.effective_tier AS best_tier,
+                   best.advertised_tier AS best_advertised_tier,
+                   src.sources_json,
                    j.status AS job_status, j.error AS job_error, j.updated_at AS job_updated_at,
+                   j.preferred_connector AS job_preferred_connector,
+                   j.allow_fallback AS job_allow_fallback,
                    (
-                       NOT l.any_permanent
-                       AND best.quality_tier IS NOT NULL
-                       AND best.quality_tier > 0
-                       AND ({_CURRENT_EQUIV_SQL} IS NULL OR best.quality_tier > {_CURRENT_EQUIV_SQL})
+                       l.track_id IS NOT NULL
+                       AND NOT COALESCE(l.any_permanent, FALSE)
+                       AND best.effective_tier IS NOT NULL
+                       AND best.effective_tier > 0
+                       AND ({_CURRENT_EQUIV_SQL} IS NULL OR best.effective_tier > {_CURRENT_EQUIV_SQL})
                    ) AS can_upgrade
-            FROM local l
-            JOIN tracks t ON t.id = l.track_id
-            LEFT JOIN track_quality q ON q.track_id = l.track_id
-            LEFT JOIN plays ev ON ev.track_id = l.track_id
-            LEFT JOIN download_jobs j ON j.track_id = l.track_id
+            FROM base_ids b
+            JOIN tracks t ON t.id = b.track_id
+            LEFT JOIN local l ON l.track_id = b.track_id
+            LEFT JOIN track_quality q ON q.track_id = b.track_id
+            LEFT JOIN plays ev ON ev.track_id = b.track_id
+            LEFT JOIN download_jobs j ON j.track_id = b.track_id
             LEFT JOIN LATERAL (
-                SELECT s2.connector, s2.quality_tier
+                SELECT s2.connector,
+                       s2.external_id,
+                       COALESCE(s2.delivered_tier, s2.quality_tier) AS effective_tier,
+                       s2.quality_tier AS advertised_tier
                 FROM track_sources s2
-                WHERE s2.track_id = l.track_id
+                WHERE s2.track_id = b.track_id
                   AND s2.connector != 'local' AND s2.available
                   AND NOT EXISTS (
                       SELECT 1 FROM source_accounts sa
                       WHERE sa.connector = s2.connector AND sa.enabled = FALSE
                   )
-                ORDER BY s2.quality_tier DESC, s2.connector
+                ORDER BY COALESCE(s2.delivered_tier, s2.quality_tier) DESC, s2.quality_tier DESC, s2.connector
                 LIMIT 1
             ) best ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT COALESCE(
+                    json_agg(
+                        json_build_object(
+                            'connector', s3.connector,
+                            'externalId', s3.external_id,
+                            'qualityTier', s3.quality_tier,
+                            'deliveredTier', s3.delivered_tier,
+                            'available', s3.available,
+                            'enabled', NOT EXISTS (
+                                SELECT 1 FROM source_accounts sa
+                                WHERE sa.connector = s3.connector AND sa.enabled = FALSE
+                            ),
+                            'lastDownloadAttemptAt', s3.last_download_attempt_at,
+                            'lastDownloadError', s3.last_download_error
+                        )
+                        ORDER BY COALESCE(s3.delivered_tier, s3.quality_tier) DESC, s3.quality_tier DESC, s3.connector, s3.external_id
+                    ),
+                    '[]'::json
+                ) AS sources_json
+                FROM track_sources s3
+                WHERE s3.track_id = b.track_id
+                  AND s3.connector != 'local'
+            ) src ON TRUE
         )
         SELECT e.*, count(*) OVER() AS total
         FROM enriched e
@@ -883,10 +995,15 @@ async def list_tracks(
     for row in rows:
         total = int(row.get("total") or 0)
         best_tier = row.get("best_tier")
+        has_local = bool(row.get("has_local"))
         permanent = bool(row.get("any_permanent") or row.get("permanent"))
         can_upgrade_val = bool(row.get("can_upgrade"))
         quality = None
-        if not row.get("quality_missing") and (row.get("codec") is not None or row.get("tier") is not None):
+        if (
+            has_local
+            and not row.get("quality_missing")
+            and (row.get("codec") is not None or row.get("tier") is not None)
+        ):
             quality = {
                 "container": row.get("container"),
                 "codec": row.get("codec"),
@@ -899,12 +1016,40 @@ async def list_tracks(
                 "measuredAt": _iso(row.get("measured_at")),
                 "error": row.get("error"),
             }
+        raw_sources = row.get("sources_json") or []
+        if isinstance(raw_sources, str):
+            raw_sources = json.loads(raw_sources)
+        sources_list = []
+        for s in raw_sources:
+            q_tier = int(s.get("qualityTier") or 0)
+            d_tier = int(s["deliveredTier"]) if s.get("deliveredTier") is not None else None
+            eff_tier = d_tier if d_tier is not None else q_tier
+            sources_list.append(
+                {
+                    "connector": s.get("connector"),
+                    "externalId": s.get("externalId"),
+                    "qualityTier": q_tier,
+                    "deliveredTier": d_tier,
+                    "effectiveTier": eff_tier,
+                    "label": _source_label(s.get("connector"), eff_tier),
+                    "available": bool(s.get("available")),
+                    "enabled": bool(s.get("enabled", True)),
+                    "lastAttemptAt": s.get("lastDownloadAttemptAt"),
+                    "lastError": s.get("lastDownloadError"),
+                }
+            )
         job_status = row.get("job_status")
         job_info = (
             {
                 "status": job_status,
                 "error": row.get("job_error"),
                 "updatedAt": _iso(row.get("job_updated_at")),
+                "preferredConnector": row.get("job_preferred_connector"),
+                "allowFallback": (
+                    bool(row.get("job_allow_fallback"))
+                    if row.get("job_allow_fallback") is not None
+                    else True
+                ),
             }
             if job_status
             else None
@@ -916,9 +1061,10 @@ async def list_tracks(
                 "artists": list(row.get("artists") or []),
                 "album": row.get("album"),
                 "durationSec": row.get("duration_sec"),
+                "hasLocal": has_local,
                 "filePath": row.get("file_path"),
                 "permanent": permanent,
-                "localCount": int(row.get("local_count") or 1),
+                "localCount": int(row.get("local_count") or 0),
                 "downloadedAt": _iso(row.get("updated_at")),
                 "quality": quality,
                 "plays": int(row.get("plays") or 0),
@@ -926,12 +1072,15 @@ async def list_tracks(
                 "best": (
                     {
                         "connector": row.get("best_connector"),
+                        "externalId": row.get("best_external_id"),
                         "tier": int(best_tier),
+                        "advertisedTier": int(row.get("best_advertised_tier") or best_tier),
                         "label": _source_label(row.get("best_connector"), int(best_tier)),
                     }
                     if best_tier is not None
                     else None
                 ),
+                "sources": sources_list,
                 "hasRemote": best_tier is not None,
                 "canUpgrade": can_upgrade_val,
                 "job": job_info,
@@ -1121,8 +1270,20 @@ async def quarantine_corrupt_nonpermanent_duplicates(
     return {"cleanedDuplicates": cleaned, "reMeasured": re_measured}
 
 
-async def redownload(track_ids: list[int]) -> dict[str, Any]:
+async def redownload(
+    track_ids: list[int],
+    *,
+    connector: str | None = None,
+    external_id: str | None = None,
+    allow_fallback: bool = True,
+    reset_unavailable: bool = False,
+) -> dict[str, Any]:
     from . import downloader
+
+    pref_conn = (connector or "").strip().lower() or None
+    if pref_conn in {"auto", "rescan", "search"}:
+        pref_conn = None
+    pref_ext = (external_id or "").strip() or None
 
     queued = 0
     cleaned_duplicates = 0
@@ -1150,12 +1311,137 @@ async def redownload(track_ids: list[int]) -> dict[str, Any]:
                     {"trackId": str(track_id), "reason": "загруженный пользователем файл защищён"}
                 )
             continue
-        job_id = await downloader.enqueue(track_id, force=True)
+        if reset_unavailable:
+            if pref_conn and pref_ext:
+                await db.execute(
+                    """
+                    UPDATE track_sources
+                    SET available = TRUE, last_download_error = NULL
+                    WHERE track_id = :t AND connector = :c AND external_id = :e
+                    """,
+                    {"t": track_id, "c": pref_conn, "e": pref_ext},
+                )
+            elif pref_conn:
+                await db.execute(
+                    """
+                    UPDATE track_sources
+                    SET available = TRUE, last_download_error = NULL
+                    WHERE track_id = :t AND connector = :c
+                    """,
+                    {"t": track_id, "c": pref_conn},
+                )
+            else:
+                await db.execute(
+                    """
+                    UPDATE track_sources
+                    SET available = TRUE, last_download_error = NULL
+                    WHERE track_id = :t AND connector != 'local'
+                    """,
+                    {"t": track_id},
+                )
+        job_id = await downloader.enqueue(
+            track_id,
+            target_type="admin",
+            force=True,
+            preferred_connector=pref_conn,
+            preferred_external_id=pref_ext,
+            allow_fallback=bool(allow_fallback),
+        )
         if job_id is None:
             skipped.append({"trackId": str(track_id), "reason": "уже в очереди"})
         else:
             queued += 1
     return {"queued": queued, "cleanedDuplicates": cleaned_duplicates, "skipped": skipped}
+
+
+async def enqueue_auto_upgrades(limit: int = 30) -> dict[str, int]:
+    """Safely queue a bounded batch of non-permanent tracks with a strictly higher source."""
+    from . import downloader
+
+    limit = max(1, min(100, int(limit)))
+    rows = await db.fetch_all(
+        f"""
+        WITH local_agg AS (
+            SELECT track_id, bool_or(permanent) AS any_permanent
+            FROM track_sources
+            WHERE connector = 'local' AND file_path IS NOT NULL AND available
+            GROUP BY track_id
+        ),
+        plays AS (
+            SELECT track_id, count(*) AS plays
+            FROM events
+            WHERE type = 'play' AND track_id IS NOT NULL
+              AND COALESCE(occurred_at, received_at) >= NOW() - INTERVAL '90 days'
+            GROUP BY track_id
+        )
+        SELECT la.track_id,
+               best.connector AS best_connector,
+               best.external_id AS best_external_id
+        FROM local_agg la
+        LEFT JOIN track_quality q ON q.track_id = la.track_id
+        LEFT JOIN plays ev ON ev.track_id = la.track_id
+        LEFT JOIN download_jobs j ON j.track_id = la.track_id
+        JOIN LATERAL (
+            SELECT s2.connector,
+                   s2.external_id,
+                   COALESCE(s2.delivered_tier, s2.quality_tier) AS effective_tier,
+                   s2.delivered_tier,
+                   s2.last_download_attempt_at,
+                   s2.last_download_error
+            FROM track_sources s2
+            WHERE s2.track_id = la.track_id
+              AND s2.connector != 'local' AND s2.available
+              AND NOT EXISTS (
+                  SELECT 1 FROM source_accounts sa
+                  WHERE sa.connector = s2.connector AND sa.enabled = FALSE
+              )
+            ORDER BY COALESCE(s2.delivered_tier, s2.quality_tier) DESC, s2.quality_tier DESC, s2.connector
+            LIMIT 1
+        ) best ON TRUE
+        WHERE NOT la.any_permanent
+          AND best.effective_tier IS NOT NULL
+          AND best.effective_tier > 0
+          AND ({_CURRENT_EQUIV_SQL} IS NULL OR best.effective_tier > {_CURRENT_EQUIV_SQL})
+          AND NOT (
+              best.delivered_tier IS NOT NULL
+              AND {_CURRENT_EQUIV_SQL} IS NOT NULL
+              AND best.delivered_tier <= {_CURRENT_EQUIV_SQL}
+          )
+          AND (
+              best.last_download_error IS NULL
+              OR best.last_download_attempt_at IS NULL
+              OR best.last_download_attempt_at < NOW() - INTERVAL '7 days'
+          )
+          AND (
+              j.id IS NULL
+              OR (
+                  j.status NOT IN ('pending', 'running')
+                  AND (j.status != 'failed' OR j.updated_at < NOW() - INTERVAL '7 days')
+              )
+          )
+        ORDER BY (best.effective_tier - COALESCE({_CURRENT_EQUIV_SQL}, 0)) DESC,
+                 COALESCE(ev.plays, 0) DESC,
+                 la.track_id ASC
+        LIMIT :limit
+        """,
+        {"limit": limit},
+    )
+    queued = 0
+    for row in rows:
+        tid = int(row["track_id"])
+        job_id = await downloader.enqueue(
+            tid,
+            target_type="auto_upgrade",
+            force=True,
+            preferred_connector=row.get("best_connector"),
+            preferred_external_id=row.get("best_external_id"),
+            allow_fallback=False,
+        )
+        if job_id is not None:
+            queued += 1
+    if queued:
+        log.info("enqueue_auto_upgrades: queued %s/%s upgrade candidates", queued, len(rows))
+    return {"candidates": len(rows), "queued": queued}
 
 
 async def _cli() -> None:

@@ -104,6 +104,12 @@ async def apply_schema() -> None:
         "CREATE INDEX IF NOT EXISTS track_features_moods_gin ON track_features USING gin (moods)",
         "CREATE INDEX IF NOT EXISTS track_features_textures_gin ON track_features USING gin (textures)",
         "CREATE INDEX IF NOT EXISTS track_features_scenes_gin ON track_features USING gin (scenes)",
+        "ALTER TABLE track_sources ADD COLUMN IF NOT EXISTS delivered_tier INT",
+        "ALTER TABLE track_sources ADD COLUMN IF NOT EXISTS last_download_attempt_at TIMESTAMPTZ",
+        "ALTER TABLE track_sources ADD COLUMN IF NOT EXISTS last_download_error TEXT",
+        "ALTER TABLE download_jobs ADD COLUMN IF NOT EXISTS preferred_connector TEXT",
+        "ALTER TABLE download_jobs ADD COLUMN IF NOT EXISTS preferred_external_id TEXT",
+        "ALTER TABLE download_jobs ADD COLUMN IF NOT EXISTS allow_fallback BOOLEAN NOT NULL DEFAULT TRUE",
         "CREATE TABLE IF NOT EXISTS schema_flags (key TEXT PRIMARY KEY,"
         " applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
     ):

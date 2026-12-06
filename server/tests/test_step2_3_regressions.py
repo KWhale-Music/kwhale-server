@@ -497,3 +497,162 @@ async def test_downloader_neighbor_fallback_when_attached_unavailable(monkeypatc
         await db.execute("DELETE FROM download_jobs WHERE track_id = :t", {"t": t_id})
         await db.execute("DELETE FROM track_sources WHERE track_id = :t", {"t": t_id})
         await db.execute("DELETE FROM tracks WHERE id = :t", {"t": t_id})
+
+
+async def test_reconcile_missing_and_auto_upgrade_no_downgrade(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services import downloader, library, quality
+
+    slug = uuid.uuid4().hex[:8]
+    u_rows = await db.execute_returning(
+        "INSERT INTO users (username, email, display_name, password_hash, role) VALUES (:u, :e, 'Rec User', 'x', 'user') RETURNING id",
+        {"u": f"rec_{slug}", "e": f"rec_{slug}@example.com"},
+    )
+    uid = int(u_rows[0]["id"])
+    miss_rows = await db.execute_returning(
+        "INSERT INTO tracks (title, artists, duration_sec) VALUES (:t, ARRAY['Sabrina'], 180) RETURNING id",
+        {"t": f"Good Graces {slug}"},
+    )
+    miss_id = int(miss_rows[0]["id"])
+    up_rows = await db.execute_returning(
+        "INSERT INTO tracks (title, artists, duration_sec) VALUES (:t, ARRAY['UpArtist'], 200) RETURNING id",
+        {"t": f"Keep 320 {slug}"},
+    )
+    up_id = int(up_rows[0]["id"])
+
+    try:
+        await db.execute("INSERT INTO favorites (user_id, track_id) VALUES (:u, :t)", {"u": uid, "t": miss_id})
+        r1 = await downloader.reconcile_missing(limit=100)
+        assert r1["queued"] >= 1
+        r2 = await downloader.reconcile_missing(limit=100)
+        assert r2["queued"] == 0
+
+        # Auto-upgrade candidate currently has valid 320kbps MP3 (equiv=65),
+        # while remote source returns only 115kbps (equiv=40): must NOT overwrite local file!
+        old_file = tmp_path / f"keep320_{slug}.mp3"
+        old_file.write_bytes(b"keep-320")
+        await db.execute(
+            """
+            INSERT INTO track_sources (track_id, connector, external_id, quality_tier, mime, file_path, available)
+            VALUES (:t, 'local', :le, 65, 'audio/mpeg', :p, TRUE),
+                   (:t, 'yandex', :re, 85, NULL, NULL, TRUE)
+            """,
+            {"t": up_id, "le": f"loc-{slug}", "p": str(old_file), "re": f"yx-{slug}"},
+        )
+        await db.execute(
+            """
+            INSERT INTO track_quality (track_id, file_path, container, codec, bitrate_kbps, lossless, tier)
+            VALUES (:t, :p, 'mp3', 'mp3', 320, FALSE, 5)
+            """,
+            {"t": up_id, "p": str(old_file)},
+        )
+        job_row = (
+            await db.execute_returning(
+                """
+                INSERT INTO download_jobs
+                    (track_id, status, target_type, replace_local, preferred_connector, preferred_external_id, allow_fallback)
+                VALUES (:t, 'pending', 'auto_upgrade', TRUE, 'yandex', :re, FALSE)
+                RETURNING id, track_id, attempts, replace_local, target_type, preferred_connector, preferred_external_id, allow_fallback
+                """,
+                {"t": up_id, "re": f"yx-{slug}"},
+            )
+        )[0]
+        staged = tmp_path / f"low115_{slug}.m4a"
+        staged.write_bytes(b"low-115")
+
+        class _FakeConn:
+            async def download(self, external_id, dest_dir):
+                return (staged, "audio/mp4")
+
+        finalize_called = []
+
+        async def fake_verify(path):
+            return SimpleNamespace(duration_sec=200.0, tier=2, lossless=False, bit_depth=None, bitrate_kbps=115)
+
+        async def fake_finalize(tid, path, mime):
+            finalize_called.append(tid)
+            return str(path)
+
+        monkeypatch.setattr(downloader, "get_connector", lambda n: _FakeConn() if n == "yandex" else None)
+        monkeypatch.setattr(quality, "verify_file", fake_verify)
+        monkeypatch.setattr(library, "finalize", fake_finalize)
+
+        await downloader._process_one(dict(job_row))
+        assert finalize_called == []
+        assert old_file.exists()
+        src = await db.fetch_one(
+            "SELECT delivered_tier FROM track_sources WHERE track_id = :t AND connector = 'yandex'",
+            {"t": up_id},
+        )
+        assert src is not None and src["delivered_tier"] == 40
+        jdone = await db.fetch_one("SELECT status FROM download_jobs WHERE id = :i", {"i": job_row["id"]})
+        assert jdone is not None and jdone["status"] == "done"
+    finally:
+        for tid in (miss_id, up_id):
+            await db.execute("DELETE FROM download_jobs WHERE track_id = :t", {"t": tid})
+            await db.execute("DELETE FROM track_quality WHERE track_id = :t", {"t": tid})
+            await db.execute("DELETE FROM favorites WHERE track_id = :t", {"t": tid})
+            await db.execute("DELETE FROM track_sources WHERE track_id = :t", {"t": tid})
+            await db.execute("DELETE FROM tracks WHERE id = :t", {"t": tid})
+        await db.execute("DELETE FROM users WHERE id = :u", {"u": uid})
+
+
+async def test_fast_local_search_and_personalized_genres(client, monkeypatch):
+    from app.auth import create_access_token
+    from app.services import search_service
+
+    slug = uuid.uuid4().hex[:8]
+    u_rows = await db.execute_returning(
+        "INSERT INTO users (username, email, display_name, password_hash, role) VALUES (:u, :e, 'Genre User', 'x', 'user') RETURNING id, role",
+        {"u": f"guser_{slug}", "e": f"guser_{slug}@example.com"},
+    )
+    uid = int(u_rows[0]["id"])
+    token = create_access_token(uid, f"guser_{slug}@example.com", "user")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    t1 = int((await db.execute_returning(
+        "INSERT INTO tracks (title, artists, genre, genres_norm, duration_sec) "
+        "VALUES (:t, ARRAY['JazzHero'], 'Jazz', ARRAY['jazz'], 180) RETURNING id",
+        {"t": f"InstantLocalTrack {slug}"},
+    ))[0]["id"])
+    t2 = int((await db.execute_returning(
+        "INSERT INTO tracks (title, artists, genre, genres_norm, duration_sec) "
+        "VALUES (:t, ARRAY['Pop1'], 'Pop', ARRAY['pop'], 180) RETURNING id",
+        {"t": f"PopTrackA {slug}"},
+    ))[0]["id"])
+    t3 = int((await db.execute_returning(
+        "INSERT INTO tracks (title, artists, genre, genres_norm, duration_sec) "
+        "VALUES (:t, ARRAY['Pop2'], 'Pop', ARRAY['pop'], 180) RETURNING id",
+        {"t": f"PopTrackB {slug}"},
+    ))[0]["id"])
+
+    try:
+        await db.execute(
+            "INSERT INTO track_sources (track_id, connector, external_id, quality_tier, available) VALUES (:t, 'local', :e, 100, TRUE)",
+            {"t": t1, "e": f"loc-{slug}"},
+        )
+        await db.execute("INSERT INTO favorites (user_id, track_id) VALUES (:u, :t)", {"u": uid, "t": t1})
+
+        # Ensure mode=local NEVER triggers external connector fan-out
+        async def boom(*args, **kwargs):
+            raise AssertionError("connector fan-out must not run on mode=local")
+
+        monkeypatch.setattr(search_service, "search", boom)
+        sres = await client.get("/v1/search?q=InstantLocalTrack&type=tracks&mode=local", headers=headers)
+        assert sres.status_code == 200
+        assert [t["id"] for t in sres.json()["tracks"]] == [str(t1)]
+
+        # Ensure /v1/recommendations/genres ranks user's liked genre ('jazz') ahead of more populous 'pop'
+        gres = await client.get("/v1/recommendations/genres", headers=headers)
+        assert gres.status_code == 200
+        gnames = [g["id"] for g in gres.json()["items"]]
+        assert "jazz" in gnames and "pop" in gnames
+        assert gnames.index("jazz") < gnames.index("pop")
+    finally:
+        for tid in (t1, t2, t3):
+            await db.execute("DELETE FROM favorites WHERE track_id = :t", {"t": tid})
+            await db.execute("DELETE FROM track_sources WHERE track_id = :t", {"t": tid})
+            await db.execute("DELETE FROM tracks WHERE id = :t", {"t": tid})
+        await db.execute("DELETE FROM refresh_tokens WHERE user_id = :u", {"u": uid})
+        await db.execute("DELETE FROM users WHERE id = :u", {"u": uid})

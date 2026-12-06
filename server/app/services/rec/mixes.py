@@ -115,6 +115,50 @@ async def _load_profile_params(label: str = "default") -> dict:
     return merged
 
 
+async def _personalize_profile_params(
+    user_id: int,
+    profile: dict[str, Any],
+    base: dict[str, Any],
+) -> dict[str, Any]:
+    """Adapt top-level weights & pref_parts to this user instead of relying on global user_1 dominance."""
+    out = dict(base)
+    parts = dict(base.get("pref_parts") or DEFAULT_PROFILE["pref_parts"])
+
+    # Users with established artists/favorites shouldn't be dragged into user_1's global cooc graph
+    if len(profile.get("artists") or {}) >= 3 or len(profile.get("seeds") or []) >= 5:
+        parts["artist"] = float(parts.get("artist", 0.25)) + 0.08
+        parts["engagement"] = float(parts.get("engagement", 0.20)) + 0.05
+        parts["cooc"] = max(0.05, float(parts.get("cooc", 0.15)) - 0.08)
+        part_sum = sum(max(0.0, float(v)) for v in parts.values()) or 1.0
+        parts = {k: round(max(0.0, float(v)) / part_sum, 4) for k, v in parts.items()}
+    out["pref_parts"] = parts
+
+    stat = await db.fetch_one(
+        """
+        SELECT count(*) FILTER (WHERE type IN ('complete', 'like', 'repeat')) AS pos,
+               count(*) FILTER (WHERE type IN ('skip', 'dislike')) AS neg
+        FROM events
+        WHERE user_id = :u
+          AND track_id IS NOT NULL
+          AND COALESCE(occurred_at, received_at) > NOW() - INTERVAL '45 days'
+        """,
+        {"u": user_id},
+    )
+    if stat:
+        total = int(stat.get("pos") or 0) + int(stat.get("neg") or 0)
+        if total >= 5:
+            pos_rate = int(stat.get("pos") or 0) / total
+            nov_shift = (0.65 - pos_rate) * 0.12
+            novelty = max(0.10, min(0.42, float(out.get("novelty", 0.15)) + nov_shift))
+            pref = max(0.35, min(0.75, float(out.get("pref", 0.65)) - nov_shift * 0.7))
+            ctx = max(0.10, min(0.40, 1.0 - pref - novelty))
+            norm = pref + ctx + novelty
+            out["pref"] = round(pref / norm, 4)
+            out["ctx"] = round(ctx / norm, 4)
+            out["novelty"] = round(novelty / norm, 4)
+    return out
+
+
 def _seed(user_id: int, mix_id: str, prompt: str | None = None) -> int:
     norm_prompt = (prompt or "").strip().lower()
     raw = f"{user_id}:{date.today().isoformat()}:{mix_id}:{norm_prompt}".encode()
@@ -554,7 +598,11 @@ async def _assemble(
         if (kind == "mood" and value in llm_service.PRESETS)
         else await _user_active_preset(user_id)
     )
-    base = await _load_profile_params(profile_label)
+    base = await _personalize_profile_params(
+        user_id,
+        profile,
+        await _load_profile_params(profile_label),
+    )
     seed = _seed(user_id, mix_id, prompt)
 
     plan: QueryPlan | None = plan_override
@@ -570,6 +618,11 @@ async def _assemble(
         mood_preset = value
         if plan is None:
             plan = llm_service.plan_for_mood(value)
+        if plan is not None and (
+            len(profile.get("artists") or {}) >= 3 or len(profile.get("seeds") or []) >= 5
+        ):
+            boosted_blend = min(0.60, float(plan.taste_blend) + 0.18)
+            plan = plan.model_copy(update={"taste_blend": round(boosted_blend, 2)})
     elif kind == "discovery":
         base.update({"pref": 0.45, "ctx": 0.10, "novelty": 0.45})
 

@@ -323,6 +323,92 @@ async def _collect_query_driven(
     exc_clause = ""
     inc_subs = _expand_family_subgenres(list(plan.include_genres or []), list(plan.target_subgenres or [])) if plan.include_genres else []
 
+    # 0. User-first taste channel for mood mixes (so each user's mood playlist draws
+    # heavily from THEIR favorite/listened artists & genres matching the mood theme first).
+    user_artists = sorted(
+        (profile.get("artists") or {}).keys(),
+        key=lambda k: profile["artists"][k],
+        reverse=True,
+    )[:30]
+    user_genres = sorted(
+        (profile.get("genres") or {}).keys(),
+        key=lambda k: profile["genres"][k],
+        reverse=True,
+    )[:10]
+    if (plan.intent == "mood" or plan.taste_blend >= 0.28) and (user_artists or user_genres or profile.get("seeds")):
+        mood_taste_terms: list[str] = ["(f.track_id IS NOT NULL)"]
+        mt_params: dict[str, Any] = {
+            "u": user_id,
+            "seed": str(seed),
+            "u_artists": user_artists or ["__none__"],
+            "u_genres": user_genres or ["__none__"],
+        }
+        if plan.target_moods:
+            mood_taste_terms.append("(tf.moods && :mt_mods)")
+            mt_params["mt_mods"] = list(plan.target_moods)
+        if plan.target_subgenres:
+            mood_taste_terms.append("(tf.subgenres && :mt_subs)")
+            mt_params["mt_subs"] = list(plan.target_subgenres)
+        if plan.target_scenes:
+            mood_taste_terms.append("(tf.scenes && :mt_scns)")
+            mt_params["mt_scns"] = list(plan.target_scenes)
+        if plan.include_genres:
+            mood_taste_terms.append("(t.genres_norm && :mt_inc)")
+            mt_params["mt_inc"] = list(plan.include_genres)
+        emin = plan.hard_bounds.get("energy_min")
+        emax = plan.hard_bounds.get("energy_max")
+        vmin = plan.hard_bounds.get("valence_min")
+        vmax = plan.hard_bounds.get("valence_max")
+        bounds_sql = []
+        if emin is not None:
+            bounds_sql.append("(tf.energy IS NULL OR tf.energy >= :mt_emin)")
+            mt_params["mt_emin"] = float(emin)
+        if emax is not None:
+            bounds_sql.append("(tf.energy IS NULL OR tf.energy <= :mt_emax)")
+            mt_params["mt_emax"] = float(emax)
+        if vmin is not None:
+            bounds_sql.append("(tf.valence IS NULL OR tf.valence >= :mt_vmin)")
+            mt_params["mt_vmin"] = float(vmin)
+        if vmax is not None:
+            bounds_sql.append("(tf.valence IS NULL OR tf.valence <= :mt_vmax)")
+            mt_params["mt_vmax"] = float(vmax)
+        bounds_clause = (" AND " + " AND ".join(bounds_sql)) if bounds_sql else ""
+        mt_expr = " OR ".join(mood_taste_terms)
+        user_mood_rows = await _ids(
+            f"""
+            WITH pool AS (
+                SELECT t.id,
+                       lower(COALESCE(t.artists[1], '')) AS art,
+                       (CASE WHEN f.track_id IS NOT NULL THEN 3 ELSE 0 END
+                        + CASE WHEN st.completes > 0 THEN 2 ELSE 0 END
+                        + CASE WHEN ({mt_expr}) THEN 2 ELSE 0 END) AS affinity_score,
+                       md5(t.id::text || ':' || :seed) AS rng
+                FROM tracks t
+                LEFT JOIN track_features tf ON tf.track_id = t.id
+                LEFT JOIN favorites f ON f.track_id = t.id AND f.user_id = :u
+                LEFT JOIN mv_user_track_stats st ON st.track_id = t.id AND st.user_id = :u
+                WHERE {LOCAL} {bounds_clause}
+                  AND (
+                      f.track_id IS NOT NULL
+                      OR COALESCE(st.completes, 0) > 0
+                      OR EXISTS (
+                          SELECT 1 FROM unnest(t.artists) AS a(name)
+                          WHERE lower(a.name) = ANY(:u_artists)
+                      )
+                      OR (t.genres_norm && :u_genres AND ({mt_expr}))
+                  )
+            ),
+            capped AS (
+                SELECT id, affinity_score, rng,
+                       ROW_NUMBER() OVER (PARTITION BY art ORDER BY affinity_score DESC, rng) AS rn
+                FROM pool
+            )
+            SELECT id FROM capped WHERE rn <= 3 ORDER BY affinity_score DESC, rng LIMIT 140
+            """,
+            mt_params,
+        )
+        _extend(user_mood_rows)
+
     # 1. Giga-Embeddings semantic HNSW search
     if query_vec:
         sem_map = await _text_vec_neighbors(user_id, query_vec, limit=240)
@@ -818,19 +904,23 @@ async def collect_for_request(
 
     _extend(list(cooc_map.keys())[:100])
 
-    # Fresh local tracks + deterministic exploration fill
+    # Fresh local tracks + deterministic per-user exploration fill
+    # Cold users (no artists/taste) must not all receive the exact same global latest 80 tracks:
+    # keep fresh window small and diversify across the library with per-user seed.
+    fresh_limit = 20 if not artists else 80
     _extend(
         await _ids(
             f"""
             SELECT t.id FROM tracks t
             WHERE {LOCAL}
             ORDER BY t.last_seen_at DESC
-            LIMIT 80
+            LIMIT :fl
             """,
-            {"u": user_id},
+            {"u": user_id, "fl": fresh_limit},
         )
     )
     if len(ids) < limit:
+        eff_seed = str(seed if seed else user_id)
         _extend(
             await _ids(
                 f"""
@@ -839,7 +929,7 @@ async def collect_for_request(
                 ORDER BY md5(t.id::text || ':' || :seed)
                 LIMIT :n
                 """,
-                {"u": user_id, "seed": str(seed), "n": limit - len(ids)},
+                {"u": user_id, "seed": eff_seed, "n": limit - len(ids)},
             )
         )
 

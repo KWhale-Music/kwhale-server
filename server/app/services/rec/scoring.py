@@ -476,12 +476,16 @@ def score_candidates(
         terms = pref_terms(candidate)
         present_w = sum(max(0.0, float(parts.get(k, 0.0))) for k in terms)
         evidence_ratio = min(1.0, present_w / max_possible_w)
-        # Keep pure single-term unit tests intact when only 1 term is non-zero,
-        # while mildly discounting sparse-data candidates when competing against rich ones.
+        has_direct_taste = bool(terms.keys() & {"artist", "engagement"})
+        # Preserve single-term unit tests when artist/engagement is present,
+        # while strongly damping uncorroborated single vector similarity (audio/text)
+        # so random high-cosine tracks cannot outrank genuine user taste anchors.
         if len(terms) > 1 or evidence_ratio >= 0.99:
-            pref_adj = pref * (0.80 + 0.20 * evidence_ratio)
-        else:
+            pref_adj = pref * (0.62 + 0.38 * evidence_ratio)
+        elif has_direct_taste:
             pref_adj = pref
+        else:
+            pref_adj = pref * (0.45 + 0.40 * evidence_ratio)
 
         ctx = context_score(candidate, context)
         nov = novelty_score(candidate, now, mode=mode, history_days=history_days)

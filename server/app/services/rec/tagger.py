@@ -397,6 +397,24 @@ def _track_prompt_item(row: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
+def parse_llm_json(raw: str) -> dict[str, Any]:
+    """Extract and parse a JSON object from an LLM completion message."""
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    if not text:
+        raise ValueError("empty LLM completion content")
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM completion JSON must be an object")
+    return parsed
+
+
 async def tag_batch(
     rows: list[dict[str, Any]],
     *,
@@ -422,7 +440,8 @@ async def tag_batch(
             {"role": "user", "content": json.dumps({"tracks": payload_items}, ensure_ascii=False)},
         ],
         "temperature": 0.15,
-        "max_tokens": min(4096, max(1200, 320 * len(rows) + 250)),
+        # Reasoning models spend completion tokens before writing `content`.
+        "max_tokens": min(8192, max(4096, 600 * len(rows) + 1500)),
         "response_format": {"type": "json_object"},
     }
     try:
@@ -434,7 +453,7 @@ async def tag_batch(
             )
             resp.raise_for_status()
             raw_content = resp.json()["choices"][0]["message"]["content"]
-        parsed = json.loads(raw_content)
+        parsed = parse_llm_json(raw_content)
         out = dict(heuristics)
         for item in parsed.get("tracks") or []:
             if not isinstance(item, dict) or item.get("id") is None:

@@ -57,6 +57,11 @@
   .src-guide ol { margin:0; padding-left:18px; font-size:12px; color:var(--dim); display:flex; flex-direction:column; gap:4px; }
   .file-pick { position:relative; overflow:hidden; display:inline-flex; align-items:center; }
   .file-pick input[type=file] { position:absolute; inset:0; opacity:0; cursor:pointer; }
+  .qchips { display:flex; gap:6px; flex-wrap:wrap; }
+  .qchip { background:#11171d; color:var(--dim); border:1px solid var(--line); border-radius:999px; padding:4px 10px; font-size:12px; font-weight:500; cursor:pointer; }
+  .qchip.active { color:var(--text); border-color:var(--accent); background:#152538; }
+  select.qsrc { font-size:12px; padding:4px 8px; max-width:250px; }
+  .qerr { font-size:11px; color:var(--err); margin-top:2px; max-width:340px; word-break:break-word; }
 </style>
 </head>
 <body>
@@ -81,7 +86,7 @@
   <button data-tab="sources" class="active">Источники</button>
   <button data-tab="invites">Инвайты</button>
   <button data-tab="users">Пользователи</button>
-  <button data-tab="quality">Качество</button>
+  <button data-tab="quality">Треки и качество <span id="missingBadge" class="badge pending hidden">0</span></button>
   <button data-tab="censorship">Цензура <span id="censorshipBadge" class="badge pending hidden">0</span></button>
   <button data-tab="recommendations">Рекомендации</button>
   <button data-tab="embeds">Интеграции</button>
@@ -114,29 +119,70 @@
           <option value="0">всё время</option>
         </select>
       </label>
-      <button id="qScan">Сканировать всю библиотеку</button>
+      <button id="qScan">Сканировать библиотеку</button>
       <button id="qScanForce" class="ghost">Пересканировать заново</button>
+      <button id="qReconcile" class="ghost">Докачать пропуски</button>
+      <button id="qAutoUpgrade" class="ghost">Авто-улучшить (40)</button>
       <span id="qScanStatus" class="help"></span>
     </div>
     <div id="qSummary" class="grid" style="margin-bottom:16px"></div>
     <div id="qDistribution" class="card" style="margin-bottom:16px"></div>
     <div class="card">
+      <div id="qChips" class="qchips" style="margin-bottom:10px">
+        <button type="button" class="qchip active" data-chip="all">Все треки</button>
+        <button type="button" class="qchip" data-chip="local">Скачанные</button>
+        <button type="button" class="qchip" data-chip="missing">Не скачаны <span id="qMissingCount" class="dim"></span></button>
+        <button type="button" class="qchip" data-chip="failed">Ошибки <span id="qFailedCount" class="dim"></span></button>
+        <button type="button" class="qchip" data-chip="pending">В очереди <span id="qPendingCount" class="dim"></span></button>
+        <button type="button" class="qchip" data-chip="upgrade">Можно лучше</button>
+        <button type="button" class="qchip" data-chip="corrupt">Битые</button>
+        <button type="button" class="qchip" data-chip="duplicates">Дубли</button>
+      </div>
       <div class="row" style="margin-bottom:10px">
-        <input id="qSearch" placeholder="Поиск: название или исполнитель" style="min-width:240px">
-        <select id="qFilter">
-          <option value="all">Все</option>
+        <input id="qSearch" placeholder="Поиск: название, артист или #ID" style="min-width:220px">
+        <select id="qPresence" title="Наличие / статус">
+          <option value="all" selected>Все статусы</option>
+          <option value="local">Есть локальный файл</option>
+          <option value="missing">Не скачаны (пропуски)</option>
+          <option value="failed">Ошибки загрузки</option>
+          <option value="pending">В очереди / качаются</option>
+        </select>
+        <select id="qConnector" title="Фильтр по источнику">
+          <option value="">Любой источник</option>
+          <option value="yandex">Яндекс Музыка</option>
+          <option value="icm">Звук (ICM)</option>
+          <option value="deezer">Deezer</option>
+          <option value="vk">VK Музыка</option>
+          <option value="soundcloud">SoundCloud</option>
+          <option value="ytmusic">YouTube Music</option>
+          <option value="local">Только локальные</option>
+          <option value="none">Без доступных источников</option>
+        </select>
+        <select id="qCodec" title="Кодек файла">
+          <option value="">Любой кодек</option>
+          <option value="flac">FLAC</option>
+          <option value="alac">ALAC</option>
+          <option value="aac">AAC</option>
+          <option value="mp3">MP3</option>
+          <option value="opus">Opus</option>
+          <option value="vorbis">Vorbis</option>
+        </select>
+        <select id="qFilter" title="Доп. фильтр по качеству">
+          <option value="all">Любое качество</option>
           <option value="upgrade">Можно лучше / перекачать</option>
           <option value="corrupt">С ошибкой чтения (битые)</option>
           <option value="redownloadable">Доступны для перекачки</option>
           <option value="duplicates">Дубли локальных файлов (&gt;1)</option>
           <option value="low">Ниже 192 kbps</option>
+          <option value="gte320">От 320 kbps</option>
           <option value="lossless">Только lossless</option>
           <option value="lossy">Без lossless</option>
           <option value="unknown">Не измерено</option>
+          <option value="played">Слушали за период</option>
           <option value="unplayed">Не слушали за период</option>
         </select>
         <select id="qSort">
-          <option value="worst">Худшие сначала</option>
+          <option value="worst">Проблемные сначала</option>
           <option value="can_upgrade_desc">Перекачиваемые сверху</option>
           <option value="best_tier_desc">Лучший доступный источник</option>
           <option value="bitrate_asc">Битрейт ↑</option>
@@ -145,16 +191,38 @@
           <option value="downloaded_desc">Свежие загрузки</option>
           <option value="title">По названию</option>
         </select>
+        <select id="qLimit" title="На странице">
+          <option value="25">25</option>
+          <option value="50" selected>50</option>
+          <option value="100">100</option>
+          <option value="200">200</option>
+        </select>
         <button id="qApply">Применить</button>
+        <button id="qResetFilters" class="ghost">Сбросить</button>
+      </div>
+      <div class="row" style="margin-bottom:10px">
+        <select id="qBulkConnector" title="Источник для массовой перекачки">
+          <option value="">Авто (лучший источник)</option>
+          <option value="__rescan__">Поиск по всем заново</option>
+          <option value="yandex">Яндекс Музыка</option>
+          <option value="icm">Звук (ICM)</option>
+          <option value="deezer">Deezer</option>
+          <option value="vk">VK Музыка</option>
+          <option value="soundcloud">SoundCloud</option>
+          <option value="ytmusic">YouTube Music</option>
+        </select>
+        <label style="flex-direction:row;align-items:center;gap:6px"><input id="qAllowFallback" type="checkbox" checked> fallback при ошибке</label>
+        <label style="flex-direction:row;align-items:center;gap:6px"><input id="qResetUnavail" type="checkbox"> сбросить недоступные</label>
         <button id="qRedownload" class="ghost">Перекачать выбранные</button>
         <button id="qDelete" class="ghost">Удалить выбранные</button>
       </div>
+      <div id="qMsg" class="msg" style="margin-bottom:8px"></div>
       <div id="qTable"><p class="help">загрузка…</p></div>
       <div id="qPager" class="row" style="margin-top:10px"></div>
       <p class="help" id="qNote">
         Lossless определяется по кодеку файла (FLAC/ALAC, в том числе FLAC внутри m4a),
-        а не по расширению. Удаление перемещает файл в <code>_orphaned/quality/</code>;
-        загруженные пользователем файлы защищены от автоудаления, но их можно заменить вручную.
+        а не по расширению. «Можно лучше» учитывает реально доставленное качество источника (<code>delivered_tier</code>).
+        Удаление перемещает файл в <code>_orphaned/quality/</code>; загруженные пользователем файлы защищены от автоудаления, но их можно заменить вручную.
       </p>
     </div>
   </section>
@@ -392,6 +460,7 @@ async function loadTab(name) {
   for (const id of ["sources","invites","users","quality","censorship","recommendations","embeds","status"]) {
     document.getElementById(`tab-${id}`).classList.toggle("hidden", id !== name);
   }
+  if (name !== "quality" && Q.jobTimer) { clearInterval(Q.jobTimer); Q.jobTimer = null; }
   if (name === "sources") await loadSources();
   if (name === "invites") await loadInvites();
   if (name === "users") await loadUsers();
@@ -909,7 +978,21 @@ async function loadStatus() {
   root.innerHTML = `<p class="help">загрузка…</p>`;
   try {
     const data = await api("/admin/api/status");
-    root.innerHTML = `<pre class="token">${esc(JSON.stringify(data, null, 2))}</pre>`;
+    const llm = data.llm || {};
+    const llmBadge = !llm.configured
+      ? `<span class="badge disabled">не настроен</span>`
+      : llm.lastError
+        ? `<span class="badge error">ошибка провайдера</span>`
+        : llm.ok
+          ? `<span class="badge active">активен</span>`
+          : `<span class="badge">готов (${esc(llm.model || "deepseek")})</span>`;
+    const llmCard = `<div class="card" style="margin-bottom:16px">
+      <h2>AI-микс (LLM) ${llmBadge}</h2>
+      <div class="help">Endpoint: <code>${esc(llm.baseUrl || "—")}</code> · Модель: <b>${esc(llm.model || "—")}</b></div>
+      ${llm.lastSuccessAt ? `<div class="help">Последний успех: ${esc(llm.lastSuccessAt)} (${llm.lastLatencyMs ?? "?"} мс)</div>` : ""}
+      ${llm.lastError ? `<div class="msg err">Последняя ошибка (${esc(llm.lastErrorAt || "")}): ${esc(llm.lastError)}</div>` : ""}
+    </div>`;
+    root.innerHTML = `${llmCard}<details class="card"><summary class="help" style="cursor:pointer">Сырой JSON статуса</summary><pre class="token" style="margin-top:8px">${esc(JSON.stringify(data, null, 2))}</pre></details>`;
   } catch (e) { root.innerHTML = `<p class="msg err">${esc(e.message)}</p>`; }
 }
 
@@ -919,32 +1002,70 @@ const Q = {
   days: 30,
   limit: 50,
   offset: 0,
+  presence: "all",
+  connector: "",
+  codec: "",
   filter: "all",
   sort: "worst",
   query: "",
+  allowFallback: true,
+  resetUnavailable: false,
   selected: new Set(),
   items: [],
   scanTimer: null,
+  jobTimer: null,
   scanFinished: null,
 };
+
+function sayQMsg(text, ok = true) {
+  const el = document.getElementById("qMsg");
+  if (!el) return;
+  el.textContent = text || "";
+  el.className = text ? (ok ? "msg ok" : "msg err") : "msg";
+}
 
 function qParams() {
   const p = new URLSearchParams();
   p.set("days", Q.days);
   p.set("limit", Q.limit);
   p.set("offset", Q.offset);
+  p.set("presence", Q.presence);
   p.set("sort", Q.sort);
+  if (Q.connector) p.set("connector", Q.connector);
+  if (Q.codec) p.set("codec", Q.codec);
   if (Q.query) p.set("q", Q.query);
   if (Q.filter === "upgrade") p.set("canUpgrade", "true");
   if (Q.filter === "corrupt") p.set("corrupt", "true");
   if (Q.filter === "redownloadable") p.set("redownloadable", "true");
   if (Q.filter === "duplicates") p.set("duplicates", "true");
   if (Q.filter === "low") p.set("maxBitrate", "191");
+  if (Q.filter === "gte320") p.set("minBitrate", "320");
   if (Q.filter === "lossless") p.set("lossless", "true");
   if (Q.filter === "lossy") p.set("lossless", "false");
   if (Q.filter === "unknown") p.set("tier", "0");
+  if (Q.filter === "played") p.set("played", "true");
   if (Q.filter === "unplayed") p.set("played", "false");
   return p;
+}
+
+function syncQualityControls() {
+  const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = String(v); };
+  setVal("qPresence", Q.presence);
+  setVal("qConnector", Q.connector);
+  setVal("qCodec", Q.codec);
+  setVal("qFilter", Q.filter);
+  setVal("qSort", Q.sort);
+  setVal("qLimit", Q.limit);
+  setVal("qSearch", Q.query);
+  document.querySelectorAll("#qChips .qchip").forEach(btn => {
+    const c = btn.dataset.chip;
+    let on = false;
+    if (c === "all") on = Q.presence === "all" && Q.filter === "all";
+    else if (c === "local") on = Q.presence === "local" && Q.filter === "all";
+    else if (c === "missing" || c === "failed" || c === "pending") on = Q.presence === c && Q.filter === "all";
+    else if (c === "upgrade" || c === "corrupt" || c === "duplicates") on = Q.filter === c;
+    btn.classList.toggle("active", on);
+  });
 }
 
 function fmtQuality(q) {
@@ -981,10 +1102,18 @@ function qualityCard(title, s, played = false) {
 
 function renderQualitySummary(o) {
   const period = o.days ? `за ${o.days} дн.` : "за всё время";
+  const miss = o.missingCount || 0;
+  const fail = o.failedCount || 0;
+  const pend = o.pendingCount || 0;
   document.getElementById("qSummary").innerHTML =
     qualityCard("Сейчас в библиотеке", o.library) +
     qualityCard(`Скачано ${period}`, o.downloaded) +
     qualityCard(`Прослушано ${period}`, o.played, true);
+  const b = document.getElementById("missingBadge");
+  if (b) { b.textContent = String(miss); b.classList.toggle("hidden", miss <= 0); }
+  const mc = document.getElementById("qMissingCount"); if (mc) mc.textContent = miss ? `(${miss})` : "";
+  const fc = document.getElementById("qFailedCount"); if (fc) fc.textContent = fail ? `(${fail})` : "";
+  const pc = document.getElementById("qPendingCount"); if (pc) pc.textContent = pend ? `(${pend})` : "";
 }
 
 function renderQualityDistribution(lib) {
@@ -1029,39 +1158,60 @@ function renderQualityTable(page) {
     return;
   }
   const rows = Q.items.map(i => {
+    const hasLocal = i.hasLocal !== false;
+    const sources = i.sources || [];
     const best = i.best
       ? `${esc(i.best.label)}${i.canUpgrade ? ` <span class="badge active">можно лучше</span>` : ""}`
       : `<span class="dim">нет источника</span>`;
+    const srcOpts = [
+      `<option value="">Авто (лучший)</option>`,
+      ...sources.map(s => {
+        const val = `${s.connector}::${s.externalId}`;
+        const fact = (s.deliveredTier != null && s.deliveredTier !== s.qualityTier) ? ` [факт ${s.deliveredTier}]` : "";
+        const flags = `${!s.available ? " [недоступен]" : ""}${!s.enabled ? " [выкл]" : ""}`;
+        const title = s.lastError ? `title="${esc(s.lastError)}"` : "";
+        return `<option value="${esc(val)}" ${title}>${esc(s.label)}${fact}${flags}</option>`;
+      }),
+      `<option value="__rescan__">Поиск по всем заново</option>`,
+    ].join("");
+    const srcPicker = !i.permanent
+      ? `<div><select class="qsrc" data-id="${esc(i.id)}">${srcOpts}</select></div>`
+      : "";
     const permanent = !!i.permanent;
-    const canRedownload = !permanent && !!(i.canUpgrade || i.hasRemote);
     const dupeBadge = (i.localCount || 0) > 1
       ? ` <span class="badge pending">дублей: ${i.localCount}</span>`
       : "";
+    const missingBadge = !hasLocal
+      ? ` <span class="badge error">нет файла</span>`
+      : "";
     const jobBadge = i.job
-      ? ` <span class="badge ${i.job.status === "failed" ? "error" : "pending"}" title="${esc(i.job.error || i.job.status)}">загрузка: ${esc(i.job.status)}</span>`
+      ? ` <span class="badge ${i.job.status === "failed" ? "error" : (i.job.status === "done" ? "active" : "pending")}" title="${esc(i.job.error || i.job.status)}">загрузка: ${esc(i.job.status)}</span>`
+      : "";
+    const jobErr = i.job && i.job.status === "failed" && i.job.error
+      ? `<div class="qerr">${esc(i.job.error)}</div>`
       : "";
     const permBadge = permanent ? `<span class="badge">загруженный файл</span> ` : "";
     const actions = `<div class="row">
       ${permBadge}
-      ${!permanent ? `<button class="ghost" ${canRedownload ? "" : "disabled"} onclick="qRedownloadOne('${esc(i.id)}')">Перекачать</button>` : ""}
+      ${!permanent ? `<button class="ghost" onclick="qRedownloadOne('${esc(i.id)}')">Перекачать</button>` : ""}
       <button class="ghost" onclick="qReplaceOne('${esc(i.id)}')">Заменить файл</button>
-      ${!permanent ? `<button class="ghost" onclick="qDeleteOne('${esc(i.id)}')">Удалить</button>` : ""}
+      ${!permanent && hasLocal ? `<button class="ghost" onclick="qDeleteOne('${esc(i.id)}')">Удалить</button>` : ""}
     </div>`;
     return `<tr>
       <td><input class="qCheck" type="checkbox" data-id="${esc(i.id)}" ${permanent ? "disabled" : ""}></td>
-      <td><b>${esc(i.title)}</b>${dupeBadge}${jobBadge}<div class="dim">${esc((i.artists || []).join(", "))}</div></td>
-      <td>${fmtQuality(i.quality)}</td>
-      <td>${best}</td>
+      <td><b>${esc(i.title)}</b> <span class="dim">#${esc(i.id)}</span>${missingBadge}${dupeBadge}${jobBadge}<div class="dim">${esc((i.artists || []).join(", "))}${i.album ? ` · ${esc(i.album)}` : ""}</div>${jobErr}</td>
+      <td>${hasLocal ? fmtQuality(i.quality) : `<span class="badge warn">файл отсутствует</span>`}</td>
+      <td>${best}${srcPicker}</td>
       <td class="qnum">${i.plays}</td>
-      <td class="dim">${fmtDate(i.downloadedAt)}</td>
+      <td class="dim">${fmtDate(i.downloadedAt || i.job?.updatedAt)}</td>
       <td>${actions}</td>
     </tr>`;
   }).join("");
   root.innerHTML = `<table>
     <thead><tr>
       <th><input id="qAll" type="checkbox" title="Выбрать все на странице"></th>
-      <th>Трек</th><th>Качество</th><th>Лучший источник</th>
-      <th>Прослушиваний</th><th>Скачан</th><th></th>
+      <th>Трек</th><th>Качество</th><th>Источники и выбор</th>
+      <th>Прослушиваний</th><th>Обновлён</th><th></th>
     </tr></thead>
     <tbody>${rows}</tbody>
   </table>`;
@@ -1105,11 +1255,14 @@ function renderQualityPager(page) {
   });
 }
 
-async function loadQuality() {
-  document.getElementById("qSummary").innerHTML = `<p class="help">загрузка…</p>`;
-  document.getElementById("qDistribution").innerHTML = "";
-  document.getElementById("qTable").innerHTML = `<p class="help">загрузка…</p>`;
-  document.getElementById("qPager").innerHTML = "";
+async function loadQuality(silent = false) {
+  if (!silent) {
+    document.getElementById("qSummary").innerHTML = `<p class="help">загрузка…</p>`;
+    document.getElementById("qDistribution").innerHTML = "";
+    document.getElementById("qTable").innerHTML = `<p class="help">загрузка…</p>`;
+    document.getElementById("qPager").innerHTML = "";
+  }
+  syncQualityControls();
   try {
     const [overview, page] = await Promise.all([
       api(`/admin/api/quality/overview?days=${Q.days}`),
@@ -1119,6 +1272,15 @@ async function loadQuality() {
     renderQualityDistribution(overview.library);
     renderQualityTable(page);
     await refreshScanStatus();
+    const activeJobs = (overview.pendingCount || 0) > 0 || (page.items || []).some(i => i.job && (i.job.status === "pending" || i.job.status === "running"));
+    if (activeJobs && !Q.jobTimer) {
+      Q.jobTimer = setInterval(() => {
+        if (!document.getElementById("tab-quality").classList.contains("hidden")) loadQuality(true);
+      }, 3500);
+    } else if (!activeJobs && Q.jobTimer) {
+      clearInterval(Q.jobTimer);
+      Q.jobTimer = null;
+    }
   } catch (e) {
     document.getElementById("qTable").innerHTML = `<p class="msg err">${esc(e.message)}</p>`;
   }
@@ -1150,17 +1312,25 @@ async function startQualityScan(force) {
       method: "POST",
       body: JSON.stringify({ all: true, force }),
     });
-    if (res.started === false) alert("Скан уже идёт");
+    if (res.started === false) sayQMsg("Скан уже идёт");
+    else sayQMsg("Сканирование качества запущено");
     await refreshScanStatus();
-  } catch (e) { alert(e.message); }
+  } catch (e) { sayQMsg(e.message, false); }
 }
 
-async function qBulkRedownload(ids) {
+async function qRedownloadWithOptions(ids, { connector = null, externalId = null, allowFallback = Q.allowFallback, resetUnavailable = Q.resetUnavailable } = {}) {
   if (!ids.length) return;
   try {
+    const payload = {
+      trackIds: ids.map(Number),
+      connector,
+      externalId,
+      allowFallback: !!allowFallback,
+      resetUnavailable: !!resetUnavailable,
+    };
     const res = await api("/admin/api/quality/redownload", {
       method: "POST",
-      body: JSON.stringify({ trackIds: ids.map(Number) }),
+      body: JSON.stringify(payload),
     });
     const skippedList = res.skipped || [];
     const cleaned = res.cleanedDuplicates || 0;
@@ -1168,18 +1338,30 @@ async function qBulkRedownload(ids) {
       permanent_upload: "защищённый загруженный файл",
       no_source: "нет доступного внешнего источника",
     };
-    const skipDetails = skippedList.slice(0, 5)
-      .map(s => `• #${s.trackId}: ${reasonMap[s.reason] || s.reason}`)
-      .join("\n");
+    const skipDetails = skippedList.slice(0, 3)
+      .map(s => `#${s.trackId}: ${reasonMap[s.reason] || s.reason}`)
+      .join("; ");
     const parts = [
       `Поставлено в очередь: ${res.queued}.`,
       cleaned ? `Удалено битых дублей: ${cleaned}.` : "",
-      `Пропущено: ${skippedList.length}.`,
-      skipDetails ? `\nПричины:\n${skipDetails}` : "",
+      skippedList.length ? `Пропущено: ${skippedList.length} (${skipDetails}).` : "",
     ].filter(Boolean);
-    alert(parts.join(" "));
-    await loadQuality();
-  } catch (e) { alert(e.message); }
+    sayQMsg(parts.join(" "), res.queued > 0 || cleaned > 0);
+    await loadQuality(true);
+  } catch (e) { sayQMsg(e.message, false); }
+}
+
+async function qBulkRedownload(ids) {
+  const bulkSel = document.getElementById("qBulkConnector")?.value || "";
+  if (bulkSel === "__rescan__") {
+    return qRedownloadWithOptions(ids, { connector: null, externalId: null, allowFallback: true, resetUnavailable: true });
+  }
+  return qRedownloadWithOptions(ids, {
+    connector: bulkSel || null,
+    externalId: null,
+    allowFallback: Q.allowFallback,
+    resetUnavailable: Q.resetUnavailable,
+  });
 }
 
 async function qBulkDelete(ids) {
@@ -1191,25 +1373,80 @@ async function qBulkDelete(ids) {
       body: JSON.stringify({ trackIds: ids.map(Number) }),
     });
     const skipped = (res.skipped || []).length;
-    alert(`Удалено файлов: ${res.deletedFiles}. Освобождено: ${(res.bytesFreed / 1024 / 1024).toFixed(1)} МБ. Пропущено: ${skipped}.`);
-    await loadQuality();
-  } catch (e) { alert(e.message); }
+    sayQMsg(`Удалено файлов: ${res.deletedFiles}. Освобождено: ${(res.bytesFreed / 1024 / 1024).toFixed(1)} МБ. Пропущено: ${skipped}.`);
+    await loadQuality(true);
+  } catch (e) { sayQMsg(e.message, false); }
 }
 
-function qRedownloadOne(id) { qBulkRedownload([id]); }
+function qRedownloadOne(id) {
+  const sel = document.querySelector(`select.qsrc[data-id="${CSS.escape(String(id))}"]`);
+  const val = sel ? sel.value : "";
+  if (val === "__rescan__") {
+    return qRedownloadWithOptions([id], { connector: null, externalId: null, allowFallback: true, resetUnavailable: true });
+  }
+  if (val.includes("::")) {
+    const sep = val.indexOf("::");
+    const conn = val.slice(0, sep);
+    const ext = val.slice(sep + 2);
+    const item = Q.items.find(x => String(x.id) === String(id));
+    const src = (item?.sources || []).find(s => s.connector === conn && s.externalId === ext);
+    return qRedownloadWithOptions([id], {
+      connector: conn,
+      externalId: ext,
+      allowFallback: Q.allowFallback,
+      resetUnavailable: (src && !src.available) || Q.resetUnavailable,
+    });
+  }
+  return qRedownloadWithOptions([id], {
+    connector: null,
+    externalId: null,
+    allowFallback: Q.allowFallback,
+    resetUnavailable: Q.resetUnavailable,
+  });
+}
 function qDeleteOne(id) { qBulkDelete([id]); }
 function qReplaceOne(id) {
-  uploadTrackReplacement(`/admin/api/quality/tracks/${id}/replace`, null, () => loadQuality());
+  uploadTrackReplacement(`/admin/api/quality/tracks/${id}/replace`, null, () => loadQuality(true));
 }
 
 document.getElementById("cStatus")?.addEventListener("change", loadCensorship);
 document.getElementById("cRefresh")?.addEventListener("click", loadCensorship);
 
-document.getElementById("qApply").addEventListener("click", () => {
+document.getElementById("qChips")?.addEventListener("click", ev => {
+  const btn = ev.target.closest(".qchip");
+  if (!btn) return;
+  const c = btn.dataset.chip;
+  if (c === "all") { Q.presence = "all"; Q.filter = "all"; }
+  else if (c === "local") { Q.presence = "local"; Q.filter = "all"; }
+  else if (c === "missing" || c === "failed" || c === "pending") { Q.presence = c; Q.filter = "all"; }
+  else if (c === "upgrade" || c === "corrupt" || c === "duplicates") { Q.presence = "local"; Q.filter = c; }
+  Q.offset = 0;
+  loadQuality();
+});
+
+function readQualityFilters() {
   Q.query = document.getElementById("qSearch").value.trim();
+  Q.presence = document.getElementById("qPresence").value;
+  Q.connector = document.getElementById("qConnector").value;
+  Q.codec = document.getElementById("qCodec").value;
   Q.filter = document.getElementById("qFilter").value;
   Q.sort = document.getElementById("qSort").value;
+  Q.limit = Number(document.getElementById("qLimit").value) || 50;
   Q.offset = 0;
+}
+
+document.getElementById("qApply").addEventListener("click", () => {
+  readQualityFilters();
+  loadQuality();
+});
+for (const id of ["qPresence", "qConnector", "qCodec", "qFilter", "qSort", "qLimit"]) {
+  document.getElementById(id)?.addEventListener("change", () => {
+    readQualityFilters();
+    loadQuality();
+  });
+}
+document.getElementById("qResetFilters")?.addEventListener("click", () => {
+  Q.query = ""; Q.presence = "all"; Q.connector = ""; Q.codec = ""; Q.filter = "all"; Q.sort = "worst"; Q.limit = 50; Q.offset = 0;
   loadQuality();
 });
 document.getElementById("qSearch").addEventListener("keydown", ev => {
@@ -1220,8 +1457,24 @@ document.getElementById("qDays").addEventListener("change", () => {
   Q.offset = 0;
   loadQuality();
 });
+document.getElementById("qAllowFallback")?.addEventListener("change", ev => { Q.allowFallback = !!ev.target.checked; });
+document.getElementById("qResetUnavail")?.addEventListener("change", ev => { Q.resetUnavailable = !!ev.target.checked; });
 document.getElementById("qScan").addEventListener("click", () => startQualityScan(false));
 document.getElementById("qScanForce").addEventListener("click", () => startQualityScan(true));
+document.getElementById("qReconcile")?.addEventListener("click", async () => {
+  try {
+    const res = await api("/admin/api/quality/reconcile", { method: "POST", body: JSON.stringify({ limit: 500 }) });
+    sayQMsg(`Докачка пропусков: кандидатов ${res.candidates}, поставлено в очередь ${res.queued}.`, true);
+    await loadQuality(true);
+  } catch (e) { sayQMsg(e.message, false); }
+});
+document.getElementById("qAutoUpgrade")?.addEventListener("click", async () => {
+  try {
+    const res = await api("/admin/api/quality/auto-upgrade", { method: "POST", body: JSON.stringify({ limit: 40 }) });
+    sayQMsg(`Авто-апгрейд: кандидатов ${res.candidates}, поставлено в очередь ${res.queued}.`, true);
+    await loadQuality(true);
+  } catch (e) { sayQMsg(e.message, false); }
+});
 document.getElementById("qRedownload").addEventListener("click", () => qBulkRedownload([...Q.selected]));
 document.getElementById("qDelete").addEventListener("click", () => qBulkDelete([...Q.selected]));
 updateQualityBulk();

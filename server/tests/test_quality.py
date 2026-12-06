@@ -376,3 +376,84 @@ def test_probe_falls_back_to_ffprobe_for_unreadable_containers(monkeypatch, tmp_
     assert result.container == "m4a"
     assert result.bitrate_kbps and result.bitrate_kbps > 0
     assert result.sample_rate == 44100
+
+
+async def test_delivered_tier_prevents_false_upgrade_and_missing_tracks_listed():
+    low_id, _ = await _mk_track("False Upgrade 115", bitrate=115, tier=2)
+    await db.execute(
+        """
+        INSERT INTO track_sources (track_id, connector, external_id, quality_tier, delivered_tier, available)
+        VALUES (:t, 'yandex', :e, 85, 40, TRUE)
+        """,
+        {"t": low_id, "e": f"yx-{uuid.uuid4().hex}"},
+    )
+    page = await quality.list_tracks(query=str(low_id), presence="local")
+    assert len(page["items"]) == 1
+    item = page["items"][0]
+    assert item["canUpgrade"] is False
+    assert item["best"]["connector"] == "yandex"
+    assert item["best"]["tier"] == 40
+    assert len(item["sources"]) == 1 and item["sources"][0]["deliveredTier"] == 40
+
+    # Adding a second unattempted higher source (icm 65) surfaces it above exhausted yandex (40)
+    await db.execute(
+        """
+        INSERT INTO track_sources (track_id, connector, external_id, quality_tier, available)
+        VALUES (:t, 'icm', :e, 65, TRUE)
+        """,
+        {"t": low_id, "e": f"icm-{uuid.uuid4().hex}"},
+    )
+    page2 = await quality.list_tracks(query=str(low_id), presence="local", connector="icm")
+    assert len(page2["items"]) == 1
+    assert page2["items"][0]["canUpgrade"] is True
+    assert page2["items"][0]["best"]["connector"] == "icm"
+
+    # A track without a local row appears under presence="missing" when pinned
+    miss_rows = await db.execute_returning(
+        "INSERT INTO tracks (title, artists, duration_sec) VALUES ('Missing Song', ARRAY['X'], 200) RETURNING id"
+    )
+    miss_id = int(miss_rows[0]["id"])
+    await db.execute(
+        """
+        INSERT INTO track_sources (track_id, connector, external_id, quality_tier, available)
+        VALUES (:t, 'yandex', :e, 85, FALSE)
+        """,
+        {"t": miss_id, "e": f"miss-{uuid.uuid4().hex}"},
+    )
+    await db.execute("INSERT INTO download_jobs (track_id, status, error) VALUES (:t, 'failed', 'boom')", {"t": miss_id})
+
+    local_res = await quality.list_tracks(query=str(miss_id), presence="local")
+    assert local_res["total"] == 0
+    failed_res = await quality.list_tracks(query=str(miss_id), presence="failed", connector="yandex")
+    assert failed_res["total"] == 1
+    assert failed_res["items"][0]["hasLocal"] is False
+
+    # Manual redownload with explicit connector + resetUnavailable re-enables unavailable source
+    res = await quality.redownload([miss_id], connector="yandex", allow_fallback=False, reset_unavailable=True)
+    assert res["queued"] == 1
+    src_row = await db.fetch_one("SELECT available FROM track_sources WHERE track_id = :t AND connector = 'yandex'", {"t": miss_id})
+    assert src_row is not None and src_row["available"] is True
+    job_row = await db.fetch_one("SELECT preferred_connector, allow_fallback FROM download_jobs WHERE track_id = :t", {"t": miss_id})
+    assert job_row["preferred_connector"] == "yandex" and job_row["allow_fallback"] is False
+
+
+async def test_enqueue_auto_upgrades_respects_delivered_and_cooldown():
+    ok_id, _ = await _mk_track("Upgrade Me", bitrate=128, tier=3)
+    await db.execute(
+        "INSERT INTO track_sources (track_id, connector, external_id, quality_tier, available) VALUES (:t, 'yandex', :e, 85, TRUE)",
+        {"t": ok_id, "e": f"up-{uuid.uuid4().hex}"},
+    )
+    cool_id, _ = await _mk_track("Recently Failed Upgrade", bitrate=128, tier=3)
+    await db.execute(
+        """
+        INSERT INTO track_sources (track_id, connector, external_id, quality_tier, available, last_download_attempt_at, last_download_error)
+        VALUES (:t, 'yandex', :e, 85, TRUE, NOW(), 'timeout')
+        """,
+        {"t": cool_id, "e": f"cool-{uuid.uuid4().hex}"},
+    )
+    res = await quality.enqueue_auto_upgrades(limit=20)
+    assert res["queued"] >= 1
+    up_job = await db.fetch_one("SELECT target_type, allow_fallback FROM download_jobs WHERE track_id = :t", {"t": ok_id})
+    assert up_job is not None and up_job["target_type"] == "auto_upgrade" and up_job["allow_fallback"] is False
+    cool_job = await db.fetch_one("SELECT 1 FROM download_jobs WHERE track_id = :t", {"t": cool_id})
+    assert cool_job is None

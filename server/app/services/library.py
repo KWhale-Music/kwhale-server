@@ -147,6 +147,8 @@ async def finalize(
     target = root / canonical.file_path(ext, existing)
     if target.exists():
         target = root / canonical.file_path(ext, existing, suffix_override=f"[{unique_suffix}]")
+    if not target.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"refusing target outside managed library: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
 
     # atomic within the same filesystem

@@ -8,10 +8,10 @@ Giga-Embeddings, taste blend, and sequencing arc).
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import time
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 import httpx
@@ -19,9 +19,20 @@ from pydantic import BaseModel, Field
 
 from ...config import settings
 from ..genres import family_set
-from .tagger import normalize_tag_list
+from .tagger import normalize_tag_list, parse_llm_json
 
 log = logging.getLogger("kwhale.rec.llm")
+
+_last_llm_status: dict[str, Any] = {"ok": None, "error": None, "checkedAt": None}
+
+
+def llm_status() -> dict[str, Any]:
+    return {
+        "configured": bool(settings.deepseek_api_key),
+        "baseUrl": settings.deepseek_base_url,
+        "model": settings.deepseek_model,
+        **_last_llm_status,
+    }
 
 PRESETS: dict[str, dict] = {
     "default": {"pref": 0.65, "ctx": 0.20, "novelty": 0.15},
@@ -858,7 +869,8 @@ async def plan_from_llm(
         "model": mdl,
         "messages": messages,
         "temperature": 0.2,
-        "max_tokens": 1200,
+        # Reasoning models spend ~1.5k tokens on thinking before emitting `content`.
+        "max_tokens": 4096,
         "response_format": {"type": "json_object"},
     }
     async with httpx.AsyncClient(timeout=settings.deepseek_timeout) as client:
@@ -870,8 +882,11 @@ async def plan_from_llm(
         response.raise_for_status()
         content = response.json()["choices"][0]["message"]["content"]
 
-    raw = json.loads(content)
+    raw = parse_llm_json(content)
     raw["source"] = "deepseek"
+    _last_llm_status.update(
+        {"ok": True, "error": None, "checkedAt": datetime.now(UTC).isoformat()}
+    )
     return validate_plan(raw, fallback_prompt=prompt)
 
 
@@ -902,7 +917,14 @@ async def plan_for(
                 model=model,
                 vocabulary=vocabulary,
             )
-        except Exception:
+        except Exception as exc:
+            _last_llm_status.update(
+                {
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                    "checkedAt": datetime.now(UTC).isoformat(),
+                }
+            )
             log.exception("deepseek query plan failed, falling back to deterministic parser")
 
     if plan is None:

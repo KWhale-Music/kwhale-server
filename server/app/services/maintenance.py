@@ -108,12 +108,20 @@ async def _cycle() -> None:
         log.exception("fsck error")
 
     try:
+        from . import downloader
+
+        await downloader.reconcile_missing(limit=500)
+    except Exception:
+        log.exception("reconcile missing error")
+
+    try:
         from . import quality
 
         if not await quality.start_scan(limit=1000):
             log.info("quality scan already running")
+        await quality.enqueue_auto_upgrades(limit=40)
     except Exception:
-        log.exception("quality scan error")
+        log.exception("quality maintenance error")
 
     try:
         from .rec.stats import refresh_stats

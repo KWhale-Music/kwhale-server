@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Response
 
@@ -158,6 +158,7 @@ async def search(
     type: str = Query("all"),
     limit: int | None = Query(None, ge=1, le=100),
     wait: bool = Query(False),
+    mode: Literal["default", "fast", "local"] = Query("default"),
     user: dict = Depends(current_user),
 ) -> SearchResponse:
     section = type.strip().lower()
@@ -166,26 +167,50 @@ async def search(
 
         raise ProblemError(400, "validation_failed", f"unknown search type: {type}")
     lim = limit or 50
-    if not wait:
+    if not wait and mode != "local":
         await _remember(user["id"], q)
 
-    local_ids = await search_service.search_local_ids(q, lim)
-    remote: dict[str, Any] = (
-        await search_service.search(q, lim, user["id"], wait_all=wait, with_dtos=False)
-        if section in ("all", "tracks", "albums", "artists")
-        else {"tracks": {}, "albums": {}, "artists": {}, "partial": False}
-    )
+    if mode == "local":
+        track_ids = (
+            await search_service.search_catalog_track_ids(q, lim)
+            if section in ("all", "tracks")
+            else []
+        )
+        remote: dict[str, Any] = {"tracks": {}, "albums": {}, "artists": {}, "partial": False}
+    else:
+        local_ids = await search_service.search_local_ids(q, lim)
+        want_sections: tuple[str, ...] | None = None
+        if section in ("tracks", "albums", "artists"):
+            want_sections = (section,)
+        fast_wave_sec = 0.75 if (mode == "fast" and not wait) else None
+        remote = (
+            await search_service.search(
+                q,
+                lim,
+                user["id"],
+                wait_all=wait,
+                with_dtos=False,
+                sections=want_sections,
+                fast_wave_sec=fast_wave_sec,
+            )
+            if section in ("all", "tracks", "albums", "artists")
+            else {"tracks": {}, "albums": {}, "artists": {}, "partial": False}
+        )
+        remote_ids = [int(item["id"]) for item in (remote.get("tracks") or {}).get("items") or []]
+        ordered: list[int] = []
+        seen: set[int] = set()
+        for tid in [*local_ids, *remote_ids]:
+            if tid not in seen:
+                seen.add(tid)
+                ordered.append(tid)
+        track_ids = ordered[:lim] if section in ("all", "tracks") else []
 
-    remote_ids = [int(item["id"]) for item in (remote.get("tracks") or {}).get("items") or []]
-    ordered: list[int] = []
-    seen: set[int] = set()
-    for tid in [*local_ids, *remote_ids]:
-        if tid not in seen:
-            seen.add(tid)
-            ordered.append(tid)
-    track_ids = ordered[:lim] if section in ("all", "tracks") else []
-    track_items = sort_tracks(
-        q, dedupe_tracks(await build_track_dtos(track_ids, user["id"]))
+    track_items = (
+        sort_tracks(
+            q, dedupe_tracks(await build_track_dtos(track_ids, user["id"]))
+        )
+        if track_ids
+        else []
     )
 
     album_ids = [int(a["id"]) for a in (remote.get("albums") or {}).get("items") or []]

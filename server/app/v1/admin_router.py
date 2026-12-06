@@ -21,9 +21,10 @@ from ..auth import (
     update_user_profile,
 )
 from ..errors import ProblemError
-from ..services import library, manual, quality, stream_service
+from ..services import downloader, library, manual, quality, stream_service
 from ..services import source_accounts as accounts
 from ..services.rec import analytics as rec_analytics
+from ..services.rec import llm as rec_llm
 from ..services.source_accounts import SOURCE_SPECS
 
 log = logging.getLogger("kwhale.admin")
@@ -65,6 +66,17 @@ class ProxySettingsRequest(BaseModel):
 
 class QualityIdsRequest(BaseModel):
     trackIds: list[int] = []
+
+
+class QualityRedownloadRequest(QualityIdsRequest):
+    connector: str | None = None
+    externalId: str | None = None
+    allowFallback: bool = True
+    resetUnavailable: bool = False
+
+
+class QualityBatchLimitRequest(BaseModel):
+    limit: int = Field(default=500, ge=1, le=2000)
 
 
 class QualityScanRequest(BaseModel):
@@ -288,7 +300,7 @@ async def revoke_sessions_endpoint(
 @router.get("/status")
 async def status(admin: dict = Depends(require_admin)) -> dict[str, Any]:
     row = await _service_status("icm_keepalive")
-    return {"icmKeepalive": row}
+    return {"icmKeepalive": row, "llm": rec_llm.llm_status()}
 
 
 # ── Library audio quality ───────────────────────────────────────────────────
@@ -311,6 +323,8 @@ async def quality_tracks(
     days: int = Query(30, ge=0, le=3650),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    presence: Literal["local", "all", "missing", "failed", "pending"] = Query("local"),
+    connector: str | None = Query(None, max_length=32),
     maxBitrate: int | None = Query(None, ge=0, le=10000),
     minBitrate: int | None = Query(None, ge=0, le=10000),
     lossless: bool | None = Query(None),
@@ -330,6 +344,8 @@ async def quality_tracks(
         days=days,
         limit=limit,
         offset=offset,
+        presence=presence,
+        connector=connector,
         max_bitrate=maxBitrate,
         min_bitrate=minBitrate,
         lossless=lossless,
@@ -370,10 +386,34 @@ async def quality_rescan(
 
 @router.post("/quality/redownload")
 async def quality_redownload(
-    body: QualityIdsRequest,
+    body: QualityRedownloadRequest,
     admin: dict = Depends(require_admin),
 ) -> dict[str, Any]:
-    return await quality.redownload(_quality_ids(body))
+    return await quality.redownload(
+        _quality_ids(body),
+        connector=body.connector,
+        external_id=body.externalId,
+        allow_fallback=body.allowFallback,
+        reset_unavailable=body.resetUnavailable,
+    )
+
+
+@router.post("/quality/reconcile")
+async def quality_reconcile(
+    body: QualityBatchLimitRequest | None = None,
+    admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    lim = body.limit if body else 500
+    return await downloader.reconcile_missing(limit=min(lim, 1000))
+
+
+@router.post("/quality/auto-upgrade")
+async def quality_auto_upgrade(
+    body: QualityBatchLimitRequest | None = None,
+    admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    lim = min(body.limit, 100) if body else 40
+    return await quality.enqueue_auto_upgrades(limit=lim)
 
 
 @router.post("/quality/delete")

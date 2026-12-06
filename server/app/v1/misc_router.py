@@ -15,8 +15,10 @@ from ..errors import ProblemError
 from ..services import albums as albums_service
 from ..services import collections as collections_service
 from ..services import playlists as playlists_service
+from ..services.genres import genre_families
 from ..services.rec import llm as rec_llm
 from ..services.rec import mixes as rec_mixes
+from ..services.rec import profile as rec_profile
 from .deps import make_cursor, page_params, parse_id
 from .schemas import (
     AlbumsPage,
@@ -25,6 +27,7 @@ from .schemas import (
     ArtistsPage,
     Config,
     EventBatch,
+    Genre,
     GenresResponse,
     HistoryEntry,
     HistoryPage,
@@ -250,15 +253,36 @@ async def top_artists(
 
 @router.get("/recommendations/genres", response_model=GenresResponse)
 async def genres(user: dict = Depends(current_user)) -> GenresResponse:
+    import math
+
     rows = await db.fetch_all(
         """
         SELECT genre, COUNT(*) AS n FROM tracks
         WHERE genre IS NOT NULL AND genre <> ''
-        GROUP BY genre ORDER BY n DESC, lower(genre) LIMIT 50
+        GROUP BY genre ORDER BY n DESC, lower(genre) LIMIT 150
         """
     )
-    items = [g for r in rows if (g := genre_from_name(r["genre"])) is not None]
-    return GenresResponse(items=items)
+    affinity = await rec_profile.load_genre_affinity(user["id"])
+    ranked: list[tuple[float, int, Genre]] = []
+    seen_ids: set[str] = set()
+    for r in rows:
+        g = genre_from_name(r["genre"])
+        if g is None or g.id in seen_ids:
+            continue
+        seen_ids.add(g.id)
+        cnt = int(r["n"] or 0)
+        fams = genre_families(r["genre"])
+        aff = max((float(affinity.get(f, 0.0)) for f in fams), default=0.0)
+        ranked.append((aff, cnt, g))
+    ranked.sort(
+        key=lambda item: (
+            item[0] > 0.0,
+            round(item[0], 4),
+            math.log1p(item[1]),
+        ),
+        reverse=True,
+    )
+    return GenresResponse(items=[item[2] for item in ranked[:50]])
 
 
 @router.get("/recommendations/onboarding", response_model=Onboarding)
@@ -478,6 +502,8 @@ async def get_config() -> Config:
         min_client_version="0.1.0",
         features={
             "recommendations": True,
+            "aiMix": True,
+            "aiMixLlm": bool(settings.deepseek_api_key),
             "lyrics": True,
             "downloads": True,
             "playlists": True,

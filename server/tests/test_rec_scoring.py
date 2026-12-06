@@ -211,3 +211,17 @@ def test_recent_play_never_leads_a_discovery_shelf():
     seq = sequence_discovery(items, seed=1, anchor_ratio=0.25, bridge_len=3)
     assert seq[0].candidate.track_id != 1
     assert seq[-1].candidate.track_id == 1
+
+
+def test_uncorroborated_audio_similarity_does_not_beat_user_taste():
+    stranger = Candidate(track_id=1, artist="Stranger", sim_audio=0.95)
+    taste_match = Candidate(
+        track_id=2,
+        artist="FavArtist",
+        artist_affinity=0.85,
+        genre_affinity=0.75,
+        sim_audio=0.65,
+    )
+    scored = score_candidates([stranger, taste_match], DEFAULT_PROFILE)
+    assert scored[0].candidate.track_id == 2
+    assert scored[0].score > scored[1].score

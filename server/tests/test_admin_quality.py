@@ -195,3 +195,50 @@ async def test_scan_status_endpoint(client):
     response = await client.get("/admin/api/quality/scan", headers=headers)
     assert response.status_code == 200
     assert "running" in response.json()
+
+
+async def test_admin_source_picker_reconcile_and_status_llm(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(quality, "settings", replace(settings, music_dir=tmp_path))
+    path = tmp_path / "choose-src.mp3"
+    path.write_bytes(b"x" * 100)
+    track_id = await _track(str(path))
+    await db.execute(
+        """
+        INSERT INTO track_sources (track_id, connector, external_id, quality_tier, available)
+        VALUES (:t, 'icm', 'icm-choice-1', 65, FALSE)
+        """,
+        {"t": track_id},
+    )
+    headers = await _admin(client)
+
+    list_res = await client.get(
+        f"/admin/api/quality/tracks?presence=all&connector=icm&q={track_id}",
+        headers=headers,
+    )
+    assert list_res.status_code == 200
+    assert list_res.json()["total"] == 1
+    assert any(s["connector"] == "icm" for s in list_res.json()["items"][0]["sources"])
+
+    pick = await client.post(
+        "/admin/api/quality/redownload",
+        json={
+            "trackIds": [track_id],
+            "connector": "icm",
+            "externalId": "icm-choice-1",
+            "allowFallback": False,
+            "resetUnavailable": True,
+        },
+        headers=headers,
+    )
+    assert pick.status_code == 200
+    assert pick.json()["queued"] == 1
+
+    st = await client.get("/admin/api/status", headers=headers)
+    assert st.status_code == 200
+    assert "llm" in st.json() and "configured" in st.json()["llm"]
+
+    rec = await client.post("/admin/api/quality/reconcile", json={"limit": 10}, headers=headers)
+    assert rec.status_code == 200 and "queued" in rec.json()
+
+    up = await client.post("/admin/api/quality/auto-upgrade", json={"limit": 5}, headers=headers)
+    assert up.status_code == 200 and "queued" in up.json()

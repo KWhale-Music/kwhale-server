@@ -60,16 +60,18 @@ class Canonical:
         self, ext: str, existing: set[str] | None = None, suffix_override: str | None = None
     ) -> Path:
         """Managed-tree path for this track. existing = lowercase relative paths."""
-        artist = sanitize_segment(self.album_artist, 80)
-        album = sanitize_segment(self.album, 100) if self.album else "_Singles"
-        if self.album and self.year:
-            album = f"{sanitize_segment(self.album, 100)} ({self.year})"
-        elif not self.album:
+        artist = sanitize_segment(self.album_artist, 80) or "Unknown Artist"
+        safe_album = sanitize_segment(self.album, 100) if self.album else ""
+        if safe_album and self.year:
+            album = f"{safe_album} ({self.year})"
+        elif safe_album:
+            album = safe_album
+        else:
             album = "_Singles"
 
         title = sanitize_segment(self.title, 100)
         prefix = f"{self.track_number:02d} - " if self.track_number else ""
-        stem = f"{prefix}{title}" or "Unknown Title"
+        stem = f"{prefix}{title}".strip() or "Unknown Title"
         rel = f"{artist}/{album}/{stem}.{ext}"
 
         if suffix_override:
