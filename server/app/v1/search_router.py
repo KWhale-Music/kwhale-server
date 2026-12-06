@@ -239,10 +239,13 @@ async def search(
             q, [await build_playlist_dto(r, user["id"]) for r in rows]
         )
 
-    popularity = await _top_popularity(track_items, album_items, artist_items)
-    top = pick_top(
-        q, track_items, album_items, artist_items, playlist_items, popularity
-    )
+    if mode == "local" or (mode == "fast" and section == "tracks"):
+        top = None
+    else:
+        popularity = await _top_popularity(track_items, album_items, artist_items)
+        top = pick_top(
+            q, track_items, album_items, artist_items, playlist_items, popularity
+        )
     total = len(track_items) + len(album_items) + len(artist_items) + len(playlist_items)
     return SearchResponse(
         query=q,

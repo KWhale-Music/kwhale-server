@@ -110,7 +110,7 @@ async def _cycle() -> None:
     try:
         from . import downloader
 
-        await downloader.reconcile_missing(limit=500)
+        await downloader.reconcile_missing(limit=1500)
     except Exception:
         log.exception("reconcile missing error")
 

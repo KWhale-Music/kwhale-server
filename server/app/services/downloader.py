@@ -94,7 +94,7 @@ async def enqueue(
     return rows[0]["id"]
 
 
-async def reconcile_missing(limit: int = 500) -> dict[str, int]:
+async def reconcile_missing(limit: int = 1500) -> dict[str, int]:
     """Queue pinned tracks (favorites/playlists/embeds) missing an available local file."""
     rows = await db.fetch_all(
         """
@@ -110,34 +110,25 @@ async def reconcile_missing(limit: int = 500) -> dict[str, int]:
         )
         SELECT p.track_id
         FROM pinned p
+        LEFT JOIN download_jobs dj ON dj.track_id = p.track_id
         WHERE NOT EXISTS (
             SELECT 1 FROM track_sources ls
             WHERE ls.track_id = p.track_id AND ls.connector = 'local' AND ls.available
         )
-          AND NOT EXISTS (
-            SELECT 1 FROM download_jobs dj
-            WHERE dj.track_id = p.track_id AND dj.status IN ('pending', 'running')
-          )
+          AND (dj.id IS NULL OR dj.status NOT IN ('pending', 'running'))
           AND (
-            NOT EXISTS (
-                SELECT 1 FROM download_jobs dj
-                WHERE dj.track_id = p.track_id AND dj.status = 'failed'
-            )
+            dj.id IS NULL
+            OR dj.status != 'failed'
+            OR dj.error LIKE '%Invalid cross-device link%'
             OR EXISTS (
-                SELECT 1 FROM download_jobs dj
-                WHERE dj.track_id = p.track_id AND dj.status = 'failed'
-                  AND (
-                      dj.error LIKE '%Invalid cross-device link%'
-                      OR EXISTS (
-                          SELECT 1 FROM track_sources rs
-                          WHERE rs.track_id = p.track_id
-                            AND rs.connector != 'local' AND rs.available
-                            AND rs.updated_at > dj.updated_at
-                      )
-                  )
+                SELECT 1 FROM track_sources rs
+                WHERE rs.track_id = p.track_id
+                  AND rs.connector != 'local' AND rs.available
+                  AND rs.updated_at > dj.updated_at
             )
           )
-        ORDER BY p.track_id
+        ORDER BY (dj.error LIKE '%Invalid cross-device link%') DESC NULLS LAST,
+                 p.track_id DESC
         LIMIT :lim
         """,
         {"lim": max(1, int(limit))},
@@ -640,7 +631,7 @@ async def start_runner() -> None:
     # resume interrupted jobs from a previous process
     await db.execute("UPDATE download_jobs SET status = 'pending' WHERE status = 'running'")
     try:
-        await reconcile_missing(limit=500)
+        await reconcile_missing(limit=1500)
     except Exception:
         log.exception("startup reconcile_missing failed")
     asyncio.create_task(_runner())

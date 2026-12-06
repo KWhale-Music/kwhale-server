@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from . import httpcore
+from . import db, httpcore
 from .services import downloader
 
 log = logging.getLogger("kwhale.downloader_worker")
@@ -24,6 +24,7 @@ async def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    await db.apply_schema()
     # Resolve SOURCE_PROXY_* exactly like the API does before any connector use.
     await httpcore.load_proxy_settings()
     await downloader.start_runner()

@@ -992,27 +992,43 @@ async def search_local_ids(query: str, limit: int = 50) -> list[int]:
 
 
 async def search_catalog_track_ids(query: str, limit: int = 25) -> list[int]:
-    """Instant Postgres-only search across local + cached catalog tracks (local first)."""
+    """Fast Postgres-only trigram search across local + cached catalog tracks."""
     clean = query.strip()
     if not clean:
         return []
     q = f"%{clean}%"
-    prefix = f"{clean}%"
-    rows = await db.fetch_all(
+    lim = max(1, int(limit))
+    local_rows = await db.fetch_all(
+        """
+        SELECT DISTINCT t.id
+        FROM tracks t
+        JOIN track_sources s
+          ON s.track_id = t.id AND s.connector = 'local' AND s.available
+        WHERE t.title ILIKE :q OR t.artists_text ILIKE :q
+        ORDER BY t.id DESC
+        LIMIT :l
+        """,
+        {"q": q, "l": lim},
+    )
+    out = [int(r["id"]) for r in local_rows]
+    if len(out) >= lim:
+        return out[:lim]
+    cat_rows = await db.fetch_all(
         """
         SELECT t.id
         FROM tracks t
-        LEFT JOIN track_sources s
-          ON s.track_id = t.id AND s.connector = 'local' AND s.available
-        WHERE t.title ILIKE :q
-           OR t.artists_text ILIKE :q
-           OR COALESCE(t.album, '') ILIKE :q
-        GROUP BY t.id, t.title
-        ORDER BY bool_or(s.id IS NOT NULL) DESC,
-                 (t.title ILIKE :prefix) DESC,
-                 t.id DESC
+        WHERE t.title ILIKE :q OR t.artists_text ILIKE :q
+        ORDER BY t.id DESC
         LIMIT :l
         """,
-        {"q": q, "prefix": prefix, "l": limit},
+        {"q": q, "l": lim * 2},
     )
-    return [int(r["id"]) for r in rows]
+    seen = set(out)
+    for r in cat_rows:
+        tid = int(r["id"])
+        if tid not in seen:
+            seen.add(tid)
+            out.append(tid)
+            if len(out) >= lim:
+                break
+    return out
