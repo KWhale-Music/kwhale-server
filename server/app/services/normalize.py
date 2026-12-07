@@ -420,6 +420,86 @@ def artist_identity_keys(text: str, *, allow_translit: bool = True) -> set[str]:
     return keys
 
 
+def safe_translit_artist_keys(text: str) -> set[str]:
+    """Conservative cross-script artist keys safe for global entity matching.
+
+    Avoids folding short homonyms ("Mia"/"Мия", "Era"/"Эра"): emits translit
+    keys only for mixed-script homoglyph strings, multi-word names (>= 6 chars
+    translit), or long single-word names (>= 7 chars translit).
+    """
+    raw = _ARTIST_PROFILE_NOISE_RE.sub("", normalize_text(text or ""))
+    if not raw:
+        return set()
+    has_cyr = bool(_CYRILLIC_RE.search(raw))
+    has_lat = bool(_LATIN_RE.search(raw))
+    tlat_spaced = translit_ru_to_lat(raw)
+    tlat = _SPACES_RE.sub("", tlat_spaced)
+    if not tlat:
+        return set()
+    words = [w for w in tlat_spaced.split(" ") if w]
+    is_safe = (has_cyr and has_lat) or (len(words) >= 2 and len(tlat) >= 6) or len(tlat) >= 7
+    if not is_safe:
+        return set()
+    keys = {f"tr:{tlat}"}
+    skel = _phonetic_translit_skeleton(raw)
+    if len(skel) >= 7 or (has_cyr and has_lat and skel):
+        keys.add(f"ph:{skel}")
+    return keys
+
+
+def _is_all_upper(text: str) -> bool:
+    letters = [ch for ch in text if ch.isalpha()]
+    return bool(letters) and all(ch.isupper() for ch in letters)
+
+
+def _is_all_lower(text: str) -> bool:
+    letters = [ch for ch in text if ch.isalpha()]
+    return bool(letters) and all(ch.islower() for ch in letters)
+
+
+def _has_mixed_case(text: str) -> bool:
+    letters = [ch for ch in text if ch.isalpha()]
+    return any(ch.isupper() for ch in letters) and any(ch.islower() for ch in letters)
+
+
+def artist_name_quality_rank(name: str) -> tuple[int, int, int]:
+    """Rank display names for an artist cluster: Cyrillic + mixed-case wins."""
+    clean = normalize_text(name or "")
+    has_cyr = 1 if _CYRILLIC_RE.search(clean) else 0
+    if _has_mixed_case(clean):
+        case_rank = 2
+    elif _is_all_lower(clean) or _is_all_upper(clean):
+        case_rank = 0
+    else:
+        case_rank = 1
+    return (has_cyr, case_rank, len(clean))
+
+
+def should_prefer_artist_name(current: str | None, candidate: str | None) -> bool:
+    """True when `candidate` is a cleaner display name than `current`.
+
+    Prevents ALL CAPS provider noise ("МЭЙБИ БЭЙБИ") or Latin transliterations
+    ("Valentin Strykalo") from overwriting clean Cyrillic/mixed-case names.
+    """
+    cur = normalize_text(current or "")
+    cand = normalize_text(candidate or "")
+    if not cand:
+        return False
+    if not cur:
+        return True
+    cur_cyr = bool(_CYRILLIC_RE.search(cur))
+    cand_cyr = bool(_CYRILLIC_RE.search(cand))
+    if cur_cyr and not cand_cyr:
+        return False
+    if cand_cyr and not cur_cyr:
+        return True
+    if _has_mixed_case(cur) and (_is_all_upper(cand) or _is_all_lower(cand)):
+        return False
+    if (_is_all_upper(cur) or _is_all_lower(cur)) and _has_mixed_case(cand):
+        return True
+    return False
+
+
 def artists_compatible(artists_a: list[str] | None, artists_b: list[str] | None, *, allow_subset: bool = True) -> bool:
     """True when two participant lists represent the same track performance.
 

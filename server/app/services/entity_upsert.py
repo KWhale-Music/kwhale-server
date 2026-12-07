@@ -20,6 +20,7 @@ from .normalize import (
     derive_album_type,
     flatten_artist_names,
     is_unambiguous_collab,
+    should_prefer_artist_name,
     split_artists_strict,
 )
 
@@ -41,6 +42,8 @@ async def upsert_artist(meta: ArtistMeta) -> int:
         artist_id = rows[0]["id"]
     else:
         artist_id = existing["id"]
+        keep_new_name = should_prefer_artist_name(existing.get("name"), meta.name)
+        new_name = meta.name if keep_new_name else (existing.get("name") or meta.name)
         await db.execute(
             """
             UPDATE artists SET
@@ -50,42 +53,39 @@ async def upsert_artist(meta: ArtistMeta) -> int:
                 last_seen_at = NOW()
             WHERE id = :i
             """,
-            {"n": meta.name, "c": meta.cover_url or None, "g": meta.genre, "i": artist_id},
+            {"n": new_name, "c": meta.cover_url or None, "g": meta.genre, "i": artist_id},
         )
     from .dto import remember_artist
 
-    remember_artist(meta.name, artist_id)
+    remember_artist(existing.get("name") if existing and not should_prefer_artist_name(existing.get("name"), meta.name) else meta.name, artist_id)
     await _upsert_artist_source(artist_id, meta.connector, meta.external_id)
     return artist_id
 
 
 async def _artist_by_name(name: str) -> dict[str, Any] | None:
-    """Find an artist by normalized name.
+    """Find an artist by normalized or safe cross-script translit name.
 
-    The old implementation loaded and normalized every artist row on every
-    lookup. A search persists several artists/albums, which made 20-30 full
-    scans of a 56k-row table (~0.2 s each) and pushed search past the client's
-    20 s timeout. Reuse the cached dto index; the SQL fallback only runs for a
-    row created after the snapshot.
+    Uses the warm in-process index when already populated (without ever triggering
+    a synchronous 50k full-table scan on a miss/expiry), then falls back to the
+    indexed `artist_norm_imm` point lookup.
     """
     norm = normalize_artist(name)
     if not norm:
         return None
-    from .dto import _artist_id_index, remember_artist
+    from .dto import _artist_lookup_keys, _idx_cache, _idx_cache_fresh, remember_artist
 
-    index = await _artist_id_index()
-    artist_id = index.get(norm)
-    if artist_id is not None:
-        row = await db.fetch_one(
-            "SELECT id, name FROM artists WHERE id = :i", {"i": artist_id}
-        )
-        if row is not None:
-            return row
-        index.pop(norm, None)
+    if _idx_cache_fresh("artists"):
+        index = _idx_cache["artists"][1]
+        for k in _artist_lookup_keys(name):
+            artist_id = index.get(k)
+            if artist_id is not None:
+                row = await db.fetch_one(
+                    "SELECT id, name FROM artists WHERE id = :i", {"i": artist_id}
+                )
+                if row is not None:
+                    return row
+                index.pop(k, None)
 
-    # Compare through the SQL normaliser on both sides: Python keeps spaces
-    # while artist_norm() strips them, so passing the Python key directly
-    # would miss every multi-word artist.
     row = await db.fetch_one(
         "SELECT id, name FROM artists "
         "WHERE artist_norm_imm(name) = artist_norm_imm(:n) LIMIT 1",
@@ -93,6 +93,7 @@ async def _artist_by_name(name: str) -> dict[str, Any] | None:
     )
     if row is not None:
         remember_artist(row["name"], row["id"])
+        remember_artist(name, row["id"])
     return row
 
 
@@ -116,13 +117,7 @@ async def upsert_album(meta: AlbumMeta, artist_id: int | None = None) -> int:
     if artist_id is None and meta.artist_name:
         resolved = await resolve_artist_names([meta.artist_name])
         resolved_artist_name = resolved[0] if resolved else meta.artist_name
-        artist_id = await upsert_artist(
-            ArtistMeta(
-                connector=meta.connector,
-                external_id=f"album:{meta.external_id}",
-                name=resolved_artist_name,
-            )
-        )
+        artist_id = await ensure_artist_by_name(resolved_artist_name)
     if artist_id is None:
         artist_id = await _unknown_artist_id()
 

@@ -37,6 +37,7 @@ from typing import Any
 import httpx
 import mutagen
 import numpy as np
+import sqlalchemy
 
 try:
     import essentia.standard as es
@@ -712,9 +713,21 @@ async def embed_text(text: str) -> list[float]:
     return list(data["data"][0]["embedding"])
 
 
+_INDEX_STORE_TIMEOUT_MS = 60000
+
+
+async def _store_embedding(sql: str, params: dict[str, Any]) -> None:
+    """Persist HNSW vector with an extended local statement timeout (386+ MB indexes)."""
+    async with db.batch() as conn:
+        if settings.db_statement_timeout_ms > 0:
+            timeout_ms = max(settings.db_statement_timeout_ms, _INDEX_STORE_TIMEOUT_MS)
+            await conn.execute(sqlalchemy.text(f"SET LOCAL statement_timeout = {int(timeout_ms)}"))
+        await db.execute(sql, params)
+
+
 async def store_text(track_id: int, vec: list[float]) -> None:
     literal = "[" + ",".join(f"{v:.7f}" for v in vec) + "]"
-    await db.execute(
+    await _store_embedding(
         """
         INSERT INTO track_emb_text (track_id, model_version, vec, indexed_at)
         VALUES (:t, :v, CAST(:vec AS vector), NOW())
@@ -729,7 +742,7 @@ async def store_text(track_id: int, vec: list[float]) -> None:
 
 async def store_audio(track_id: int, vec: list[float]) -> None:
     literal = "[" + ",".join(f"{v:.7f}" for v in pad_to_column(vec)) + "]"
-    await db.execute(
+    await _store_embedding(
         """
         INSERT INTO track_emb_audio (track_id, model_version, vec, indexed_at)
         VALUES (:t, :v, CAST(:vec AS vector), NOW())

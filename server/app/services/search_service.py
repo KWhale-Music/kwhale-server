@@ -354,7 +354,7 @@ async def _upsert_track(
                      genre, genres_norm, identity_hash, last_seen_at)
                 VALUES (:t, :a, :al, :d, :i, :c, :y, :tn, :tt, :dn, :dt, :ex, :g,
                         COALESCE(CAST(:gn AS text[]), '{}'), :ih, NOW())
-                ON CONFLICT (isrc) DO UPDATE SET last_seen_at = NOW(),
+                ON CONFLICT (isrc) WHERE isrc IS NOT NULL DO UPDATE SET last_seen_at = NOW(),
                     genres_norm = CASE WHEN tracks.genres_norm = '{}'
                         THEN EXCLUDED.genres_norm ELSE tracks.genres_norm END
                 RETURNING id
@@ -775,6 +775,10 @@ async def search(
                 return cached
 
     connectors = await _active_connectors()
+    # In fast track-only mode (Discord bot / instant preview), skip yt-dlp
+    # thread searches whose blocking OS thread cannot be cancelled at fast_wave_sec.
+    if fast_wave_sec is not None and not wait_all and want_sections == ("tracks",):
+        connectors = {k: v for k, v in connectors.items() if k != "ytmusic"} or connectors
     task_entries: list[tuple[str, str, asyncio.Task]] = []
     for name, conn in connectors.items():
         if "tracks" in want_sections:
@@ -852,6 +856,7 @@ async def search(
     album_metas: list[Any] = []
     artist_metas: list[Any] = []
     errors: list[str] = []
+    section_failed = False
     for _name, kind, t in task_entries:
         if not t.done():
             continue
@@ -860,24 +865,30 @@ async def search(
         exc = t.exception()
         if exc is not None:
             errors.append(f"{kind}: {exc}")
+            section_failed = True
             continue
         res = t.result()
         if kind == "tracks":
             track_metas.extend(res)
         elif kind == "albums":
-            album_metas.extend(res)
+            items, ok = res
+            if not ok:
+                section_failed = True
+            album_metas.extend(items)
         else:
-            artist_metas.extend(res)
+            items, ok = res
+            if not ok:
+                section_failed = True
+            artist_metas.extend(items)
 
-    is_partial = bool(pending)
+    is_partial = bool(pending) or section_failed
     if pending:
-        # Do not leave connector tasks running after the response: their
-        # parsing/cache writes competed with the next requests and made later
-        # quick searches slower (1.7 s -> 3-4 s in one session). The wait=true
-        # pass re-fetches the few connectors that were still in flight.
+        # Cancel still-pending async tasks, but DO NOT `await asyncio.gather(*pending)`
+        # synchronously here: thread-backed calls (yt-dlp / sync clients) cannot be
+        # interrupted mid-flight and would stall `mode=fast` for several seconds.
         for task in pending:
             task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+            task.add_done_callback(lambda _t: _t.exception() if not _t.cancelled() else None)
     if not wait_all:
         # Quick preview: persist at most one page. The wait=true pass merges
         # the complete union, so truncating here only bounds the preview write
@@ -908,8 +919,12 @@ async def search(
     return result
 
 
-async def _cached_section(name: str, conn, query: str, limit: int, kind: str, fn) -> list:
-    """Albums/artists section for one connector through the TTL cache."""
+async def _cached_section(name: str, conn, query: str, limit: int, kind: str, fn) -> tuple[list, bool]:
+    """Albums/artists section for one connector through the TTL cache.
+
+    Returns `(items, ok)` so upstream failures/timeouts prevent `_RESULT_CACHE`
+    from poisoning empty `albums=[]` / `artists=[]` results for 10 minutes.
+    """
     import asyncio
 
     from ..connectors.base import AlbumMeta, ArtistMeta
@@ -918,7 +933,7 @@ async def _cached_section(name: str, conn, query: str, limit: int, kind: str, fn
     cached = await _cache_get(key)
     if cached is not None:
         cls = AlbumMeta if kind == "albums" else ArtistMeta
-        return [cls(**m) for m in cached]
+        return [cls(**m) for m in cached], True
 
     async def _fetch() -> list:
         if not await conn.is_available():
@@ -929,7 +944,7 @@ async def _cached_section(name: str, conn, query: str, limit: int, kind: str, fn
         metas = await asyncio.wait_for(_fetch(), timeout=CONNECTOR_TIMEOUT_SEC)
     except Exception as exc:
         log.warning("connector %s %s search failed/timed out: %s", name, kind, exc)
-        return []
+        return [], False
     serialisable = [
         {
             "connector": m.connector,
@@ -957,7 +972,7 @@ async def _cached_section(name: str, conn, query: str, limit: int, kind: str, fn
     ]
     if serialisable:
         await cache_put(key, name, serialisable)
-    return metas
+    return metas, True
 
 
 async def upsert_track_metas(metas: list[TrackMeta]) -> list[int]:
@@ -1032,3 +1047,60 @@ async def search_catalog_track_ids(query: str, limit: int = 25) -> list[int]:
             if len(out) >= lim:
                 break
     return out
+
+
+async def search_local_album_ids(
+    query: str, limit: int = 20, user_id: int | None = None
+) -> list[int]:
+    """Local/DB album lookup: favorited & in-library albums first."""
+    clean = query.strip()
+    if not clean:
+        return []
+    lim = max(1, int(limit))
+    q_like = f"%{clean}%"
+    rows = await db.fetch_all(
+        """
+        SELECT a.id,
+               CASE WHEN CAST(:u AS int) IS NOT NULL AND EXISTS (
+                   SELECT 1 FROM favorite_albums fa
+                   WHERE fa.album_id = a.id AND fa.user_id = CAST(:u AS int)
+               ) THEN 1 ELSE 0 END AS is_fav,
+               CASE WHEN EXISTS (
+                   SELECT 1 FROM album_sources s WHERE s.album_id = a.id AND s.available
+               ) THEN 1 ELSE 0 END AS has_src
+        FROM albums a
+        JOIN artists ar ON ar.id = a.artist_id
+        WHERE a.title ILIKE :q OR ar.name ILIKE :q
+        ORDER BY is_fav DESC, has_src DESC, a.year DESC NULLS LAST, a.id DESC
+        LIMIT :l
+        """,
+        {"q": q_like, "l": lim, "u": user_id},
+    )
+    return [int(r["id"]) for r in rows]
+
+
+async def search_local_artist_ids(
+    query: str, limit: int = 20, user_id: int | None = None
+) -> list[int]:
+    """Local/DB artist lookup: favorited & contentful artists first."""
+    clean = query.strip()
+    if not clean:
+        return []
+    lim = max(1, int(limit))
+    q_like = f"%{clean}%"
+    rows = await db.fetch_all(
+        """
+        SELECT ar.id,
+               CASE WHEN CAST(:u AS int) IS NOT NULL AND EXISTS (
+                   SELECT 1 FROM favorite_artists fa
+                   WHERE fa.artist_id = ar.id AND fa.user_id = CAST(:u AS int)
+               ) THEN 1 ELSE 0 END AS is_fav,
+               (ar.cover_url IS NOT NULL OR EXISTS (SELECT 1 FROM albums al WHERE al.artist_id = ar.id)) AS has_content
+        FROM artists ar
+        WHERE ar.name ILIKE :q OR public.artist_norm_imm(ar.name) LIKE '%' || public.artist_norm_imm(:raw) || '%'
+        ORDER BY is_fav DESC, has_content DESC, ar.id ASC
+        LIMIT :l
+        """,
+        {"q": q_like, "raw": clean, "l": lim, "u": user_id},
+    )
+    return [int(r["id"]) for r in rows]

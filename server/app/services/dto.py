@@ -24,29 +24,49 @@ from .normalize import (
     can_split_comma_collab,
     compact_artist_key,
     is_unambiguous_collab,
+    safe_translit_artist_keys,
     split_artists_strict,
 )
 
-# TTL cache for the artist/album id indexes: build_track_dtos used to run a full
-# SELECT over artists/albums on EVERY call (O(library) per request). These maps
-# change rarely, so we rebuild at most once per _IDX_TTL seconds. _ensure_entity_rows
-# still updates the cached map in-place when it materialises a missing entity.
-_IDX_TTL = 60.0
+# Long-lived in-process index TTL + non-blocking targeted SQL on cold cache:
+# `_IDX_TTL = 60.0` previously caused EVERY search after 60 s idle to reload
+# ~50k artists + ~54k albums synchronously (~6 s). Warm caches stay valid for
+# 30 minutes (updated in-place via remember_* and refreshed in background), while
+# cold calls query ONLY the artists/albums needed for the requested tracks (~12 ms).
+_IDX_TTL = 1800.0
 _idx_cache: dict[str, tuple[float, Any]] = {}
+_idx_build_locks: dict[str, asyncio.Lock] = {}
+
+
+def _idx_lock(name: str) -> asyncio.Lock:
+    lock = _idx_build_locks.get(name)
+    if lock is None:
+        lock = asyncio.Lock()
+        _idx_build_locks[name] = lock
+    return lock
+
+
+def _artist_lookup_keys(name: str) -> list[str]:
+    keys: list[str] = []
+    for k in (
+        normalize_artist(name),
+        compact_artist_key(name),
+        *sorted(safe_translit_artist_keys(name)),
+    ):
+        if k and k not in keys:
+            keys.append(k)
+    return keys
 
 
 def remember_artist(name: str, artist_id: int) -> None:
     """Keep the cached index fresh after an upsert creates an artist."""
-    norm = normalize_artist(name)
-    compact = compact_artist_key(name)
-    if not norm and not compact:
+    keys = _artist_lookup_keys(name)
+    if not keys:
         return
     cached = _idx_cache.get("artists")
     if cached is not None:
-        if norm:
-            cached[1].setdefault(norm, artist_id)
-        if compact:
-            cached[1].setdefault(compact, artist_id)
+        for k in keys:
+            cached[1].setdefault(k, artist_id)
 
 
 def remember_album(title: str, artist_name: str, album_id: int) -> None:
@@ -60,7 +80,7 @@ def remember_album(title: str, artist_name: str, album_id: int) -> None:
     cached = _idx_cache.get("albums")
     if cached is not None:
         for tk in dict.fromkeys(k for k in (norm_title, alb_title) if k):
-            for ak in dict.fromkeys(k for k in (norm_artist, comp_artist) if k):
+            for ak in _artist_lookup_keys(artist_name):
                 cached[1].setdefault((tk, ak), album_id)
 
 
@@ -83,9 +103,12 @@ async def build_track_dtos(
         """,
         params,
     )
-    artist_index = await _artist_id_index()
-    album_index = await _album_id_index()
     rows_by_id = {r["id"]: r for r in rows}
+    if _idx_cache_fresh("artists") and _idx_cache_fresh("albums"):
+        artist_index = _idx_cache["artists"][1]
+        album_index = _idx_cache["albums"][1]
+    else:
+        artist_index, album_index = await _batch_entity_indexes(list(rows_by_id.values()))
     favorite_ids = await _cluster_flags(track_ids, rows_by_id, user_id, "favorites")
     disliked_ids = await _cluster_flags(track_ids, rows_by_id, user_id, "dislikes")
 
@@ -116,13 +139,15 @@ async def build_track_dtos(
 
 
 def _lookup_artist_id(name: str, artist_index: dict[str, int]) -> int | None:
-    direct = artist_index.get(normalize_artist(name)) or artist_index.get(compact_artist_key(name))
-    if direct is not None:
-        return direct
+    for k in _artist_lookup_keys(name):
+        direct = artist_index.get(k)
+        if direct is not None:
+            return direct
     for part in split_artists_strict(name):
-        pid = artist_index.get(normalize_artist(part)) or artist_index.get(compact_artist_key(part))
-        if pid is not None:
-            return pid
+        for k in _artist_lookup_keys(part):
+            pid = artist_index.get(k)
+            if pid is not None:
+                return pid
     return None
 
 
@@ -131,28 +156,97 @@ async def track_dto(track_id: int, user_id: int | None = None) -> dict[str, Any]
     return dtos[0] if dtos else None
 
 
+def _idx_cache_fresh(name: str) -> bool:
+    cached = _idx_cache.get(name)
+    return cached is not None and (time.monotonic() - cached[0]) < _IDX_TTL
+
+
+async def _batch_entity_indexes(
+    rows: list[dict[str, Any]],
+) -> tuple[dict[str, int], dict[tuple[str, str], int]]:
+    """Resolve artist & album IDs ONLY for entities appearing in `rows` (~12 ms cold)."""
+    names: list[str] = []
+    seen_names: set[str] = set()
+    for r in rows:
+        for raw in r.get("artists") or []:
+            if raw and raw not in seen_names:
+                seen_names.add(raw)
+                names.append(raw)
+            for part in split_artists_strict(raw):
+                if part and part not in seen_names:
+                    seen_names.add(part)
+                    names.append(part)
+
+    artist_index: dict[str, int] = {}
+    if _idx_cache_fresh("artists"):
+        artist_index = dict(_idx_cache["artists"][1])
+    elif names:
+        tids = [int(r["id"]) for r in rows if r.get("id") is not None]
+        artist_rows: list[dict[str, Any]] = []
+        if tids:
+            t_ph = [f":t{i}" for i in range(len(tids))]
+            artist_rows.extend(
+                await db.fetch_all(
+                    f"""
+                    SELECT DISTINCT ar.id, ar.name
+                    FROM track_artists ta
+                    JOIN artists ar ON ar.id = ta.artist_id
+                    WHERE ta.track_id IN ({", ".join(t_ph)})
+                    """,
+                    {f"t{i}": v for i, v in enumerate(tids)},
+                )
+            )
+        norm_exprs = [f"public.artist_norm_imm(:n{i})" for i in range(len(names))]
+        params = {f"n{i}": v for i, v in enumerate(names)}
+        artist_rows.extend(
+            await db.fetch_all(
+                f"""
+                SELECT id, name FROM artists
+                WHERE public.artist_norm_imm(name) = ANY(ARRAY[{", ".join(norm_exprs)}])
+                """,
+                params,
+            )
+        )
+        artist_index = _build_artist_index(artist_rows)
+
+    album_index: dict[tuple[str, str], int] = {}
+    if _idx_cache_fresh("albums"):
+        album_index = _idx_cache["albums"][1]
+    else:
+        matched_aids = sorted(set(artist_index.values()))
+        if matched_aids:
+            a_ph = [f":a{i}" for i in range(len(matched_aids))]
+            album_rows = await db.fetch_all(
+                f"""
+                SELECT a.id, a.title, ar.name AS artist_name
+                FROM albums a JOIN artists ar ON ar.id = a.artist_id
+                WHERE a.artist_id IN ({", ".join(a_ph)})
+                """,
+                {f"a{i}": v for i, v in enumerate(matched_aids)},
+            )
+            album_index = _build_album_index(album_rows)
+    return artist_index, album_index
+
+
 async def _artist_id_index() -> dict[str, int]:
     """normalized artist name -> artist id (first wins on duplicates)."""
-    now = time.monotonic()
-    cached = _idx_cache.get("artists")
-    if cached is not None and now - cached[0] < _IDX_TTL:
-        return cached[1]
-    rows = await db.fetch_all("SELECT id, name FROM artists LIMIT 100000")
-    index = await asyncio.to_thread(_build_artist_index, rows)
-    _idx_cache["artists"] = (now, index)
-    return index
+    if _idx_cache_fresh("artists"):
+        return _idx_cache["artists"][1]
+    async with _idx_lock("artists"):
+        if _idx_cache_fresh("artists"):
+            return _idx_cache["artists"][1]
+        rows = await db.fetch_all("SELECT id, name FROM artists LIMIT 100000")
+        index = await asyncio.to_thread(_build_artist_index, rows)
+        _idx_cache["artists"] = (time.monotonic(), index)
+        return index
 
 
 def _build_artist_index(rows: list[dict[str, Any]]) -> dict[str, int]:
     """CPU part of the index build: normalize 56k names off the event loop."""
     index: dict[str, int] = {}
     for r in rows:
-        key = normalize_artist(r["name"])
-        if key and key not in index:
-            index[key] = r["id"]
-        ckey = compact_artist_key(r["name"])
-        if ckey and ckey not in index:
-            index[ckey] = r["id"]
+        for key in _artist_lookup_keys(r["name"] or ""):
+            index.setdefault(key, r["id"])
     return index
 
 
@@ -169,8 +263,7 @@ def _expand_artist_entries(
         known = sum(
             1
             for p in parts
-            if normalize_artist(p) in artist_index
-            or compact_artist_key(p) in artist_index
+            if any(k in artist_index for k in _artist_lookup_keys(p))
             or normalize_artist(p) in single_names
         )
         should_split = (
@@ -213,40 +306,37 @@ async def _ensure_entity_rows(
     for r in rows:
         resolved = _expand_artist_entries(list(r["artists"] or []), artist_index, single_names)
         for name in resolved:
+            keys = _artist_lookup_keys(name)
             norm = normalize_artist(name)
-            comp = compact_artist_key(name)
-            if norm and norm not in artist_index and comp not in artist_index:
+            if norm and not any(k in artist_index for k in keys):
                 missing_artists.setdefault(norm, name)
         title = r["album"]
         if title and resolved:
             artist_name = resolved[0]
             norm_t = normalize_title_or_raw(title)
             alb_t = album_title_key(title)
-            norm_a = normalize_artist(artist_name)
-            comp_a = compact_artist_key(artist_name)
+            a_keys = _artist_lookup_keys(artist_name)
             found = any(
                 (tk, ak) in album_index
                 for tk in (norm_t, alb_t)
                 if tk
-                for ak in (norm_a, comp_a)
-                if ak
+                for ak in a_keys
             )
+            norm_a = normalize_artist(artist_name)
             key = (norm_t, norm_a)
             if norm_t and norm_a and not found:
                 missing_albums.setdefault(
                     key, (title, artist_name, r.get("year"), r.get("cover_url"))
                 )
 
-    for norm, name in missing_artists.items():
+    for _norm, name in missing_artists.items():
         artist_id = await ensure_artist_by_name(name)
         if artist_id:
-            artist_index[norm] = artist_id
-            comp = compact_artist_key(name)
-            if comp:
-                artist_index.setdefault(comp, artist_id)
+            for k in _artist_lookup_keys(name):
+                artist_index.setdefault(k, artist_id)
 
-    for (_norm_title, norm_artist), (title, artist_name, year, cover) in missing_albums.items():
-        artist_id = artist_index.get(norm_artist) or artist_index.get(compact_artist_key(artist_name))
+    for (_norm_title, _norm_artist), (title, artist_name, year, cover) in missing_albums.items():
+        artist_id = next((artist_index[k] for k in _artist_lookup_keys(artist_name) if k in artist_index), None)
         if artist_id is None:
             continue
         album_id = await ensure_album_by_title(title, artist_id, year, cover)
@@ -256,19 +346,20 @@ async def _ensure_entity_rows(
 
 async def _album_id_index() -> dict[tuple[str, str], int]:
     """(normalized title, normalized artist name) -> album id."""
-    now = time.monotonic()
-    cached = _idx_cache.get("albums")
-    if cached is not None and now - cached[0] < _IDX_TTL:
-        return cached[1]
-    rows = await db.fetch_all(
-        """
-        SELECT a.id, a.title, ar.name AS artist_name
-        FROM albums a JOIN artists ar ON ar.id = a.artist_id
-        """
-    )
-    index = await asyncio.to_thread(_build_album_index, rows)
-    _idx_cache["albums"] = (now, index)
-    return index
+    if _idx_cache_fresh("albums"):
+        return _idx_cache["albums"][1]
+    async with _idx_lock("albums"):
+        if _idx_cache_fresh("albums"):
+            return _idx_cache["albums"][1]
+        rows = await db.fetch_all(
+            """
+            SELECT a.id, a.title, ar.name AS artist_name
+            FROM albums a JOIN artists ar ON ar.id = a.artist_id
+            """
+        )
+        index = await asyncio.to_thread(_build_album_index, rows)
+        _idx_cache["albums"] = (time.monotonic(), index)
+        return index
 
 
 def _build_album_index(rows: list[dict[str, Any]]) -> dict[tuple[str, str], int]:
@@ -276,10 +367,9 @@ def _build_album_index(rows: list[dict[str, Any]]) -> dict[tuple[str, str], int]
     for r in rows:
         t_raw = normalize_title_or_raw(r["title"])
         t_alb = album_title_key(r["title"])
-        a_norm = normalize_artist(r["artist_name"] or "")
-        a_comp = compact_artist_key(r["artist_name"] or "")
+        a_keys = _artist_lookup_keys(r["artist_name"] or "")
         for tk in dict.fromkeys(k for k in (t_raw, t_alb) if k):
-            for ak in dict.fromkeys(k for k in (a_norm, a_comp) if k):
+            for ak in a_keys:
                 if (tk, ak) not in index:
                     index[(tk, ak)] = r["id"]
     return index
@@ -305,11 +395,10 @@ def _match_album_id(
                 candidates.append(part)
     for tk in title_keys:
         for artist in candidates:
-            for ak in (normalize_artist(artist), compact_artist_key(artist)):
-                if ak:
-                    album_id = album_index.get((tk, ak))
-                    if album_id:
-                        return album_id
+            for ak in _artist_lookup_keys(artist):
+                album_id = album_index.get((tk, ak))
+                if album_id:
+                    return album_id
     return None
 
 

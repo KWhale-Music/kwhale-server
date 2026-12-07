@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "KWhale VK Sync",
+  "version": "1.0.0",
+  "description": "Экспорт httpOnly cookies (login.vk.ru p, vk.ru remixsid/remixnsid) и web_token (6287487) в KWhale.",
+  "permissions": [
+    "cookies",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://*.vk.ru/*",
+    "https://*.vk.com/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "KWhale VK Sync",
+    "default_icon": {
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
+  },
+  "icons": {
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "kwhale-vk-sync@dueattendant149.org",
+      "strict_min_version": "109.0"
+    }
+  }
+}

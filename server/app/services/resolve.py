@@ -18,12 +18,38 @@ from .. import db
 from ..connectors import get_connectors
 from ..connectors.base import AlbumMeta, ArtistMeta
 from .dedup import normalize_artist, normalize_title_or_raw
+from .normalize import album_title_key, artists_compatible, safe_translit_artist_keys
 from .search_service import cache_get, cache_put
 
 log = logging.getLogger("kwhale.resolve")
 
 RESOLVE_TTL_HOURS = 6
-PREFERRED_ORDER = ("icm", "yandex", "soundcloud", "ytmusic")
+NEGATIVE_RESOLVE_TTL_HOURS = 1
+PREFERRED_ORDER = ("icm", "yandex", "deezer", "vk", "soundcloud", "ytmusic")
+
+
+def _artist_name_matches(a: str | None, b: str | None) -> bool:
+    na = normalize_artist(a or "")
+    nb = normalize_artist(b or "")
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    ka = safe_translit_artist_keys(a or "")
+    kb = safe_translit_artist_keys(b or "")
+    if ka and kb and (ka & kb):
+        return True
+    return artists_compatible([a or ""], [b or ""], allow_subset=False)
+
+
+def _album_title_matches(a: str | None, b: str | None) -> bool:
+    na = normalize_title_or_raw(a or "")
+    nb = normalize_title_or_raw(b or "")
+    if na and nb and na == nb:
+        return True
+    ka = album_title_key(a)
+    kb = album_title_key(b)
+    return bool(ka and kb and ka == kb)
 
 
 def _connector_rank(name: str) -> int:
@@ -41,20 +67,30 @@ async def _search_one(conn: Any, kind: str, query: str, limit: int) -> list[Any]
     return await conn.search_artists(query, limit) or []
 
 
-async def _fan_out(kind: str, query: str, limit: int = 8) -> list[Any]:
+async def _fan_out(kind: str, query: str, limit: int = 8) -> tuple[list[Any], bool]:
+    from .source_accounts import enabled_connectors
+
     connectors = get_connectors()
-    ordered = sorted(connectors.items(), key=lambda kv: _connector_rank(kv[0]))
+    enabled = await enabled_connectors()
+    ordered = sorted(
+        ((name, conn) for name, conn in connectors.items() if name in enabled),
+        key=lambda kv: _connector_rank(kv[0]),
+    )
+    if not ordered:
+        return [], False
     results = await asyncio.gather(
-        *(_search_one(conn, kind, query, limit) for _, conn in ordered),
+        *(asyncio.wait_for(_search_one(conn, kind, query, limit), timeout=4.5) for _, conn in ordered),
         return_exceptions=True,
     )
     metas: list[Any] = []
+    any_failed = False
     for (name, _), result in zip(ordered, results, strict=False):
         if isinstance(result, BaseException):
+            any_failed = True
             log.warning("resolve %s via %s failed: %s", kind, name, result)
             continue
         metas.extend(result)
-    return metas
+    return metas, any_failed
 
 
 def _artist_cache_entry(meta: ArtistMeta | None) -> dict[str, Any]:
@@ -91,11 +127,11 @@ def _album_cache_entry(meta: AlbumMeta | None) -> dict[str, Any]:
 
 
 async def find_artist_online(name: str) -> ArtistMeta | None:
-    """Best connector artist matching [name] exactly (normalized), or None."""
+    """Best connector artist matching [name] (exact or cross-script), or None."""
     norm = normalize_artist(name)
     if not norm:
         return None
-    cache_key = f"resolve:artist:{norm}"
+    cache_key = f"resolve:v2:artist:{norm}"
     cached = await cache_get(cache_key)
     if isinstance(cached, dict):
         if not cached.get("found"):
@@ -105,19 +141,21 @@ async def find_artist_online(name: str) -> ArtistMeta | None:
             return ArtistMeta(**meta, raw={})
         return None
 
-    metas = await _fan_out("artist", name)
-    match = next((m for m in metas if normalize_artist(m.name) == norm), None)
-    await cache_put(cache_key, "resolve", _artist_cache_entry(match), ttl_hours=RESOLVE_TTL_HOURS)
+    metas, any_failed = await _fan_out("artist", name)
+    match = next((m for m in metas if _artist_name_matches(m.name, name)), None)
+    if match is not None or not any_failed:
+        ttl = RESOLVE_TTL_HOURS if match is not None else NEGATIVE_RESOLVE_TTL_HOURS
+        await cache_put(cache_key, "resolve", _artist_cache_entry(match), ttl_hours=ttl)
     return match
 
 
 async def find_album_online(title: str, artist_name: str) -> AlbumMeta | None:
-    """Best connector album matching title+artist (normalized), or None."""
+    """Best connector album matching title+artist (exact or cross-script), or None."""
     norm_title = normalize_title_or_raw(title)
     norm_artist = normalize_artist(artist_name)
     if not norm_title:
         return None
-    cache_key = f"resolve:album:{norm_title}:{norm_artist}"
+    cache_key = f"resolve:v2:album:{norm_title}:{norm_artist}"
     cached = await cache_get(cache_key)
     if isinstance(cached, dict):
         if not cached.get("found"):
@@ -128,17 +166,19 @@ async def find_album_online(title: str, artist_name: str) -> AlbumMeta | None:
         return None
 
     query = f"{artist_name} {title}".strip()
-    metas = await _fan_out("album", query)
+    metas, any_failed = await _fan_out("album", query)
     match = next(
         (
             m
             for m in metas
-            if normalize_title_or_raw(m.title) == norm_title
-            and (not norm_artist or normalize_artist(m.artist_name or "") == norm_artist)
+            if _album_title_matches(m.title, title)
+            and (not norm_artist or _artist_name_matches(m.artist_name, artist_name))
         ),
         None,
     )
-    await cache_put(cache_key, "resolve", _album_cache_entry(match), ttl_hours=RESOLVE_TTL_HOURS)
+    if match is not None or not any_failed:
+        ttl = RESOLVE_TTL_HOURS if match is not None else NEGATIVE_RESOLVE_TTL_HOURS
+        await cache_put(cache_key, "resolve", _album_cache_entry(match), ttl_hours=ttl)
     return match
 
 
@@ -150,11 +190,12 @@ async def link_album_via_artist(
 ) -> bool:
     """Fallback resolution: match the album inside the artist's discography.
 
-    Connector album search misses titles that are symbols or that providers
-    label differently ('†' by Justice); the artist's album list has them.
+    Tries every enabled real artist source in priority order rather than
+    stopping at the first source row.
     """
     from ..connectors import get_connector
     from .entity_upsert import link_album_source, upsert_artist
+    from .source_accounts import enabled_connectors
 
     norm_title = normalize_title_or_raw(title)
     if not norm_title:
@@ -164,31 +205,36 @@ async def link_album_via_artist(
     if meta_artist is not None:
         await upsert_artist(meta_artist)  # links the artist source
 
-    src = await db.fetch_one(
+    enabled = await enabled_connectors()
+    srcs = await db.fetch_all(
         """
         SELECT connector, external_id FROM artist_sources
         WHERE artist_id = :i AND available
-        ORDER BY connector = 'icm' DESC
-        LIMIT 1
+          AND external_id NOT LIKE 'album:%'
+          AND external_id NOT LIKE 'track:%'
         """,
         {"i": artist_id},
     )
-    if not src:
-        return False
-    connector = get_connector(src["connector"])
-    if connector is None:
-        return False
-    try:
-        metas = await connector.artist_albums(src["external_id"], 100) or []
-    except Exception as e:
-        log.warning("artist_albums failed for %s: %s", artist_name, e)
-        return False
-
-    match = next(
-        (m for m in metas if normalize_title_or_raw(m.title) == norm_title),
-        None,
+    srcs = sorted(
+        (s for s in srcs if s["connector"] in enabled),
+        key=lambda s: _connector_rank(s["connector"]),
     )
-    if match is None:
-        return False
-    await link_album_source(album_id, match)
-    return True
+    for src in srcs:
+        connector = get_connector(src["connector"])
+        if connector is None:
+            continue
+        try:
+            if not await connector.is_available():
+                continue
+            metas = await connector.artist_albums(src["external_id"], 100) or []
+        except Exception as e:
+            log.warning("artist_albums via %s failed for %s: %s", src["connector"], artist_name, e)
+            continue
+        match = next(
+            (m for m in metas if _album_title_matches(m.title, title)),
+            None,
+        )
+        if match is not None:
+            await link_album_source(album_id, match)
+            return True
+    return False

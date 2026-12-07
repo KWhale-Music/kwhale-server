@@ -176,9 +176,38 @@ async def search(
             if section in ("all", "tracks")
             else []
         )
-        remote: dict[str, Any] = {"tracks": {}, "albums": {}, "artists": {}, "partial": False}
+        local_album_ids = (
+            await search_service.search_local_album_ids(q, lim, user["id"])
+            if section in ("all", "albums")
+            else []
+        )
+        local_artist_ids = (
+            await search_service.search_local_artist_ids(q, lim, user["id"])
+            if section in ("all", "artists")
+            else []
+        )
+        remote: dict[str, Any] = {
+            "tracks": {},
+            "albums": {"items": [{"id": aid} for aid in local_album_ids]},
+            "artists": {"items": [{"id": aid} for aid in local_artist_ids]},
+            "partial": False,
+        }
     else:
-        local_ids = await search_service.search_local_ids(q, lim)
+        local_ids = (
+            await search_service.search_local_ids(q, lim)
+            if section in ("all", "tracks")
+            else []
+        )
+        local_album_ids = (
+            await search_service.search_local_album_ids(q, lim, user["id"])
+            if section in ("all", "albums")
+            else []
+        )
+        local_artist_ids = (
+            await search_service.search_local_artist_ids(q, lim, user["id"])
+            if section in ("all", "artists")
+            else []
+        )
         want_sections: tuple[str, ...] | None = None
         if section in ("tracks", "albums", "artists"):
             want_sections = (section,)
@@ -213,14 +242,24 @@ async def search(
         else []
     )
 
-    album_ids = [int(a["id"]) for a in (remote.get("albums") or {}).get("items") or []]
+    remote_album_ids = [int(a["id"]) for a in (remote.get("albums") or {}).get("items") or []]
+    album_ids = list(
+        dict.fromkeys(
+            [*local_album_ids, *remote_album_ids] if mode != "local" else remote_album_ids
+        )
+    )[:lim]
     album_items = (
-        sort_albums(q, dedupe_albums(await album_dto_by_ids(list(dict.fromkeys(album_ids)), user["id"])))
+        sort_albums(q, dedupe_albums(await album_dto_by_ids(album_ids, user["id"])))
         if section in ("all", "albums")
         else []
     )
 
-    artist_ids = [int(a["id"]) for a in (remote.get("artists") or {}).get("items") or []]
+    remote_artist_ids = [int(a["id"]) for a in (remote.get("artists") or {}).get("items") or []]
+    artist_ids = list(
+        dict.fromkeys(
+            [*local_artist_ids, *remote_artist_ids] if mode != "local" else remote_artist_ids
+        )
+    )[:lim]
     artist_items = (
         sort_artists(
             q,

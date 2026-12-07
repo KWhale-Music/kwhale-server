@@ -15,7 +15,7 @@ from .albums import album_dto, page
 from .dedup import collapse_track_rows, normalize_artist, normalize_title_or_raw
 from .dto import build_track_dtos
 from .entity_upsert import upsert_album, upsert_artist
-from .normalize import split_artists
+from .normalize import safe_translit_artist_keys, split_artists, translit_ru_to_lat
 from .track_upsert import upsert_track_metas_bulk
 
 log = logging.getLogger("kwhale.artists")
@@ -216,6 +216,8 @@ async def _db_artist_track_ids(artist_id: int, limit: int = 1000) -> list[int]:
     # GIN trigram index, so the LIKE is a candidate filter rather than a scan.
     # The EXISTS keeps artist_matches() token semantics (covers composite rows
     # and partial track_artists links, which a join alone would miss).
+    tkeys = sorted(safe_translit_artist_keys(row["name"]))
+    tlat_pattern = translit_ru_to_lat(row["name"]).replace(" ", "") if tkeys else ""
     rows = await db.fetch_all(
         """
         SELECT t.id, t.title, t.artists, t.duration_sec,
@@ -223,15 +225,21 @@ async def _db_artist_track_ids(artist_id: int, limit: int = 1000) -> list[int]:
                        WHERE s.track_id = t.id AND s.connector = 'local') AS local,
                EXISTS (SELECT 1 FROM favorites f WHERE f.track_id = t.id) AS fav
         FROM tracks t
-        WHERE t.artists_norm LIKE '%' || artist_norm_imm(:name) || '%'
-          AND EXISTS (
-              SELECT 1 FROM unnest(t.artists) AS an
-              WHERE artist_matches(an, :name)
-          )
+        WHERE (
+            (
+                t.artists_norm LIKE '%' || artist_norm_imm(:name) || '%'
+                AND EXISTS (
+                    SELECT 1 FROM unnest(t.artists) AS an
+                    WHERE artist_matches(an, :name)
+                )
+            )
+            OR t.id IN (SELECT ta.track_id FROM track_artists ta WHERE ta.artist_id = :aid)
+            OR (CAST(:tlat AS text) <> '' AND t.artists_norm LIKE '%' || CAST(:tlat AS text) || '%')
+        )
         ORDER BY local DESC, fav DESC, t.last_seen_at DESC
         LIMIT 5000
         """,
-        {"name": row["name"]},
+        {"name": row["name"], "aid": artist_id, "tlat": tlat_pattern},
     )
     ids: list[int] = []
     for r in collapse_track_rows(rows):
@@ -340,33 +348,36 @@ async def sync_artist(artist_id: int) -> None:
     if not row:
         return
     try:
-        src = await db.fetch_one(
+        from .source_accounts import enabled_connectors
+
+        enabled = await enabled_connectors()
+        srcs = await db.fetch_all(
             """
             SELECT connector, external_id FROM artist_sources
             WHERE artist_id = :i AND available
               AND external_id NOT LIKE 'album:%'
               AND external_id NOT LIKE 'track:%'
-            ORDER BY connector IN ('yandex', 'vk') DESC, connector = 'icm' DESC
-            LIMIT 1
+            ORDER BY connector = 'icm' DESC, connector IN ('yandex', 'vk') DESC
             """,
             {"i": artist_id},
         )
-        if not src or src["connector"] not in ("yandex", "vk"):
+        srcs = [s for s in srcs if s["connector"] in enabled]
+        if not srcs or not any(s["connector"] == "icm" for s in srcs):
             meta = await _best_effort(resolve.find_artist_online(row["name"]), None, 5.0)
             if meta is not None:
                 await upsert_artist(meta)
-            src = await db.fetch_one(
-                """
-                SELECT connector, external_id FROM artist_sources
-                WHERE artist_id = :i AND available
-                  AND external_id NOT LIKE 'album:%'
-                  AND external_id NOT LIKE 'track:%'
-                ORDER BY connector IN ('yandex', 'vk') DESC, connector = 'icm' DESC
-                LIMIT 1
-                """,
-                {"i": artist_id},
-            )
-        if not src:
+                srcs = await db.fetch_all(
+                    """
+                    SELECT connector, external_id FROM artist_sources
+                    WHERE artist_id = :i AND available
+                      AND external_id NOT LIKE 'album:%'
+                      AND external_id NOT LIKE 'track:%'
+                    ORDER BY connector = 'icm' DESC, connector IN ('yandex', 'vk') DESC
+                    """,
+                    {"i": artist_id},
+                )
+                srcs = [s for s in srcs if s["connector"] in enabled]
+        if not srcs:
             await db.execute(
                 """
                 UPDATE artist_sync_state
@@ -378,32 +389,30 @@ async def sync_artist(artist_id: int) -> None:
             )
             return
 
-        connector = get_connector(src["connector"])
-        if connector is None:
-            raise RuntimeError(f"connector {src['connector']} not found")
+        albums = []
+        primary_src = srcs[0]
+        for s in srcs:
+            conn = get_connector(s["connector"])
+            if conn is None:
+                continue
+            cand_albums = await _best_effort(
+                conn.artist_all_albums(s["external_id"], 200), [], 30.0
+            )
+            if cand_albums:
+                albums = cand_albums
+                primary_src = s
+                break
 
-        albums = await _best_effort(
-            connector.artist_all_albums(src["external_id"], 200), [], 30.0
-        )
         for meta in albums or []:
             await upsert_album(meta, artist_id=artist_id)
 
-        # Yandex/VK discographies often omit exact release_date; enrich from ICM/Deezer
-        # sources on the same artist so weekly release filtering has accurate dates.
+        # Enrich release_dates & missing albums from additional enabled sources (icm/deezer/yandex).
         if not albums or any(getattr(m, "release_date", None) is None for m in albums):
-            date_sources = await db.fetch_all(
-                """
-                SELECT connector, external_id FROM artist_sources
-                WHERE artist_id = :i AND available
-                  AND connector IN ('icm', 'deezer')
-                  AND connector != :c
-                  AND external_id NOT LIKE 'album:%'
-                  AND external_id NOT LIKE 'track:%'
-                ORDER BY connector = 'icm' DESC
-                """,
-                {"i": artist_id, "c": src["connector"]},
-            )
-            for ds in date_sources:
+            for ds in srcs:
+                if ds["connector"] == primary_src["connector"] and ds["external_id"] == primary_src["external_id"]:
+                    continue
+                if ds["connector"] not in ("icm", "deezer", "yandex"):
+                    continue
                 dconn = get_connector(ds["connector"])
                 if dconn is None:
                     continue
@@ -413,9 +422,17 @@ async def sync_artist(artist_id: int) -> None:
                 for meta in extra_albums or []:
                     await upsert_album(meta, artist_id=artist_id)
 
-        tracks = await _best_effort(
-            connector.artist_all_tracks(src["external_id"], 1000), [], 30.0
-        )
+        tracks = []
+        for s in srcs:
+            conn = get_connector(s["connector"])
+            if conn is None:
+                continue
+            cand_tracks = await _best_effort(
+                conn.artist_all_tracks(s["external_id"], 1000), [], 30.0
+            )
+            if cand_tracks:
+                tracks = cand_tracks
+                break
         if tracks:
             await upsert_track_metas_bulk(tracks)
 
@@ -653,20 +670,23 @@ def _match_artist_ids(rows: list[dict[str, Any]], norm: str) -> list[int]:
 
 
 async def _artist_album_ids(name: str) -> list[int]:
+    from .dto import _idx_cache, _idx_cache_fresh
+
     norm = normalize_artist(name)
     if not norm:
         return []
-    # The indexed exact match covers normal artists; the old full scan is only
-    # a fallback for composite rows ("A & B" opened as "A"). It used to run on
-    # every artist page and cost ~650 ms.
     rows = await db.fetch_all(
         "SELECT id FROM artists WHERE artist_norm_imm(name) = artist_norm_imm(:n)",
         {"n": name},
     )
     ids = [r["id"] for r in rows]
-    if not ids:
-        rows = await db.fetch_all("SELECT id, name FROM artists LIMIT 100000")
-        ids = await asyncio.to_thread(_match_artist_ids, rows, norm)
+    # Also check warm in-process index for safe cross-script matches / legacy composite names
+    if _idx_cache_fresh("artists"):
+        a_idx = _idx_cache["artists"][1]
+        for tk in safe_translit_artist_keys(name):
+            aid = a_idx.get(tk)
+            if aid and aid not in ids:
+                ids.append(aid)
     if not ids:
         return []
     placeholders = [f":i{i}" for i in range(len(ids))]
@@ -689,27 +709,39 @@ async def get_artist_albums(artist_id: int) -> dict[str, Any] | None:
 
 
 async def _lazy_artist_albums(artist_id: int, name: str) -> list[int]:
-    """Merge albums from connector lazy fetch into DB; return new ids."""
+    """Merge albums from enabled connector lazy fetch into DB; return new ids."""
     from ..connectors import get_connector
     from .entity_upsert import upsert_album
+    from .source_accounts import enabled_connectors
 
-    src = await db.fetch_one(
+    enabled = await enabled_connectors()
+    srcs = await db.fetch_all(
         """
         SELECT connector, external_id FROM artist_sources
         WHERE artist_id = :i AND available
           AND external_id NOT LIKE 'album:%'
           AND external_id NOT LIKE 'track:%'
-        ORDER BY connector = 'icm' DESC
-        LIMIT 1
+        ORDER BY connector = 'icm' DESC, connector IN ('yandex', 'vk') DESC
         """,
         {"i": artist_id},
     )
-    if not src:
+    srcs = [s for s in srcs if s["connector"] in enabled]
+    metas: list[Any] = []
+    for src in srcs:
+        connector = get_connector(src["connector"])
+        if connector is None:
+            continue
+        try:
+            if not await connector.is_available():
+                continue
+            metas = await connector.artist_albums(src["external_id"]) or []
+        except Exception as exc:  # noqa: BLE001
+            log.warning("lazy artist albums via %s failed: %s", src["connector"], exc)
+            continue
+        if metas:
+            break
+    if not metas:
         return []
-    connector = get_connector(src["connector"])
-    if connector is None:
-        return []
-    metas = await connector.artist_albums(src["external_id"]) or []
     existing_ids = await _artist_album_ids(name)
     existing_norm: set[str] = set()
     if existing_ids:
@@ -763,21 +795,31 @@ async def _lazy_top_tracks(artist_id: int, limit: int = 20) -> list[int]:
             if len(ids) >= limit:
                 break
         return ids
-    src = await db.fetch_one(
+    from .source_accounts import enabled_connectors
+
+    enabled = await enabled_connectors()
+    srcs = await db.fetch_all(
         """
         SELECT connector, external_id FROM artist_sources
         WHERE artist_id = :i AND available
           AND external_id NOT LIKE 'album:%'
           AND external_id NOT LIKE 'track:%'
-        ORDER BY connector = 'icm' DESC
-        LIMIT 1
+        ORDER BY connector = 'icm' DESC, connector IN ('yandex', 'vk') DESC
         """,
         {"i": artist_id},
     )
-    if not src:
-        return []
-    connector = get_connector(src["connector"])
-    if connector is None:
-        return []
-    metas = await connector.artist_top_tracks(src["external_id"], limit) or []
-    return await upsert_track_metas_bulk(metas)
+    srcs = [s for s in srcs if s["connector"] in enabled]
+    for src in srcs:
+        connector = get_connector(src["connector"])
+        if connector is None:
+            continue
+        try:
+            if not await connector.is_available():
+                continue
+            metas = await connector.artist_top_tracks(src["external_id"], limit) or []
+        except Exception as exc:  # noqa: BLE001
+            log.warning("lazy top tracks via %s failed: %s", src["connector"], exc)
+            continue
+        if metas:
+            return await upsert_track_metas_bulk(metas)
+    return []

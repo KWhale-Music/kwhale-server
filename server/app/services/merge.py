@@ -23,9 +23,12 @@ from .dedup import duration_close, normalize_artist, normalize_title
 from .identity import identity_hash
 from .normalize import (
     album_title_key,
+    artist_identity_keys,
+    artist_name_quality_rank,
     compact_artist_key,
     extract_featured_artists,
     flatten_artist_names,
+    safe_translit_artist_keys,
 )
 
 log = logging.getLogger("kwhale.merge")
@@ -231,23 +234,74 @@ async def merge_duplicate_artists(dry_run: bool = False) -> dict[str, Any]:
         """
         SELECT ar.id, ar.name, ar.cover_url,
                (SELECT COUNT(*) FROM track_artists ta WHERE ta.artist_id = ar.id) AS track_links,
-               (SELECT COUNT(*) FROM artist_sources s WHERE s.artist_id = ar.id) AS srcs,
+               (SELECT COUNT(*) FROM artist_sources s WHERE s.artist_id = ar.id
+                  AND s.external_id NOT LIKE 'album:%' AND s.external_id NOT LIKE 'track:%') AS srcs,
                (SELECT COUNT(*) FROM albums al WHERE al.artist_id = ar.id) AS albums
         FROM artists ar
         """
     )
-    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    album_rows = await db.fetch_all("SELECT artist_id, title FROM albums")
+    albums_by_artist: dict[int, set[str]] = defaultdict(set)
+    for ar in album_rows:
+        tk = album_title_key(ar.get("title"))
+        if tk:
+            albums_by_artist[int(ar["artist_id"])].add(tk)
+
+    # Union-find over exact compact keys + safe translit keys + short cross-script
+    # pairs corroborated by at least one shared album title.
+    by_id = {int(r["id"]): r for r in rows}
+    parent: dict[int, int] = {aid: aid for aid in by_id}
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    bucket: dict[str, list[int]] = defaultdict(list)
+    loose_bucket: dict[str, list[int]] = defaultdict(list)
     for r in rows:
-        key = _artist_key_name(r.get("name"))
-        if key:
-            groups[key].append(r)
+        aid = int(r["id"])
+        name = r.get("name") or ""
+        k0 = _artist_key_name(name)
+        if k0:
+            bucket[f"exact:{k0}"].append(aid)
+        for sk in safe_translit_artist_keys(name):
+            bucket[f"safe:{sk}"].append(aid)
+        for lk in artist_identity_keys(name, allow_translit=True):
+            if lk.startswith(("tr:", "ph:")):
+                loose_bucket[lk].append(aid)
+
+    for ids in bucket.values():
+        for other in ids[1:]:
+            _union(ids[0], other)
+
+    for ids in loose_bucket.values():
+        if len(ids) < 2:
+            continue
+        for i in range(len(ids)):
+            ai = ids[i]
+            albs_i = albums_by_artist.get(ai, set())
+            if not albs_i:
+                continue
+            for aj in ids[i + 1 :]:
+                if albs_i & albums_by_artist.get(aj, set()):
+                    _union(ai, aj)
+
+    groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for aid, r in by_id.items():
+        groups[_find(aid)].append(r)
 
     merged = 0
     clusters_merged = 0
-    for key, members in groups.items():
+    for root_id, members in groups.items():
         if len(members) < 2:
             continue
-        # canonical: has a cover, then most content (links/sources/albums), then lowest id
         scored = sorted(
             members,
             key=lambda r: (
@@ -256,12 +310,23 @@ async def merge_duplicate_artists(dry_run: bool = False) -> dict[str, Any]:
                 r["id"],
             ),
         )
-        canon = scored[0]["id"]
+        canon_row = scored[0]
+        canon = canon_row["id"]
         dupes = [r["id"] for r in scored[1:]]
+        best_name = max(
+            (r["name"] for r in members if r.get("name")),
+            key=artist_name_quality_rank,
+            default=canon_row["name"],
+        )
         clusters_merged += 1
         if dry_run:
             merged += len(dupes)
             continue
+        if best_name and best_name != canon_row["name"]:
+            await db.execute(
+                "UPDATE artists SET name = :n WHERE id = :i",
+                {"n": best_name, "i": canon},
+            )
         for dupe in dupes:
             try:
                 await _repoint_artist_refs(canon, dupe)
@@ -269,7 +334,7 @@ async def merge_duplicate_artists(dry_run: bool = False) -> dict[str, Any]:
                 log.exception("repoint artist %s -> %s failed", dupe, canon)
             await db.execute("DELETE FROM artists WHERE id = :i", {"i": dupe})
         merged += len(dupes)
-        log.info("merged artist cluster %r -> canonical %s (dropped %s)", key, canon, dupes)
+        log.info("merged artist cluster %r -> canonical %s (%r, dropped %s)", root_id, canon, best_name, dupes)
 
     return {"clusters": clusters_merged, "merged": merged, "dry_run": dry_run}
 
@@ -306,7 +371,8 @@ async def _repoint_album_refs(canon: int, dupe: int) -> None:
 async def merge_duplicate_albums(dry_run: bool = False) -> dict[str, Any]:
     rows = await db.fetch_all(
         """
-        SELECT al.id, al.title, al.artist_id, al.cover_url, al.year, al.track_count,
+        SELECT al.id, al.title, al.artist_id, al.cover_url, al.year, al.release_date,
+               al.track_count, al.album_type,
                (SELECT COUNT(*) FROM album_sources s WHERE s.album_id = al.id) AS srcs,
                (SELECT COUNT(*) FROM favorite_albums fa WHERE fa.album_id = al.id) AS favs
         FROM albums al
@@ -370,12 +436,40 @@ async def merge_duplicate_albums(dry_run: bool = False) -> dict[str, Any]:
                     r["id"],
                 ),
             )
-            canon = scored[0]["id"]
+            canon_row = scored[0]
+            canon = canon_row["id"]
             dupes = [r["id"] for r in scored[1:]]
             clusters_merged += 1
             if dry_run:
                 merged += len(dupes)
                 continue
+            best_cover = next((r["cover_url"] for r in scored if r.get("cover_url")), None)
+            best_year = next((r["year"] for r in scored if r.get("year") is not None), None)
+            best_rdate = next((r["release_date"] for r in scored if r.get("release_date") is not None), None)
+            best_tc = max((int(r["track_count"]) for r in scored if r.get("track_count") is not None), default=None)
+            best_type = next((r["album_type"] for r in scored if r.get("album_type")), None)
+            await db.execute(
+                """
+                UPDATE albums SET
+                    cover_url = COALESCE(cover_url, :c),
+                    year = COALESCE(year, :y),
+                    release_date = COALESCE(release_date, :rd),
+                    track_count = CASE
+                        WHEN CAST(:tc AS int) IS NOT NULL THEN GREATEST(COALESCE(track_count, 0), CAST(:tc AS int))
+                        ELSE track_count
+                    END,
+                    album_type = COALESCE(album_type, :at)
+                WHERE id = :i
+                """,
+                {
+                    "c": best_cover,
+                    "y": best_year,
+                    "rd": best_rdate,
+                    "tc": best_tc,
+                    "at": best_type,
+                    "i": canon,
+                },
+            )
             for dupe in dupes:
                 try:
                     await _repoint_album_refs(canon, dupe)

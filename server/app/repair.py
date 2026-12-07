@@ -28,6 +28,21 @@ from .services.normalize import derive_album_type
 from .services.repair import repair_favorites
 
 
+async def clean_synthetic_artist_sources(dry_run: bool = False) -> dict[str, Any]:
+    """Delete bogus 'album:%'/'track:%' placeholders previously inserted into artist_sources."""
+    row = await db.fetch_one(
+        "SELECT COUNT(*) AS n FROM artist_sources "
+        "WHERE external_id LIKE 'album:%' OR external_id LIKE 'track:%'"
+    )
+    count = int((row or {}).get("n") or 0)
+    if count and not dry_run:
+        await db.execute(
+            "DELETE FROM artist_sources "
+            "WHERE external_id LIKE 'album:%' OR external_id LIKE 'track:%'"
+        )
+    return {"deleted": count, "dry_run": dry_run}
+
+
 async def backfill_identity_hash(dry_run: bool = False) -> dict[str, Any]:
     """Fill tracks.identity_hash for rows created before the identity key."""
     rows = await db.fetch_all(
@@ -333,6 +348,7 @@ async def _cli() -> None:
         if do_merge:
             result["merge"] = await merge_duplicates(dry_run=args.dry_run)
         if do_artists:
+            result["clean_artist_sources"] = await clean_synthetic_artist_sources(dry_run=args.dry_run)
             result["artists"] = await merge_duplicate_artists(dry_run=args.dry_run)
         if do_albums:
             result["albums"] = await merge_duplicate_albums(dry_run=args.dry_run)

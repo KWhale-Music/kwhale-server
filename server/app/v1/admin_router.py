@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any, Literal
 
@@ -122,6 +124,26 @@ async def me(admin: dict = Depends(require_admin)) -> dict[str, Any]:
 @router.get("/sources")
 async def list_sources(admin: dict = Depends(require_admin)) -> dict[str, Any]:
     return {"items": await accounts.admin_view()}
+
+
+_VK_EXT_DIR = Path(__file__).resolve().parent.parent / "static" / "vk-helper-ext"
+
+
+@router.get("/sources/vk/extension.zip")
+async def download_vk_extension(admin: dict = Depends(require_admin)) -> Response:
+    """Package the unpacked MV3 VK cookie/token helper extension as a zip."""
+    if not _VK_EXT_DIR.is_dir():
+        raise ProblemError(404, "not_found", "VK helper extension files not found")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for path in sorted(_VK_EXT_DIR.iterdir()):
+            if path.is_file():
+                zf.write(path, arcname=f"kwhale-vk-sync/{path.name}")
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="kwhale-vk-sync.zip"'},
+    )
 
 
 @router.post("/sources/{name}/connect")

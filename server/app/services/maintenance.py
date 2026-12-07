@@ -193,9 +193,26 @@ async def _cache_cleanup_loop() -> None:
         await asyncio.sleep(3600)
 
 
+async def _entity_index_refresh_loop() -> None:
+    """Keep dto artist/album lookup maps warm in background before _IDX_TTL expires."""
+    from .dto import _album_id_index, _artist_id_index, _idx_cache
+
+    while True:
+        await asyncio.sleep(1200)
+        try:
+            # Drop stale entries first only after sleeping, or rebuild if nearing expiry
+            _idx_cache.pop("artists", None)
+            _idx_cache.pop("albums", None)
+            await _artist_id_index()
+            await _album_id_index()
+        except Exception:
+            log.exception("background entity index refresh failed")
+
+
 async def start() -> None:
     asyncio.create_task(_loop())
     asyncio.create_task(_cache_cleanup_loop())
+    asyncio.create_task(_entity_index_refresh_loop())
     asyncio.create_task(_dropbox_loop())
     asyncio.create_task(_icm_loop())
     asyncio.create_task(_vk_loop())

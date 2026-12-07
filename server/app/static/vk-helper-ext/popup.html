@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>KWhale VK Sync</title>
+<style>
+  :root {
+    --bg: #0f141a;
+    --card: #171e26;
+    --border: #26313d;
+    --text: #e8eef5;
+    --muted: #8fa0b3;
+    --accent: #4c9aff;
+    --ok: #3fb950;
+    --warn: #d29922;
+    --err: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 14px;
+    width: 360px;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  h1 {
+    margin: 0 0 10px;
+    font-size: 15px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+  }
+  .pills {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .pill {
+    padding: 6px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: #10161d;
+    font-size: 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .pill .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .pill.ok { border-color: rgba(63,185,80,.4); }
+  .pill.ok .dot { background: var(--ok); }
+  .pill.bad { border-color: rgba(248,81,73,.4); }
+  .pill.bad .dot { background: var(--err); }
+  .pill.warn { border-color: rgba(210,153,34,.4); }
+  .pill.warn .dot { background: var(--warn); }
+  label {
+    display: block;
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 8px;
+  }
+  label:first-child { margin-top: 0; }
+  input {
+    width: 100%;
+    margin-top: 3px;
+    padding: 7px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: #0b1015;
+    color: var(--text);
+    font: inherit;
+  }
+  .row {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+  }
+  button {
+    flex: 1;
+    padding: 8px 10px;
+    border: 0;
+    border-radius: 7px;
+    background: var(--accent);
+    color: #fff;
+    font: 600 12px/1.2 inherit;
+    cursor: pointer;
+  }
+  button.ghost {
+    background: #222c37;
+    color: var(--text);
+  }
+  button:disabled { opacity: .55; cursor: default; }
+  .status {
+    margin-top: 8px;
+    font-size: 12px;
+    min-height: 16px;
+    color: var(--muted);
+    word-break: break-word;
+  }
+  .status.ok { color: var(--ok); }
+  .status.err { color: var(--err); }
+  .hint {
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+</style>
+</head>
+<body>
+  <h1>
+    <img src="icon48.png" width="20" height="20" alt="">
+    <span>KWhale VK Sync</span>
+  </h1>
+
+  <div class="card">
+    <div class="pills" id="pills">
+      <div class="pill" id="p-p"><span>login.vk.ru <b>p</b></span><span class="dot"></span></div>
+      <div class="pill" id="p-sid"><span>vk.ru <b>remixsid</b></span><span class="dot"></span></div>
+      <div class="pill" id="p-nsid"><span>vk.ru <b>remixnsid</b></span><span class="dot"></span></div>
+      <div class="pill" id="p-tok"><span><b>web_token</b> 6287487</span><span class="dot"></span></div>
+    </div>
+    <div class="hint" id="meta">Сканирую cookies vk.ru / vk.com…</div>
+    <div class="row">
+      <button type="button" class="ghost" id="btn-scan">Обновить</button>
+      <button type="button" class="ghost" id="btn-copy" disabled>Скопировать JSON</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <label>Адрес сервера KWhale
+      <input id="server-url" type="url" placeholder="https://test.dueattendant149.org">
+    </label>
+    <label>Логин администратора KWhale
+      <input id="username" type="text" placeholder="admin" autocomplete="username">
+    </label>
+    <label>Пароль администратора (не сохраняется)
+      <input id="password" type="password" placeholder="Пароль для /v1/auth/login" autocomplete="current-password">
+    </label>
+    <div class="row">
+      <button type="button" id="btn-push" disabled>Отправить в KWhale</button>
+    </div>
+    <div class="status" id="status"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

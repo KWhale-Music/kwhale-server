@@ -158,6 +158,13 @@ class TrackInfo(ApiModel):
     sources: list[TrackSourceInfo] = []
 
 
+class TrackStreamLink(ApiModel):
+    url: str
+    path: str
+    exp: int
+    sig: str
+
+
 class CensorshipReportRequest(ApiModel):
     reason: str = "censored"
     comment: str | None = None

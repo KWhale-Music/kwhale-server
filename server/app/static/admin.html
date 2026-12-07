@@ -744,10 +744,53 @@ function renderSource(s) {
     card.append(det);
   }
   if (s.profile && Object.keys(s.profile).length) {
+    if (s.name === "vk" && s.profile.components && typeof s.profile.components === "object") {
+      const c = s.profile.components;
+      const pills = el("div", {class:"row", style:"margin-bottom:8px;flex-wrap:wrap"});
+      for (const [label, ok] of [
+        ["login.vk.ru p", !!c.p],
+        ["vk.ru remixsid", !!c.remixsid],
+        ["web_token 6287487", !!c.web_token],
+      ]) {
+        pills.append(el("span", {
+          class: "badge " + (ok ? "connected" : "invalid"),
+          text: `${ok ? "OK" : "НЕТ"}: ${label}`,
+          style: "margin-left:0",
+        }));
+      }
+      card.append(pills);
+    }
     card.append(el("pre", {class:"token", text: JSON.stringify(s.profile, null, 2)}));
   }
   const msg = el("div", {class:"msg"});
   const say = (t, ok=true) => { msg.className = "msg " + (ok ? "ok" : "err"); msg.textContent = t; };
+  if (s.name === "vk") {
+    const extBtn = el("button", {type:"button", class:"ghost", text:"Скачать расширение (.zip)"});
+    extBtn.addEventListener("click", async () => {
+      extBtn.disabled = true;
+      try {
+        const res = await fetch("/admin/api/sources/vk/extension.zip", {
+          headers: token ? {Authorization: `Bearer ${token}`} : {},
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "kwhale-vk-sync.zip";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        say("Расширение kwhale-vk-sync.zip скачано (chrome://extensions → Load unpacked)");
+      } catch (e) {
+        say(`Ошибка скачивания: ${e.message || e}`, false);
+      } finally {
+        extBtn.disabled = false;
+      }
+    });
+    card.append(el("div", {class:"row", style:"margin-bottom:8px"}, [extBtn]));
+  }
 
   if (s.auth !== "env") {
     const form = el("form");
@@ -760,7 +803,7 @@ function renderSource(s) {
           class: "cookie-box",
           rows: 3,
           autocomplete: "off",
-          placeholder: "Вставьте cookies.txt, JSON (Cookie-Editor), Copy as cURL или загрузите файл",
+          placeholder: "Вставьте JSON (KWhale VK Sync / Cookie-Editor), cookies.txt, Copy as cURL или загрузите файл",
         });
         inputs[f] = input;
         const fileIn = el("input", {type:"file", accept:".txt,.json,text/plain,application/json"});
@@ -776,14 +819,19 @@ function renderSource(s) {
             if (text.startsWith("[") || text.startsWith("{")) {
               try {
                 const parsed = JSON.parse(text);
-                const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.cookies) ? parsed.cookies : null);
-                if (arr) {
-                  const vkOnly = arr.filter(x => x && typeof x === "object" && (!x.domain || isVkDomain(x.domain)));
-                  if (!vkOnly.length) {
-                    say("В JSON не найдено cookies от vk.ru / vk.com / login.vk.ru", false);
-                    return;
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.format === "kwhale-vk-sync-v1") {
+                  if (parsed.token && inputs.token && !inputs.token.value.trim()) inputs.token.value = String(parsed.token);
+                  text = JSON.stringify(parsed);
+                } else {
+                  const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.cookies) ? parsed.cookies : null);
+                  if (arr) {
+                    const vkOnly = arr.filter(x => x && typeof x === "object" && (!x.domain || isVkDomain(x.domain)));
+                    if (!vkOnly.length) {
+                      say("В JSON не найдено cookies от vk.ru / vk.com / login.vk.ru", false);
+                      return;
+                    }
+                    text = JSON.stringify(vkOnly);
                   }
-                  text = JSON.stringify(vkOnly);
                 }
               } catch {}
             } else {

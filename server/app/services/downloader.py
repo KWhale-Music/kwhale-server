@@ -548,15 +548,19 @@ async def _process_one(job: dict[str, Any]) -> None:
                 allow_fallback=bool(allow_fallback),
             )
             tried: set[tuple[str, str]] = set()
+            conn_failures: dict[str, int] = {}
             for src in sources:
-                tried.add((src["connector"], src["external_id"]))
-                connector = get_connector(src["connector"])
+                cname = src["connector"]
+                if conn_failures.get(cname, 0) >= 2 and not pref_conn:
+                    continue
+                tried.add((cname, src["external_id"]))
+                connector = get_connector(cname)
                 if connector is None:
                     continue
                 result = await _try_candidate_download(
                     track_id,
                     connector,
-                    src["connector"],
+                    cname,
                     src["external_id"],
                     verified=verified,
                     finalize=finalize,
@@ -566,6 +570,7 @@ async def _process_one(job: dict[str, Any]) -> None:
                 )
                 if result:
                     break
+                conn_failures[cname] = conn_failures.get(cname, 0) + 1
             if not result and allow_fallback:
                 result = await _try_neighbor_sources(
                     track_id,

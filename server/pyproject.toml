@@ -60,8 +60,10 @@ include = ["app*"]
 
 [tool.setuptools.package-data]
 "app" = [
+    "static/admin.html",
     "static/share/*.js",
     "static/share/*.png",
     "static/share/fonts/*.woff2",
     "static/share/icons/*.svg",
+    "static/vk-helper-ext/*",
 ]

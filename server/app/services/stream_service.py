@@ -73,7 +73,36 @@ async def aclose_clients() -> None:
 # for a few minutes. Resolving on every play added 0.7-2.9 s before the first
 # byte; the client's prefetch made it worse by hitting the same source again.
 RESOLVE_TTL_SEC = 300.0
+RESOLVE_STREAM_TIMEOUT_SEC = 8.0
+_CONNECTOR_COOLDOWN_SEC = 180.0
+_CONNECTOR_COOLDOWN_STREAK = 3
 _resolve_cache: dict[tuple[str, str], tuple[float, StreamInfo]] = {}
+_connector_failures: dict[str, int] = {}
+_connector_cooldown_until: dict[str, float] = {}
+
+
+def _is_connector_degraded(connector_name: str) -> bool:
+    until = _connector_cooldown_until.get(connector_name, 0.0)
+    if until <= 0:
+        return False
+    if time.monotonic() >= until:
+        _connector_cooldown_until.pop(connector_name, None)
+        _connector_failures.pop(connector_name, None)
+        return False
+    return True
+
+
+def _note_connector_failure(connector_name: str) -> None:
+    streak = _connector_failures.get(connector_name, 0) + 1
+    _connector_failures[connector_name] = streak
+    if streak >= _CONNECTOR_COOLDOWN_STREAK:
+        _connector_cooldown_until[connector_name] = time.monotonic() + _CONNECTOR_COOLDOWN_SEC
+        log.warning("stream connector %s entered %ss cooldown after %s failures", connector_name, int(_CONNECTOR_COOLDOWN_SEC), streak)
+
+
+def _note_connector_ok(connector_name: str) -> None:
+    _connector_failures.pop(connector_name, None)
+    _connector_cooldown_until.pop(connector_name, None)
 
 
 async def _resolve_cached(connector_name: str, connector: Connector, external_id: str):
@@ -81,7 +110,10 @@ async def _resolve_cached(connector_name: str, connector: Connector, external_id
     cached = _resolve_cache.get(key)
     if cached is not None and cached[0] > time.monotonic():
         return cached[1]
-    info = await connector.resolve_stream(external_id)
+    info = await asyncio.wait_for(
+        connector.resolve_stream(external_id),
+        timeout=RESOLVE_STREAM_TIMEOUT_SEC,
+    )
     # Only cache plain direct URLs. Assembled streams (DASH/HLS) carry
     # short-lived segment URLs and must be rebuilt on every open.
     if info is not None and info.url and not info.transform and not info.segment_urls:
@@ -261,21 +293,34 @@ async def _load_track(track_id: int) -> tuple[dict, list[dict]]:
         FROM track_sources s
         LEFT JOIN track_quality q ON q.local_source_id = s.id
         WHERE s.track_id = :id AND s.available
-        ORDER BY CASE
-                     WHEN s.connector = 'local' THEN 0
-                     WHEN s.connector = 'icm' THEN 1
-                     ELSE 2
-                 END,
+          AND NOT EXISTS (
+              SELECT 1 FROM source_accounts sa
+              WHERE sa.connector = s.connector AND sa.enabled = FALSE
+          )
+        ORDER BY CASE WHEN s.connector = 'local' THEN 0 ELSE 1 END,
                  (q.error IS NOT NULL) ASC,
                  s.permanent DESC,
-                 s.updated_at DESC NULLS LAST,
-                 s.quality_tier DESC
+                 s.quality_tier DESC,
+                 s.updated_at DESC NULLS LAST
         """,
         {"id": track_id},
     )
     if not sources:
         raise HTTPException(404, "no available sources")
-    return track, sources
+    from ..v1.priority import metadata_order
+
+    order = await metadata_order()
+    rank = {name: idx for idx, name in enumerate(order)}
+    locals_list = [s for s in sources if s["connector"] == "local"]
+    remotes_list = [s for s in sources if s["connector"] != "local"]
+    remotes_list.sort(
+        key=lambda s: (
+            1 if _is_connector_degraded(s["connector"]) else 0,
+            -int(s.get("quality_tier") or 0),
+            rank.get(s["connector"], len(order) + 1),
+        )
+    )
+    return track, [*locals_list, *remotes_list]
 
 
 def _parse_single_range(range_header: str | None, total_size: int) -> tuple[int, int] | None:
@@ -495,12 +540,14 @@ async def stream_response(
         except Exception as e:
             log.warning("resolve %s/%s failed: %s", source["connector"], source["external_id"], e)
             _forget_resolved(source["connector"], source["external_id"])
+            _note_connector_failure(source["connector"])
             continue
         if info is None or not info.url:
             await db.execute(
                 "UPDATE track_sources SET available = FALSE WHERE id = :sid",
                 {"sid": source["id"]},
             )
+            _note_connector_failure(source["connector"])
             continue
         try:
             if connector.needs_assembly(info):
@@ -512,6 +559,7 @@ async def stream_response(
                     connector_name=source["connector"],
                     head_only=head_only,
                 )
+                _note_connector_ok(source["connector"])
                 return resp
             if head_only:
                 resp = await _proxy_head_response(
@@ -529,6 +577,7 @@ async def stream_response(
                 )
                 if range_header:
                     _schedule_stream_warm(track_id, source["connector"], info)
+            _note_connector_ok(source["connector"])
             return resp
         except HTTPException as e:
             if e.status_code not in (404, 502, 503):
@@ -540,6 +589,7 @@ async def stream_response(
                 e.detail,
             )
             _forget_resolved(source["connector"], source["external_id"])
+            _note_connector_failure(source["connector"])
             continue
         except Exception as e:  # noqa: BLE001 — one dead source must not kill the track
             log.warning(
@@ -549,6 +599,7 @@ async def stream_response(
                 e,
             )
             _forget_resolved(source["connector"], source["external_id"])
+            _note_connector_failure(source["connector"])
             continue
 
     raise HTTPException(404, "no playable source")

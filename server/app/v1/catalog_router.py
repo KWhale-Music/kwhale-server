@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 
 from .. import db
-from ..auth import current_user, media_access
+from ..auth import current_user, media_access, sign_media_path
 from ..errors import ProblemError
 from ..services import albums as albums_service
 from ..services import artists as artists_service
@@ -29,6 +29,7 @@ from .schemas import (
     TrackQualityInfo,
     TrackSourceInfo,
     TracksPage,
+    TrackStreamLink,
 )
 from .serializers import (
     album_dto_by_ids,
@@ -149,6 +150,31 @@ async def head_stream_track(
     user: dict = Depends(media_access),
 ) -> Response:
     return await _stream_track_response(trackId, request, range_header, head_only=True)
+
+
+@router.get("/tracks/{trackId}/stream-link", response_model=TrackStreamLink, tags=["tracks"])
+async def get_track_stream_link(
+    trackId: str,
+    request: Request,
+    ttl: int = Query(3600, ge=60, le=86400),
+    user: dict = Depends(current_user),
+) -> TrackStreamLink:
+    """Issue a short-lived HMAC-signed stream URL for external players (e.g. Lavalink)."""
+    tid = parse_id(trackId, "trackId")
+    row = await db.fetch_one("SELECT id FROM tracks WHERE id = :i", {"i": tid})
+    if not row:
+        raise ProblemError(404, "not_found", "Track not found")
+    path = f"/v1/tracks/{tid}/stream"
+    exp, sig = sign_media_path(path, ttl_sec=ttl)
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+    origin = f"{proto}://{host}" if host else str(request.base_url).rstrip("/")
+    return TrackStreamLink(
+        url=f"{origin}{path}?exp={exp}&sig={sig}",
+        path=path,
+        exp=exp,
+        sig=sig,
+    )
 
 
 @router.get("/tracks/{trackId}/download", tags=["tracks"])

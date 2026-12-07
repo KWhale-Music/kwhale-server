@@ -409,7 +409,23 @@ def parse_llm_json(raw: str) -> dict[str, Any]:
         text = "\n".join(lines).strip()
     if not text:
         raise ValueError("empty LLM completion content")
-    parsed = json.loads(text)
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        decoder = json.JSONDecoder()
+        parsed = None
+        idx = text.find("{")
+        while idx != -1:
+            try:
+                obj, _ = decoder.raw_decode(text, idx)
+                if isinstance(obj, dict):
+                    parsed = obj
+                    break
+            except json.JSONDecodeError:
+                pass
+            idx = text.find("{", idx + 1)
+        if parsed is None:
+            raise
     if not isinstance(parsed, dict):
         raise ValueError("LLM completion JSON must be an object")
     return parsed
@@ -445,7 +461,7 @@ async def tag_batch(
         "response_format": {"type": "json_object"},
     }
     try:
-        async with httpx.AsyncClient(timeout=max(45.0, settings.deepseek_timeout)) as client:
+        async with httpx.AsyncClient(timeout=max(60.0, settings.deepseek_timeout)) as client:
             resp = await client.post(
                 f"{base_url.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {key}"},
@@ -465,6 +481,15 @@ async def tag_batch(
             if tid in out:
                 out[tid] = _merge_llm_with_heuristic(item, out[tid])
         return out
+    except (httpx.TimeoutException, json.JSONDecodeError, ValueError) as exc:
+        if len(rows) > 1:
+            log.warning("LLM batch (%s rows) failed (%s); retrying split halves", len(rows), exc)
+            mid = len(rows) // 2
+            left = await tag_batch(rows[:mid], api_key=api_key, endpoint=endpoint, model=model)
+            right = await tag_batch(rows[mid:], api_key=api_key, endpoint=endpoint, model=model)
+            return {**left, **right}
+        log.exception("LLM batch tagging failed; falling back to heuristic tags")
+        return heuristics
     except Exception:
         log.exception("LLM batch tagging failed; falling back to heuristic tags")
         return heuristics
