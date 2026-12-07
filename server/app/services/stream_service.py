@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import os
 import time
@@ -105,13 +106,26 @@ def _note_connector_ok(connector_name: str) -> None:
     _connector_cooldown_until.pop(connector_name, None)
 
 
-async def _resolve_cached(connector_name: str, connector: Connector, external_id: str):
-    key = (connector_name, external_id)
+async def _resolve_cached(
+    connector_name: str,
+    connector: Connector,
+    external_id: str,
+    *,
+    compat: bool = False,
+):
+    use_compat = bool(compat)
+    key = (connector_name, external_id, use_compat)
     cached = _resolve_cache.get(key)
     if cached is not None and cached[0] > time.monotonic():
         return cached[1]
+    accepts_compat = "compat" in inspect.signature(connector.resolve_stream).parameters
+    coro = (
+        connector.resolve_stream(external_id, compat=use_compat)
+        if accepts_compat
+        else connector.resolve_stream(external_id)
+    )
     info = await asyncio.wait_for(
-        connector.resolve_stream(external_id),
+        coro,
         timeout=RESOLVE_STREAM_TIMEOUT_SEC,
     )
     # Only cache plain direct URLs. Assembled streams (DASH/HLS) carry
@@ -121,8 +135,12 @@ async def _resolve_cached(connector_name: str, connector: Connector, external_id
     return info
 
 
-def _forget_resolved(connector_name: str, external_id: str) -> None:
-    _resolve_cache.pop((connector_name, external_id), None)
+def _forget_resolved(connector_name: str, external_id: str, *, compat: bool | None = None) -> None:
+    if compat is None:
+        _resolve_cache.pop((connector_name, external_id, False), None)
+        _resolve_cache.pop((connector_name, external_id, True), None)
+    else:
+        _resolve_cache.pop((connector_name, external_id, bool(compat)), None)
 
 MIME_BY_EXT: dict[str, str] = {
     ".flac": "audio/flac",
@@ -472,12 +490,22 @@ def _schedule_stream_warm(track_id: int, connector_name: str, info: StreamInfo) 
     task.add_done_callback(_warm_tasks.discard)
 
 
+def _is_flac_in_mp4(path: str | Path) -> bool:
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+        return b"ftyp" in head and b"fLaC" in head
+    except OSError:
+        return False
+
+
 async def stream_response(
     track_id: int,
     range_header: str | None,
     *,
     head_only: bool = False,
     cache_control: str = "private, max-age=3600",
+    compat: bool = False,
 ) -> Response:
     _, sources = await _load_track(track_id)
 
@@ -516,7 +544,7 @@ async def stream_response(
     # 2) 200 MB LRU stream cache (instant Range/206 seek on recently played tracks;
     # keep Edge from caching pre-tag transitional streams via X-Accel-Expires: 0)
     cached = find_cached_stream(track_id)
-    if cached is not None:
+    if cached is not None and not (compat and cached.suffix.lower() == ".m4a" and _is_flac_in_mp4(cached)):
         return await _local_response(
             str(cached),
             range_header,
@@ -535,11 +563,11 @@ async def stream_response(
             continue
         try:
             info = await _resolve_cached(
-                source["connector"], connector, source["external_id"]
+                source["connector"], connector, source["external_id"], compat=compat
             )
         except Exception as e:
             log.warning("resolve %s/%s failed: %s", source["connector"], source["external_id"], e)
-            _forget_resolved(source["connector"], source["external_id"])
+            _forget_resolved(source["connector"], source["external_id"], compat=compat)
             _note_connector_failure(source["connector"])
             continue
         if info is None or not info.url:
@@ -588,7 +616,7 @@ async def stream_response(
                 source["external_id"],
                 e.detail,
             )
-            _forget_resolved(source["connector"], source["external_id"])
+            _forget_resolved(source["connector"], source["external_id"], compat=compat)
             _note_connector_failure(source["connector"])
             continue
         except Exception as e:  # noqa: BLE001 — one dead source must not kill the track
@@ -598,7 +626,7 @@ async def stream_response(
                 source["external_id"],
                 e,
             )
-            _forget_resolved(source["connector"], source["external_id"])
+            _forget_resolved(source["connector"], source["external_id"], compat=compat)
             _note_connector_failure(source["connector"])
             continue
 

@@ -997,7 +997,7 @@ async def search_local_ids(query: str, limit: int = 50) -> list[int]:
         JOIN track_sources s ON s.track_id = t.id AND s.connector = 'local'
         WHERE t.title ILIKE :q
            OR t.artists_text ILIKE :q
-           OR COALESCE(t.album, '') ILIKE :q
+           OR t.album ILIKE :q
         ORDER BY t.id DESC
         LIMIT :l
         """,

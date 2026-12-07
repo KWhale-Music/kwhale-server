@@ -118,6 +118,8 @@ CREATE INDEX IF NOT EXISTS tracks_artists_text_trgm
     ON tracks USING gin (artists_text gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS tracks_title_trgm
     ON tracks USING gin (title gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS tracks_album_trgm
+    ON tracks USING gin (album gin_trgm_ops);
 
 -- Normalised artist text for the artist-page fuzzy lookup. artist_matches()
 -- re-normalised every row (56k scans, ~800 ms per artist open). The trigram

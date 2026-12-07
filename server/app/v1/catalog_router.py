@@ -121,14 +121,18 @@ async def _stream_track_response(
     range_header: str | None,
     *,
     head_only: bool,
+    compat: bool = False,
 ) -> Response:
     signed = bool(getattr(request.state, "media_signed", False))
     cache_control = "public, max-age=3600" if signed else "private, max-age=3600"
+    ua = (request.headers.get("user-agent") or "").lower()
+    use_compat = bool(compat or ("lavaplayer" in ua))
     return await stream_service.stream_response(
         parse_id(trackId, "trackId"),
         range_header,
         head_only=head_only,
         cache_control=cache_control,
+        compat=use_compat,
     )
 
 
@@ -136,20 +140,26 @@ async def _stream_track_response(
 async def stream_track(
     trackId: str,
     request: Request,
+    compat: bool = Query(False),
     range_header: Annotated[str | None, Header(alias="Range")] = None,
     user: dict = Depends(media_access),
 ) -> Response:
-    return await _stream_track_response(trackId, request, range_header, head_only=False)
+    return await _stream_track_response(
+        trackId, request, range_header, head_only=False, compat=compat
+    )
 
 
 @router.head("/tracks/{trackId}/stream", tags=["tracks"], include_in_schema=False)
 async def head_stream_track(
     trackId: str,
     request: Request,
+    compat: bool = Query(False),
     range_header: Annotated[str | None, Header(alias="Range")] = None,
     user: dict = Depends(media_access),
 ) -> Response:
-    return await _stream_track_response(trackId, request, range_header, head_only=True)
+    return await _stream_track_response(
+        trackId, request, range_header, head_only=True, compat=compat
+    )
 
 
 @router.get("/tracks/{trackId}/stream-link", response_model=TrackStreamLink, tags=["tracks"])

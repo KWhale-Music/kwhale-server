@@ -291,3 +291,32 @@ async def test_vk_extension_zip_download():
     assert manifest["manifest_version"] == 3
     assert "cookies" in manifest["permissions"]
     assert "https://*.vk.ru/*" in manifest["host_permissions"]
+
+
+@pytest.mark.asyncio
+async def test_stream_compat_cache_isolation_and_fmp4_flac_detection(tmp_path):
+    from app.connectors.base import StreamInfo
+
+    stream_service._resolve_cache.clear()
+    seen: list[bool] = []
+
+    class FakeYandex:
+        async def resolve_stream(self, external_id: str, *, compat: bool = False):
+            seen.append(compat)
+            return StreamInfo(
+                url=f"https://strm.example/{'mp3' if compat else 'flac-mp4'}",
+                mime="audio/mpeg" if compat else "audio/mp4",
+            )
+
+    conn = FakeYandex()
+    r1 = await stream_service._resolve_cached("yandex", conn, "1", compat=False)
+    r2 = await stream_service._resolve_cached("yandex", conn, "1", compat=True)
+    assert r1.mime == "audio/mp4" and r2.mime == "audio/mpeg"
+    assert seen == [False, True]
+
+    fmp4 = tmp_path / "yandex_flac.m4a"
+    fmp4.write_bytes(b"\x00\x00\x00\x18ftypiso5...moov...trak...fLaC")
+    assert stream_service._is_flac_in_mp4(fmp4) is True
+    aac = tmp_path / "aac.m4a"
+    aac.write_bytes(b"\x00\x00\x00\x18ftypM4A ...mp4a")
+    assert stream_service._is_flac_in_mp4(aac) is False
