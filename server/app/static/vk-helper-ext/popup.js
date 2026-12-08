@@ -222,10 +222,10 @@ async function copyJson() {
 async function pushToKwhale() {
   if (!currentBundle) return;
   const rawUrl = el("server-url").value.trim().replace(/\/+$/, "");
-  const username = el("username").value.trim();
+  const email = el("username").value.trim();
   const password = el("password").value;
   if (!rawUrl) return setStatus("Укажите URL сервера KWhale.", "err");
-  if (!username || !password) return setStatus("Введите логин и пароль администратора KWhale.", "err");
+  if (!email || !password) return setStatus("Введите email и пароль администратора KWhale.", "err");
 
   let origin;
   try {
@@ -234,7 +234,7 @@ async function pushToKwhale() {
     return setStatus("Некорректный URL сервера.", "err");
   }
 
-  storageSet({ serverUrl: origin, username });
+  storageSet({ serverUrl: origin, username: email });
   el("btn-push").disabled = true;
   setStatus("Авторизация в KWhale…");
 
@@ -248,7 +248,7 @@ async function pushToKwhale() {
     const loginRes = await fetch(`${origin}/v1/auth/login`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ email, password }),
     });
     const loginJson = await loginRes.json().catch(() => ({}));
     if (!loginRes.ok || !loginJson.accessToken) {
@@ -272,7 +272,12 @@ async function pushToKwhale() {
       throw new Error(connJson.detail || `Ошибка connect HTTP ${connRes.status}`);
     }
     el("password").value = "";
-    const who = connJson.profile?.name || currentBundle.user_id || "VK";
+    const who =
+      connJson.profile?.Имя ||
+      connJson.profile?.name ||
+      connJson.profile?.["User ID"] ||
+      currentBundle.user_id ||
+      "VK";
     setStatus(`Подключено к KWhale: ${who} (${connJson.status || "connected"}).`, "ok");
   } catch (e) {
     setStatus(e.message || String(e), "err");
@@ -284,7 +289,7 @@ async function pushToKwhale() {
 document.addEventListener("DOMContentLoaded", async () => {
   const saved = await storageGet(["serverUrl", "username"]);
   el("server-url").value = saved.serverUrl || "https://test.dueattendant149.org";
-  el("username").value = saved.username || "admin";
+  el("username").value = saved.username || "";
 
   el("btn-scan").addEventListener("click", collectVkBundle);
   el("btn-copy").addEventListener("click", () => {
