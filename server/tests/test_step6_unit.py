@@ -289,7 +289,7 @@ async def test_vk_extension_zip_download():
     assert "kwhale-vk-sync/popup.html" in names
     manifest = json.loads(zf.read("kwhale-vk-sync/manifest.json").decode("utf-8"))
     assert manifest["manifest_version"] == 3
-    assert "cookies" in manifest["permissions"]
+    assert {"cookies", "storage", "scripting"} <= set(manifest["permissions"])
     assert "https://*.vk.ru/*" in manifest["host_permissions"]
     assert "https://test.dueattendant149.org/*" in manifest["host_permissions"]
     gecko = manifest["browser_specific_settings"]["gecko"]
@@ -314,6 +314,8 @@ async def test_vk_extension_xpi_download():
     popup_js = zf.read("popup.js").decode("utf-8")
     assert "hasBrowserApi" in popup_js
     assert "requestOriginPermissionNow" in popup_js
+    assert "inPageGetWebToken" in popup_js
+    assert 'world: "MAIN"' in popup_js
 
 
 @pytest.mark.asyncio

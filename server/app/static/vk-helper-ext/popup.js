@@ -72,32 +72,103 @@ function requestOriginPermissionNow(origin) {
   );
 }
 
-async function fetchWebToken(loginHost = "https://login.vk.ru") {
-  const body = new URLSearchParams({
-    version: "1",
-    app_id: "6287487",
-    access_token: "",
-  });
-  const resp = await fetch(`${loginHost}/?act=web_token`, {
-    method: "POST",
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      "X-Requested-With": "XMLHttpRequest",
-    },
-    body,
-  });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  const data = await resp.json();
-  if (data?.type !== "okay" || !data?.data?.access_token) {
-    const err = data?.error_info || data?.type || "unauthorized";
-    throw new Error(String(err));
+async function queryVkTabs() {
+  if (!ext?.tabs?.query) return [];
+  try {
+    const tabs = await callExt(ext.tabs, "query", {
+      url: ["https://*.vk.ru/*", "https://*.vk.com/*"],
+    });
+    const list = Array.isArray(tabs) ? tabs : [];
+    const score = (t) => {
+      const u = String(t?.url || "").toLowerCase();
+      const isLogin = u.includes("//login.vk.") || u.includes("//id.vk.") || u.includes("//oauth.vk.");
+      const isRu = u.includes(".vk.ru");
+      return (t?.active ? 100 : 0) + (isLogin ? -50 : 20) + (isRu ? 10 : 0);
+    };
+    return list.sort((a, b) => score(b) - score(a));
+  } catch {
+    return [];
   }
-  return {
-    token: String(data.data.access_token),
-    expires: Number(data.data.expires || 0) || null,
-    userId: Number(data.data.user_id || 0) || null,
-  };
+}
+
+async function inPageGetWebToken() {
+  const nowSec = Math.floor(Date.now() / 1000);
+  try {
+    const keys = [];
+    if (localStorage.getItem("6287487:web_token:login:auth")) {
+      keys.push("6287487:web_token:login:auth");
+    }
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (k && k.endsWith(":web_token:login:auth") && !keys.includes(k)) keys.push(k);
+    }
+    for (const k of keys) {
+      try {
+        const raw = JSON.parse(localStorage.getItem(k) || "null");
+        const item = raw?.data || raw;
+        const tok = String(item?.access_token || "").trim();
+        const exp = Number(item?.expires || 0) || null;
+        const uid = Number(item?.user_id || 0) || null;
+        if (tok && (!exp || exp > nowSec + 120)) {
+          return { token: tok, expires: exp, userId: uid, via: "localStorage" };
+        }
+      } catch {}
+    }
+  } catch {}
+
+  const host = String(location?.hostname || "").toLowerCase();
+  const loginOrigin =
+    host === "vk.com" || host.endsWith(".vk.com") ? "https://login.vk.com" : "https://login.vk.ru";
+  try {
+    const body = new URLSearchParams({ version: "1", app_id: "6287487", access_token: "" });
+    const resp = await fetch(`${loginOrigin}/?act=web_token`, {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Requested-With": "XMLHttpRequest",
+      },
+      body,
+    });
+    if (!resp.ok) return { error: `HTTP ${resp.status}` };
+    const data = await resp.json();
+    if (data?.type !== "okay" || !data?.data?.access_token) {
+      return { error: String(data?.error_info || data?.type || "unauthorized") };
+    }
+    return {
+      token: String(data.data.access_token),
+      expires: Number(data.data.expires || 0) || null,
+      userId: Number(data.data.user_id || 0) || null,
+      via: "tab-fetch",
+    };
+  } catch (e) {
+    return { error: e?.message || String(e) };
+  }
+}
+
+async function fetchWebTokenFromTabs(vkTabs) {
+  if (!ext?.scripting?.executeScript || !vkTabs.length) return { token: null, err: "no_vk_tab" };
+  let lastErr = "";
+  const candidates = vkTabs.filter((t) => {
+    if (!t?.id || t.discarded) return false;
+    const u = String(t.url || "").toLowerCase();
+    return u.startsWith("https://") && !u.includes("//login.vk.") && !u.includes("//oauth.vk.");
+  });
+  for (const tab of candidates.slice(0, 3)) {
+    try {
+      const results = await callExt(ext.scripting, "executeScript", {
+        target: { tabId: tab.id },
+        world: "MAIN",
+        func: inPageGetWebToken,
+      });
+      const res = Array.isArray(results) ? results[0]?.result : null;
+      if (res?.token) return { token: res, err: "" };
+      if (res?.error) lastErr = res.error;
+    } catch (e) {
+      lastErr = e?.message || String(e);
+    }
+  }
+  return { token: null, err: lastErr || "no_vk_tab" };
 }
 
 function normalizeCookie(c) {
@@ -118,21 +189,44 @@ async function collectVkBundle() {
   el("meta").textContent = "Читаю cookies vk.ru / vk.com…";
   for (const p of Object.values(pills)) setPill(p, "");
 
-  const batches = await Promise.all([
-    cookiesGetAll({ domain: "vk.ru" }),
-    cookiesGetAll({ domain: "login.vk.ru" }),
-    cookiesGetAll({ domain: "vk.com" }),
-    cookiesGetAll({ domain: "login.vk.com" }),
-  ]);
+  const vkTabs = await queryVkTabs();
+  const storeIds = [null];
+  for (const t of vkTabs) {
+    if (t?.cookieStoreId && !storeIds.includes(t.cookieStoreId)) storeIds.push(t.cookieStoreId);
+  }
+
+  const domains = ["vk.ru", "login.vk.ru", "id.vk.ru", "vk.com", "login.vk.com", "id.vk.com"];
+  const queries = [];
+  for (const storeId of storeIds) {
+    for (const domain of domains) {
+      const q = storeId ? { domain, storeId } : { domain };
+      queries.push(cookiesGetAll(q).catch(() => []));
+    }
+  }
+  const batches = await Promise.all(queries);
 
   const seen = new Map();
-  // Priority: vk.ru domains first, then vk.com as fallback.
-  for (const list of batches) {
-    for (const c of list) {
+  const addBatch = (list) => {
+    for (const c of list || []) {
       const key = `${c.domain}|${c.path || "/"}|${c.name}`;
       if (!seen.has(key) && c.value) seen.set(key, normalizeCookie(c));
     }
+  };
+  for (const list of batches) addBatch(list);
+
+  // Fallback for Firefox Total Cookie Protection / CHIPS partitioned cookies.
+  if (!Array.from(seen.values()).some((c) => c.name === "p")) {
+    const partQueries = [];
+    for (const storeId of storeIds) {
+      for (const domain of ["login.vk.ru", "login.vk.com", "vk.ru", "vk.com"]) {
+        const q = storeId ? { domain, storeId, partitionKey: {} } : { domain, partitionKey: {} };
+        partQueries.push(cookiesGetAll(q).catch(() => []));
+      }
+    }
+    const partBatches = await Promise.all(partQueries);
+    for (const list of partBatches) addBatch(list);
   }
+
   const cookies = Array.from(seen.values());
 
   const hasCookie = (name, domainSubstr = "") =>
@@ -142,7 +236,7 @@ async function collectVkBundle() {
         (!domainSubstr || String(c.domain || "").toLowerCase().includes(domainSubstr))
     );
 
-  const pCookie = hasCookie("p", "login.vk.ru") || hasCookie("p", "login.vk.com");
+  const pCookie = hasCookie("p", "login.vk.ru") || hasCookie("p", "login.vk.com") || hasCookie("p");
   const sidCookie = hasCookie("remixsid", "vk.ru") || hasCookie("remixsid", "vk.com");
   const nsidCookie = hasCookie("remixnsid", "vk.ru") || hasCookie("remixnsid", "vk.com");
 
@@ -150,22 +244,17 @@ async function collectVkBundle() {
   setPill(pills.sid, sidCookie ? "ok" : "bad", sidCookie ? `domain: ${sidCookie.domain}` : "нет cookie remixsid на vk.ru");
   setPill(pills.nsid, nsidCookie ? "ok" : "warn", nsidCookie ? `domain: ${nsidCookie.domain}` : "опционально, но желательно");
 
-  let webToken = null;
-  let tokenErr = "";
-  try {
-    webToken = await fetchWebToken("https://login.vk.ru");
-  } catch (e1) {
-    tokenErr = e1.message || String(e1);
-    try {
-      webToken = await fetchWebToken("https://login.vk.com");
-      tokenErr = "";
-    } catch (e2) {
-      tokenErr = `${tokenErr} / ${e2.message || e2}`;
-    }
-  }
+  // Run inside open vk.ru/vk.com tab MAIN world so browser sends genuine Origin: https://vk.ru.
+  const tabRes = await fetchWebTokenFromTabs(vkTabs);
+  const webToken = tabRes.token;
+  const tokenErr = tabRes.err;
 
   if (webToken?.token) {
-    setPill(pills.tok, "ok", `user_id=${webToken.userId || "?"}`);
+    setPill(pills.tok, "ok", `user_id=${webToken.userId || "?"} (${webToken.via || "tab"})`);
+  } else if (pCookie && tokenErr === "no_vk_tab") {
+    setPill(pills.tok, "warn", "нет вкладки vk.ru — токен получит сервер по cookie p");
+  } else if (pCookie) {
+    setPill(pills.tok, "warn", `${tokenErr || "ошибка"} — сервер попробует получить по cookie p`);
   } else {
     setPill(pills.tok, "bad", tokenErr || "не получен web_token");
   }
@@ -191,6 +280,8 @@ async function collectVkBundle() {
   if (webToken?.expires) {
     const dt = new Date(webToken.expires * 1000);
     parts.push(`токен до ${dt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
+  } else if (pCookie && tokenErr === "no_vk_tab") {
+    parts.push("web_token: по cookie p на сервере");
   } else if (tokenErr) {
     parts.push(`web_token: ${tokenErr}`);
   }
@@ -201,8 +292,10 @@ async function collectVkBundle() {
   el("btn-push").disabled = !ready;
   if (!pCookie) {
     setStatus("Откройте vk.ru в браузере и войдите в аккаунт (нужна httpOnly cookie p на login.vk.ru).", "err");
+  } else if (!webToken?.token && tokenErr === "no_vk_tab") {
+    setStatus("Готово: cookies (p + remixsid) собраны — жмите «Отправить в KWhale» (или откройте vk.ru).", "ok");
   } else if (!webToken?.token) {
-    setStatus("Cookies собраны, но web_token не выдался — попробуйте обновить страницу vk.ru/audio.", "err");
+    setStatus(`Cookies (p) собраны; на вкладке web_token не взят (${tokenErr}) — можно отправить в KWhale, сервер добудет сам.`, "ok");
   } else {
     setStatus("Готово: есть p, remixsid и web_token (6287487).", "ok");
   }

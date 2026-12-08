@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "KWhale VK Sync",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Экспорт httpOnly cookies (login.vk.ru p, vk.ru remixsid/remixnsid) и web_token (6287487) в KWhale.",
   "permissions": [
     "cookies",
-    "storage"
+    "storage",
+    "scripting"
   ],
   "host_permissions": [
     "https://*.vk.ru/*",
