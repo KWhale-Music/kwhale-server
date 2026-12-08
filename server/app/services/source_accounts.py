@@ -126,8 +126,8 @@ SOURCE_SPECS: dict[str, dict[str, Any]] = {
         "playback": "поиск каталога (артисты, альбомы, треки) + HLS/MP3 стрим",
         "help": "1 клик через расширение KWhale VK Sync (нужна httpOnly cookie p от login.vk.ru)",
         "instructions": [
-            "Скачайте ZIP кнопкой «Скачать расширение (.zip)» на этой карточке и распакуйте папку kwhale-vk-sync.",
-            "Откройте chrome://extensions → включите «Режим разработчика» → «Загрузить распакованное» → выберите kwhale-vk-sync (для Firefox: about:debugging → «Загрузить временное дополнение»).",
+            "Chrome / Edge / Brave: нажмите «Скачать для Chrome (.zip)», распакуйте папку, откройте chrome://extensions → «Режим разработчика» → «Загрузить распакованное».",
+            "Firefox: нажмите «Скачать для Firefox (.xpi)», откройте about:debugging#/runtime/this-firefox → «Загрузить временное дополнение…» → выберите .xpi (постоянная установка неподписанного .xpi работает в Firefox Developer Edition / Nightly / ESR с xpinstall.signatures.required=false).",
             "Откройте https://vk.ru в браузере (войдите в аккаунт), нажмите на иконку KWhale VK Sync → «Отправить в KWhale» (или «Скопировать JSON» и вставьте в поле cookies ниже).",
             "Альтернатива: экспорт All Cookies из Cookie-Editor (JSON) или Get cookies.txt LOCALLY (cookies.txt) — обязательно должен включать httpOnly-куку p домена login.vk.ru для автообновления web_token (6287487).",
         ],

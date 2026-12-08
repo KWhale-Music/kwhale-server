@@ -291,6 +291,29 @@ async def test_vk_extension_zip_download():
     assert manifest["manifest_version"] == 3
     assert "cookies" in manifest["permissions"]
     assert "https://*.vk.ru/*" in manifest["host_permissions"]
+    assert "https://test.dueattendant149.org/*" in manifest["host_permissions"]
+    gecko = manifest["browser_specific_settings"]["gecko"]
+    assert gecko["strict_min_version"] == "128.0"
+    assert gecko["data_collection_permissions"] == {"required": ["none"]}
+
+
+@pytest.mark.asyncio
+async def test_vk_extension_xpi_download():
+    import io
+    import zipfile
+
+    from app.v1 import admin_router
+
+    resp = await admin_router.download_vk_extension_xpi(admin={"sub": "1", "role": "admin"})
+    assert resp.media_type == "application/x-xpinstall"
+    assert 'filename="kwhale-vk-sync-firefox.xpi"' in resp.headers.get("content-disposition", "")
+    zf = zipfile.ZipFile(io.BytesIO(resp.body))
+    names = set(zf.namelist())
+    assert {"manifest.json", "popup.js", "popup.html", "icon48.png", "icon128.png"} <= names
+    assert not any(n.startswith("kwhale-vk-sync/") for n in names)
+    popup_js = zf.read("popup.js").decode("utf-8")
+    assert "hasBrowserApi" in popup_js
+    assert "requestOriginPermissionNow" in popup_js
 
 
 @pytest.mark.asyncio

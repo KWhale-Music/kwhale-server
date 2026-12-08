@@ -1,4 +1,5 @@
-const ext = globalThis.browser ?? globalThis.chrome;
+const hasBrowserApi = typeof globalThis.browser !== "undefined";
+const ext = hasBrowserApi ? globalThis.browser : globalThis.chrome;
 
 const el = (id) => document.getElementById(id);
 const pills = {
@@ -21,13 +22,25 @@ function setStatus(text, cls = "") {
   node.className = "status" + (cls ? " " + cls : "");
 }
 
-function cookiesGetAll(details) {
+function callExt(ns, method, ...args) {
+  const fn = ns?.[method];
+  if (typeof fn !== "function") {
+    return Promise.reject(new Error(`WebExtension API ${method} недоступен`));
+  }
+  if (hasBrowserApi) {
+    // Firefox browser.* uses native Promises and rejects extra callback arguments.
+    try {
+      return Promise.resolve(fn.apply(ns, args));
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
   return new Promise((resolve, reject) => {
     try {
-      const maybe = ext.cookies.getAll(details, (res) => {
-        const err = ext.runtime?.lastError;
+      const maybe = fn.call(ns, ...args, (res) => {
+        const err = ext?.runtime?.lastError;
         if (err) reject(new Error(err.message));
-        else resolve(res || []);
+        else resolve(res);
       });
       if (maybe && typeof maybe.then === "function") {
         maybe.then(resolve, reject);
@@ -38,42 +51,25 @@ function cookiesGetAll(details) {
   });
 }
 
+async function cookiesGetAll(details) {
+  return (await callExt(ext?.cookies, "getAll", details)) || [];
+}
+
 function storageGet(keys) {
-  return new Promise((resolve) => {
-    try {
-      const maybe = ext.storage.local.get(keys, (res) => resolve(res || {}));
-      if (maybe && typeof maybe.then === "function") {
-        maybe.then((res) => resolve(res || {}), () => resolve({}));
-      }
-    } catch {
-      resolve({});
-    }
-  });
+  return callExt(ext?.storage?.local, "get", keys).then((res) => res || {}, () => ({}));
 }
 
 function storageSet(obj) {
-  try {
-    const maybe = ext.storage.local.set(obj, () => {});
-    if (maybe && typeof maybe.then === "function") maybe.catch(() => {});
-  } catch {}
+  callExt(ext?.storage?.local, "set", obj).catch(() => {});
 }
 
-async function ensureHostPermission(origin) {
-  if (!ext.permissions?.request) return true;
-  const pattern = `${origin}/*`;
-  try {
-    const has = await new Promise((resolve) => {
-      const m = ext.permissions.contains({ origins: [pattern] }, (ok) => resolve(!!ok));
-      if (m && typeof m.then === "function") m.then(resolve, () => resolve(false));
-    });
-    if (has) return true;
-    return await new Promise((resolve) => {
-      const m = ext.permissions.request({ origins: [pattern] }, (ok) => resolve(!!ok));
-      if (m && typeof m.then === "function") m.then(resolve, () => resolve(false));
-    });
-  } catch {
-    return true;
-  }
+function requestOriginPermissionNow(origin) {
+  if (!ext?.permissions?.request) return Promise.resolve(true);
+  // Keep synchronous call before any await so Firefox/Chrome preserve the user gesture.
+  return callExt(ext.permissions, "request", { origins: [`${origin}/*`] }).then(
+    (ok) => !!ok,
+    () => false
+  );
 }
 
 async function fetchWebToken(loginHost = "https://login.vk.ru") {
@@ -234,12 +230,18 @@ async function pushToKwhale() {
     return setStatus("Некорректный URL сервера.", "err");
   }
 
+  // Must fire synchronously before any await so Firefox/Chrome keep the click gesture.
+  const permPromise =
+    origin === "https://test.dueattendant149.org" && !hasBrowserApi
+      ? Promise.resolve(true)
+      : requestOriginPermissionNow(origin);
+
   storageSet({ serverUrl: origin, username: email });
   el("btn-push").disabled = true;
   setStatus("Авторизация в KWhale…");
 
   try {
-    const granted = await ensureHostPermission(origin);
+    const granted = await permPromise;
     if (!granted) {
       setStatus("Браузер не выдал разрешение на доступ к " + origin, "err");
       return;
@@ -291,7 +293,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   el("server-url").value = saved.serverUrl || "https://test.dueattendant149.org";
   el("username").value = saved.username || "";
 
-  el("btn-scan").addEventListener("click", collectVkBundle);
+  el("btn-scan").addEventListener("click", () => {
+    collectVkBundle().catch((e) => setStatus(e.message || String(e), "err"));
+  });
   el("btn-copy").addEventListener("click", () => {
     copyJson().catch((e) => setStatus(e.message || String(e), "err"));
   });

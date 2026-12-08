@@ -129,21 +129,32 @@ async def list_sources(admin: dict = Depends(require_admin)) -> dict[str, Any]:
 _VK_EXT_DIR = Path(__file__).resolve().parent.parent / "static" / "vk-helper-ext"
 
 
-@router.get("/sources/vk/extension.zip")
-async def download_vk_extension(admin: dict = Depends(require_admin)) -> Response:
-    """Package the unpacked MV3 VK cookie/token helper extension as a zip."""
+def _vk_extension_response(prefix: str, media_type: str, filename: str) -> Response:
+    """Package the VK cookie/token helper extension as ZIP or Firefox XPI."""
     if not _VK_EXT_DIR.is_dir():
         raise ProblemError(404, "not_found", "VK helper extension files not found")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for path in sorted(_VK_EXT_DIR.iterdir()):
             if path.is_file():
-                zf.write(path, arcname=f"kwhale-vk-sync/{path.name}")
+                zf.write(path, arcname=f"{prefix}{path.name}")
     return Response(
         content=buf.getvalue(),
-        media_type="application/zip",
-        headers={"Content-Disposition": 'attachment; filename="kwhale-vk-sync.zip"'},
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@router.get("/sources/vk/extension.zip")
+async def download_vk_extension(admin: dict = Depends(require_admin)) -> Response:
+    """Package the unpacked MV3 VK cookie/token helper extension as a zip."""
+    return _vk_extension_response("kwhale-vk-sync/", "application/zip", "kwhale-vk-sync.zip")
+
+
+@router.get("/sources/vk/extension.xpi")
+async def download_vk_extension_xpi(admin: dict = Depends(require_admin)) -> Response:
+    """Package the Firefox-compatible root-level XPI for KWhale VK Sync."""
+    return _vk_extension_response("", "application/x-xpinstall", "kwhale-vk-sync-firefox.xpi")
 
 
 @router.post("/sources/{name}/connect")
