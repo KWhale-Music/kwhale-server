@@ -129,6 +129,24 @@ def _result_cache_put(key: tuple[str, int], payload: dict[str, Any]) -> None:
     _RESULT_CACHE[key] = (time.monotonic() + RESULT_CACHE_TTL_SEC, payload)
 
 
+def _is_playable_search_hit(meta: TrackMeta) -> bool:
+    """Reject search hits whose upstream metadata only exposes DRM-encrypted streams."""
+    if not meta.connector.startswith("soundcloud"):
+        return True
+    raw = meta.raw
+    if not isinstance(raw, dict):
+        return True
+    trans = (raw.get("media") or {}).get("transcodings")
+    if not isinstance(trans, list) or not trans:
+        return True
+    return any(
+        isinstance(tr, dict)
+        and (tr.get("format") or {}).get("protocol") in ("hls", "progressive")
+        and bool(tr.get("url"))
+        for tr in trans
+    )
+
+
 async def _connector_search(name: str, connector, query: str, limit: int) -> list[TrackMeta]:
     """Search one connector through the TTL cache (metas serialised as dicts)."""
     import asyncio
@@ -148,6 +166,8 @@ async def _connector_search(name: str, connector, query: str, limit: int) -> lis
     except Exception as exc:
         log.warning("connector %s tracks search failed/timed out: %s", name, exc)
         return []
+
+    metas = [m for m in metas if _is_playable_search_hit(m)]
 
     serialisable = [
         {
@@ -1032,7 +1052,11 @@ async def search_catalog_track_ids(query: str, limit: int = 25) -> list[int]:
         """
         SELECT t.id
         FROM tracks t
-        WHERE t.title ILIKE :q OR t.artists_text ILIKE :q
+        WHERE (t.title ILIKE :q OR t.artists_text ILIKE :q)
+          AND EXISTS (
+              SELECT 1 FROM track_sources s
+              WHERE s.track_id = t.id AND s.available
+          )
         ORDER BY t.id DESC
         LIMIT :l
         """,

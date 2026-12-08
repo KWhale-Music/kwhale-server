@@ -360,3 +360,49 @@ async def test_stream_compat_cache_isolation_and_fmp4_flac_detection(tmp_path):
     aac = tmp_path / "aac.m4a"
     aac.write_bytes(b"\x00\x00\x00\x18ftypM4A ...mp4a")
     assert stream_service._is_flac_in_mp4(aac) is False
+
+
+@pytest.mark.asyncio
+async def test_soundcloud_drm_filter_and_catalog_search_excludes_dead_tracks(monkeypatch):
+    from app.connectors.base import TrackMeta
+
+    drm_only = TrackMeta(
+        connector="soundcloud",
+        external_id="1133941132",
+        title="Я банан!",
+        artists=["PERFAM"],
+        raw={
+            "media": {
+                "transcodings": [
+                    {"format": {"protocol": "cbc-encrypted-hls"}, "url": "https://api-v2/1"},
+                    {"format": {"protocol": "ctr-encrypted-hls"}, "url": "https://api-v2/2"},
+                ]
+            }
+        },
+    )
+    playable = TrackMeta(
+        connector="soundcloud",
+        external_id="529934253",
+        title="Я Банан",
+        artists=["DJ Zina"],
+        raw={
+            "media": {
+                "transcodings": [
+                    {"format": {"protocol": "cbc-encrypted-hls"}, "url": "https://api-v2/1"},
+                    {"format": {"protocol": "hls"}, "url": "https://api-v2/2"},
+                ]
+            }
+        },
+    )
+    assert search_service._is_playable_search_hit(drm_only) is False
+    assert search_service._is_playable_search_hit(playable) is True
+
+    seen_sql: list[str] = []
+
+    async def fake_fetch_all(sql, params=None):
+        seen_sql.append(" ".join(sql.split()))
+        return []
+
+    monkeypatch.setattr(db, "fetch_all", fake_fetch_all)
+    await search_service.search_catalog_track_ids("я банан", limit=10)
+    assert any("EXISTS ( SELECT 1 FROM track_sources s WHERE s.track_id = t.id AND s.available )" in s for s in seen_sql)
