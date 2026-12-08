@@ -140,7 +140,11 @@
 
   <div class="card">
     <label>Адрес сервера KWhale
-      <input id="server-url" type="url" placeholder="https://test.dueattendant149.org">
+      <input id="server-url" type="url" list="server-presets" placeholder="https://test.dueattendant149.org">
+      <datalist id="server-presets">
+        <option value="https://test.dueattendant149.org"></option>
+        <option value="https://music.dueattendant149.org"></option>
+      </datalist>
     </label>
     <label>Email администратора KWhale
       <input id="username" type="email" placeholder="admin@example.com" autocomplete="username">

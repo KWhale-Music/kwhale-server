@@ -32,6 +32,7 @@ from ..services.source_accounts import SOURCE_SPECS
 log = logging.getLogger("kwhale.admin")
 
 router = APIRouter(prefix="/admin/api", tags=["admin"])
+ext_router = APIRouter(prefix="/ext", tags=["ext"])
 
 
 class ConnectRequest(BaseModel):
@@ -157,6 +158,7 @@ async def download_vk_extension_xpi(admin: dict = Depends(require_admin)) -> Res
     return _vk_extension_response("", "application/x-xpinstall", "kwhale-vk-sync-firefox.xpi")
 
 
+@ext_router.post("/sources/{name}/connect")
 @router.post("/sources/{name}/connect")
 async def connect_source(
     name: str, body: ConnectRequest, admin: dict = Depends(require_admin)

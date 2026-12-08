@@ -63,6 +63,37 @@ function storageSet(obj) {
   callExt(ext?.storage?.local, "set", obj).catch(() => {});
 }
 
+const PREGRANTED_ORIGINS = new Set([
+  "https://test.dueattendant149.org",
+  "https://music.dueattendant149.org",
+]);
+
+function withTimeout(promise, ms, msg) {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(msg)), ms);
+    }),
+  ]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
+async function fetchWithTimeout(url, options = {}, ms = 20000) {
+  if (typeof AbortController === "undefined") return fetch(url, options);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    return await fetch(url, { ...options, signal: ctrl.signal });
+  } catch (e) {
+    if (e?.name === "AbortError") throw new Error(`Таймаут запроса (${Math.round(ms / 1000)}с): ${url}`);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function requestOriginPermissionNow(origin) {
   if (!ext?.permissions?.request) return Promise.resolve(true);
   // Keep synchronous call before any await so Firefox/Chrome preserve the user gesture.
@@ -119,6 +150,8 @@ async function inPageGetWebToken() {
   const host = String(location?.hostname || "").toLowerCase();
   const loginOrigin =
     host === "vk.com" || host.endsWith(".vk.com") ? "https://login.vk.com" : "https://login.vk.ru";
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 10000) : null;
   try {
     const body = new URLSearchParams({ version: "1", app_id: "6287487", access_token: "" });
     const resp = await fetch(`${loginOrigin}/?act=web_token`, {
@@ -129,6 +162,7 @@ async function inPageGetWebToken() {
         "X-Requested-With": "XMLHttpRequest",
       },
       body,
+      ...(ctrl ? { signal: ctrl.signal } : {}),
     });
     if (!resp.ok) return { error: `HTTP ${resp.status}` };
     const data = await resp.json();
@@ -142,7 +176,9 @@ async function inPageGetWebToken() {
       via: "tab-fetch",
     };
   } catch (e) {
-    return { error: e?.message || String(e) };
+    return { error: e?.name === "AbortError" ? "таймаут web_token" : e?.message || String(e) };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
 }
 
@@ -323,11 +359,14 @@ async function pushToKwhale() {
     return setStatus("Некорректный URL сервера.", "err");
   }
 
-  // Must fire synchronously before any await so Firefox/Chrome keep the click gesture.
-  const permPromise =
-    origin === "https://test.dueattendant149.org" && !hasBrowserApi
-      ? Promise.resolve(true)
-      : requestOriginPermissionNow(origin);
+  // Never call permissions.request for pre-granted origins (prevents Firefox popup focus stall).
+  const permPromise = PREGRANTED_ORIGINS.has(origin)
+    ? Promise.resolve(true)
+    : withTimeout(
+        requestOriginPermissionNow(origin),
+        15000,
+        `Таймаут запроса прав браузера для ${origin}`
+      );
 
   storageSet({ serverUrl: origin, username: email });
   el("btn-push").disabled = true;
@@ -340,11 +379,15 @@ async function pushToKwhale() {
       return;
     }
 
-    const loginRes = await fetch(`${origin}/v1/auth/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, password }),
-    });
+    const loginRes = await fetchWithTimeout(
+      `${origin}/v1/auth/login`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      },
+      20000
+    );
     const loginJson = await loginRes.json().catch(() => ({}));
     if (!loginRes.ok || !loginJson.accessToken) {
       throw new Error(loginJson.detail || `Ошибка входа HTTP ${loginRes.status}`);
@@ -354,14 +397,18 @@ async function pushToKwhale() {
     const fields = { cookies: JSON.stringify(currentBundle) };
     if (currentBundle.token) fields.token = currentBundle.token;
 
-    const connRes = await fetch(`${origin}/admin/api/sources/vk/connect`, {
+    const connOpts = {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${loginJson.accessToken}`,
       },
       body: JSON.stringify({ fields }),
-    });
+    };
+    let connRes = await fetchWithTimeout(`${origin}/ext/sources/vk/connect`, connOpts, 30000);
+    if (connRes.status === 404) {
+      connRes = await fetchWithTimeout(`${origin}/admin/api/sources/vk/connect`, connOpts, 30000);
+    }
     const connJson = await connRes.json().catch(() => ({}));
     if (!connRes.ok || !connJson.ok) {
       throw new Error(connJson.detail || `Ошибка connect HTTP ${connRes.status}`);

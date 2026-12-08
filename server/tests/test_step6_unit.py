@@ -292,9 +292,24 @@ async def test_vk_extension_zip_download():
     assert {"cookies", "storage", "scripting"} <= set(manifest["permissions"])
     assert "https://*.vk.ru/*" in manifest["host_permissions"]
     assert "https://test.dueattendant149.org/*" in manifest["host_permissions"]
+    assert "https://music.dueattendant149.org/*" in manifest["host_permissions"]
     gecko = manifest["browser_specific_settings"]["gecko"]
     assert gecko["strict_min_version"] == "128.0"
     assert gecko["data_collection_permissions"] == {"required": ["none"]}
+
+
+@pytest.mark.asyncio
+async def test_ext_connect_route_registered_and_requires_admin():
+    from app.main import app
+    from app.v1 import admin_router
+
+    paths = app.openapi()["paths"]
+    assert "/ext/sources/{name}/connect" in paths
+    assert "post" in paths["/ext/sources/{name}/connect"]
+    ext_routes = [r for r in admin_router.ext_router.routes if getattr(r, "path", "") == "/ext/sources/{name}/connect"]
+    assert ext_routes
+    assert "POST" in ext_routes[0].methods
+    assert any("require_admin" in repr(d.call) for d in ext_routes[0].dependant.dependencies)
 
 
 @pytest.mark.asyncio

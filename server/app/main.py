@@ -29,6 +29,7 @@ from .services.entity_upsert import ensure_favorite_entities
 from .services.library import migrate_flat_files
 from .services.rec.scoring import seed_profiles
 from .v1 import api_v1
+from .v1.admin_router import ext_router as admin_ext_router
 from .v1.admin_router import router as admin_api_router
 from .v1.admin_ui import router as admin_ui_router
 
@@ -107,6 +108,7 @@ app.add_middleware(
 
 app.include_router(api_v1, prefix="/v1")
 app.include_router(admin_api_router)
+app.include_router(admin_ext_router)
 app.include_router(admin_ui_router)
 app.include_router(public_embed_router)
 app.include_router(public_share_router)
