@@ -25,10 +25,12 @@ from .normalize import (
     album_title_key,
     artist_identity_keys,
     artist_name_quality_rank,
+    canonical_artist_match_key,
     compact_artist_key,
     extract_featured_artists,
     flatten_artist_names,
     safe_translit_artist_keys,
+    sanitize_cover_url,
 )
 
 log = logging.getLogger("kwhale.merge")
@@ -43,11 +45,19 @@ def _key(title: str | None, artists: list[str] | None) -> tuple[str, tuple[str, 
     clean_title, feats = extract_featured_artists(title or "")
     flat = flatten_artist_names([*(artists or []), *feats], loose=True)
     normalized = {
-        compact_artist_key(a) or normalize_artist(a)
+        k
         for a in flat
-        if (compact_artist_key(a) or normalize_artist(a))
+        if (k := canonical_artist_match_key(a))
     }
     return (normalize_title(clean_title), tuple(sorted(normalized)))
+
+
+def _artists_quality_score(artists: list[str] | None) -> tuple[int, int, int]:
+    cleaned = [a for a in (artists or []) if a and a.strip()]
+    if not cleaned:
+        return (0, 0, 0)
+    ranks = [artist_name_quality_rank(a) for a in cleaned]
+    return (sum(r[0] for r in ranks), sum(r[1] for r in ranks), sum(r[2] for r in ranks))
 
 
 def _clusters(members: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -114,6 +124,13 @@ async def _repoint(table: str, canon: int, dupe: int) -> None:
             {"d": dupe, "c": canon},
         )
         await db.execute(f"UPDATE {table} SET track_id = :c WHERE track_id = :d", {"c": canon, "d": dupe})
+    elif table == "track_artists":
+        await db.execute(
+            "DELETE FROM track_artists WHERE track_id = :d AND artist_id IN "
+            "(SELECT artist_id FROM track_artists WHERE track_id = :c)",
+            {"d": dupe, "c": canon},
+        )
+        await db.execute("UPDATE track_artists SET track_id = :c WHERE track_id = :d", {"c": canon, "d": dupe})
     elif table == "index_jobs":
         await db.execute(
             "DELETE FROM index_jobs WHERE track_id = :d AND (kind, model_version) IN "
@@ -126,7 +143,7 @@ async def _repoint(table: str, canon: int, dupe: int) -> None:
 
 
 async def merge_duplicates(dry_run: bool = False) -> dict[str, Any]:
-    rows = await db.fetch_all("SELECT id, title, artists, duration_sec FROM tracks")
+    rows = await db.fetch_all("SELECT id, title, artists, album, cover_url, duration_sec FROM tracks")
     groups: dict[tuple[str, tuple[str, ...]], list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
         key = _key(r.get("title"), r.get("artists"))
@@ -144,17 +161,55 @@ async def merge_duplicates(dry_run: bool = False) -> dict[str, Any]:
             # canonical: most sources, then lowest id (stable)
             counts = {r["id"]: await _source_count(r["id"]) for r in cluster}
             scored = sorted(cluster, key=lambda r: (-counts[r["id"]], r["id"]))
-            canon = scored[0]["id"]
+            canon_row = scored[0]
+            canon = canon_row["id"]
             dupes = [r["id"] for r in cluster if r["id"] != canon]
             clusters_merged += 1
             if dry_run:
                 merged += len(dupes)
                 continue
+            best_artists = max(
+                (r.get("artists") or [] for r in cluster),
+                key=_artists_quality_score,
+                default=canon_row.get("artists") or [],
+            )
+            best_album = canon_row.get("album") or next(
+                (r.get("album") for r in scored if (r.get("album") or "").strip()), ""
+            )
+            best_cover = sanitize_cover_url(canon_row.get("cover_url")) or next(
+                (
+                    cu
+                    for r in scored
+                    if (cu := sanitize_cover_url(r.get("cover_url")))
+                ),
+                None,
+            )
+            best_ih = identity_hash(canon_row.get("title"), best_artists)
+            if (
+                best_artists != (canon_row.get("artists") or [])
+                or best_album != (canon_row.get("album") or "")
+                or best_cover != canon_row.get("cover_url")
+            ):
+                await db.execute(
+                    """
+                    UPDATE tracks
+                    SET artists = :a, album = :al, cover_url = :c, identity_hash = :ih
+                    WHERE id = :i
+                    """,
+                    {
+                        "a": best_artists,
+                        "al": best_album,
+                        "c": best_cover,
+                        "ih": best_ih,
+                        "i": canon,
+                    },
+                )
             for dupe in dupes:
                 for table in (
                     "favorites",
                     "dislikes",
                     "playlist_tracks",
+                    "track_artists",
                     "track_sources",
                     "track_source_metadata",
                     "events",

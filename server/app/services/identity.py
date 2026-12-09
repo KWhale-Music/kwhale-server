@@ -19,7 +19,7 @@ from .dedup import duration_close as _dedup_duration_close
 from .dedup import normalize_title_or_raw
 from .normalize import (
     artists_compatible,
-    compact_artist_key,
+    canonical_artist_match_key,
     extract_featured_artists,
     flatten_artist_names,
     split_uploader_title,
@@ -48,13 +48,13 @@ def _clean_title_and_participants(
 
 def primary_artist_key(artists: list[str] | None) -> str:
     flat = flatten_artist_names(artists)
-    return compact_artist_key(flat[0]) if flat else ""
+    return canonical_artist_match_key(flat[0]) if flat else ""
 
 
 def identity_hash(title: str | None, artists: list[str] | None) -> str:
     """Stable hash of (clean title, primary artist). Both sides normalized."""
     title_key, participants = _clean_title_and_participants(title, artists)
-    artist_key = compact_artist_key(participants[0]) if participants else ""
+    artist_key = canonical_artist_match_key(participants[0]) if participants else ""
     raw = f"{title_key}|{artist_key}".encode()
     return hashlib.sha1(raw).hexdigest()[:32]
 

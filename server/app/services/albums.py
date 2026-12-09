@@ -275,8 +275,12 @@ async def _merge_local_and_online_ids(
         {f"t{i}": tid for i, tid in enumerate(combined)},
     )
     by_id = {int(r["id"]): r for r in rows}
-    # Prefer local/favorite row inside each collapsed recording cluster while preserving album track order.
-    ordered_rows = [by_id[tid] for tid in combined if tid in by_id]
+    # Sort local/favorite tracks BEFORE collapse_track_rows so local Cyrillic tracks
+    # win over online Latin duplicates inside each collapsed cluster, then sort by track_number.
+    ordered_rows = sorted(
+        (by_id[tid] for tid in combined if tid in by_id),
+        key=lambda r: (not r["local"], not r["fav"]),
+    )
     collapsed = collapse_track_rows(ordered_rows)
     collapsed.sort(
         key=lambda r: (

@@ -406,3 +406,158 @@ async def test_soundcloud_drm_filter_and_catalog_search_excludes_dead_tracks(mon
     monkeypatch.setattr(db, "fetch_all", fake_fetch_all)
     await search_service.search_catalog_track_ids("я банан", limit=10)
     assert any("EXISTS ( SELECT 1 FROM track_sources s WHERE s.track_id = t.id AND s.available )" in s for s in seen_sql)
+
+
+@pytest.mark.asyncio
+async def test_cover_sanitization_and_image_502_not_masked_as_200(monkeypatch):
+    import io
+
+    from PIL import Image
+
+    from app.errors import ProblemError
+    from app.v1 import images
+
+    nested = (
+        "https://cdns-images.dzcdn.net/images/cover/"
+        "https://cdns-images.dzcdn.net/images/cover/"
+        "b49dd5313b6ecf57b31ecfbdc4b77c9e/500x500-000000-80-0-0.jpg"
+        "/1000x1000-000000-80-0-0.jpg"
+    )
+    cleaned = "https://cdns-images.dzcdn.net/images/cover/b49dd5313b6ecf57b31ecfbdc4b77c9e/500x500-000000-80-0-0.jpg"
+    assert images.sanitize_cover_url(nested) == cleaned
+    assert images.image_id_for_url(nested) == images.image_id_for_url(cleaned)
+    assert images.sanitize_cover_url("https://cdns-images.dzcdn.net/images/cover/None/1000x1000-000000-80-0-0.jpg") is None
+
+    # /v1/images/placeholder serves a crisp scaled vector emblem (not 6px bitmap text)
+    ph = await images.get_image("placeholder", size="md")
+    assert ph.status_code == 200
+    assert ph.media_type == "image/png"
+    with Image.open(io.BytesIO(ph.body)) as im:
+        assert im.size == (600, 600)
+        bright_blue = sum(1 for r, g, b in im.getdata() if b > 180 and r >= 100)
+        assert bright_blue > 3000
+
+    # Real broken upstream cover must propagate 502 instead of masking as 200 grey square
+    async def fail_load(_image_id: str):
+        raise ProblemError(502, "upstream_error", "image fetch failed: 404")
+
+    monkeypatch.setattr(images, "_load", fail_load)
+    with pytest.raises(ProblemError) as exc_info:
+        await images.get_image("dead_hash_not_placeholder", size="md")
+    assert exc_info.value.status == 502
+
+
+@pytest.mark.asyncio
+async def test_cross_script_strykalo_localization_and_local_first_album_collapse(monkeypatch):
+    from app.connectors.base import ArtistMeta, TrackMeta
+    from app.services import albums, entity_upsert, merge
+    from app.services.identity import identity_hash
+    from app.services.normalize import strict_artist_keys
+
+    # 1. Cross-script identity_hash and merge._key match Latin <-> Cyrillic safely
+    assert identity_hash("Ускользает", ["Валентин Стрыкало"]) == identity_hash(
+        "Ускользает", ["Valentin Strykalo"]
+    )
+    assert merge._key("Ускользает", ["Валентин Стрыкало"]) == merge._key(
+        "Ускользает", ["Valentin Strykalo"]
+    )
+    assert not (set(strict_artist_keys("Infinity")) & set(strict_artist_keys("Инфинити")))
+
+    # 2. _canonical_meta / _canonical_album_meta upgrade top-priority Latin to sibling Cyrillic
+    async def fake_order():
+        return ["icm", "deezer", "yandex"]
+
+    monkeypatch.setattr("app.v1.priority.metadata_order", fake_order)
+    icm_t = TrackMeta(
+        connector="icm",
+        external_id="1",
+        title="Ускользает",
+        artists=["Valentin Strykalo"],
+        album="Razvlechenie",
+        duration_sec=210,
+        cover_url="https://cdns-images.dzcdn.net/images/cover/None/1000x1000-000000-80-0-0.jpg",
+    )
+    dz_t = TrackMeta(
+        connector="deezer",
+        external_id="2",
+        title="Ускользает",
+        artists=["Валентин Стрыкало"],
+        album="Развлечение",
+        duration_sec=210,
+        cover_url="https://cdns-images.dzcdn.net/images/cover/https://cdns-images.dzcdn.net/images/cover/abc/500x500-000000-80-0-0.jpg/1000x1000-000000-80-0-0.jpg",
+    )
+    canon = await search_service._canonical_meta([icm_t, dz_t])
+    assert canon is not None
+    assert canon.artists == ["Валентин Стрыкало"]
+    assert canon.album == "Развлечение"
+    assert canon.cover_url == "https://cdns-images.dzcdn.net/images/cover/abc/500x500-000000-80-0-0.jpg"
+
+    alb_canon = search_service._canonical_album_meta(
+        AlbumMeta(connector="icm", external_id="a1", title="Razvlechenie", artist_name="Valentin Strykalo"),
+        [
+            AlbumMeta(connector="icm", external_id="a1", title="Razvlechenie", artist_name="Valentin Strykalo"),
+            AlbumMeta(connector="yandex", external_id="a2", title="Развлечение", artist_name="Валентин Стрыкало", cover_url="https://avatars.yandex.net/ok/1000x1000"),
+        ],
+    )
+    assert alb_canon.title == "Развлечение"
+    assert alb_canon.artist_name == "Валентин Стрыкало"
+    assert alb_canon.cover_url == "https://avatars.yandex.net/ok/1000x1000"
+
+    art_canon = search_service._canonical_artist_meta(
+        ArtistMeta(connector="icm", external_id="ar1", name="Valentin Strykalo"),
+        [
+            ArtistMeta(connector="icm", external_id="ar1", name="Valentin Strykalo"),
+            ArtistMeta(connector="yandex", external_id="ar2", name="Валентин Стрыкало"),
+        ],
+    )
+    assert art_canon.name == "Валентин Стрыкало"
+
+    # 3. canonicalize_artist_names rewrites "Valentin Strykalo" -> DB "Валентин Стрыкало", leaves "Infinity" alone
+    dto._idx_cache.clear()
+    dto._idx_cache["artists"] = (
+        time.monotonic(),
+        dto._build_artist_index(
+            [
+                {"id": 2274, "name": "Валентин Стрыкало"},
+                {"id": 9001, "name": "Инфинити"},
+            ]
+        ),
+    )
+
+    async def fake_fetch_all_artists(sql, params=None):
+        if "FROM artists" in sql:
+            return [
+                {"id": 2274, "name": "Валентин Стрыкало"},
+                {"id": 9001, "name": "Инфинити"},
+            ]
+        return []
+
+    monkeypatch.setattr(db, "fetch_all", fake_fetch_all_artists)
+    assert await entity_upsert.canonicalize_artist_names(["Valentin Strykalo", "Infinity"]) == [
+        "Валентин Стрыкало",
+        "Infinity",
+    ]
+    dto._idx_cache.clear()
+
+    # 4. Album track collapse picks local Cyrillic track over online Latin duplicate while sorting by track_number
+    async def fake_local_ids(_title, _artist):
+        return [101, 102]
+
+    async def fake_tracks_for_album(sql, params=None):
+        return [
+            {"id": 201, "title": "Ускользает", "artists": ["Valentin Strykalo"], "track_number": 1, "duration_sec": 210, "local": False, "fav": False},
+            {"id": 202, "title": "Отель «Космос»", "artists": ["Valentin Strykalo"], "track_number": 2, "duration_sec": 195, "local": False, "fav": False},
+            {"id": 102, "title": "Отель «Космос»", "artists": ["Валентин Стрыкало"], "track_number": 2, "duration_sec": 195, "local": True, "fav": True},
+            {"id": 101, "title": "Ускользает", "artists": ["Валентин Стрыкало"], "track_number": 1, "duration_sec": 210, "local": True, "fav": True},
+        ]
+
+    async def fake_exec(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(albums, "_local_track_ids", fake_local_ids)
+    monkeypatch.setattr(db, "fetch_all", fake_tracks_for_album)
+    monkeypatch.setattr(db, "execute", fake_exec)
+    merged_ids = await albums._merge_local_and_online_ids(
+        1848, "Развлечение", "Валентин Стрыкало", [201, 202], expected_track_count=2
+    )
+    assert merged_ids == [101, 102]

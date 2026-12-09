@@ -21,11 +21,13 @@ from .. import db
 from .dedup import normalize_artist, normalize_title_or_raw
 from .normalize import (
     album_title_key,
+    artist_name_quality_rank,
     can_split_comma_collab,
     compact_artist_key,
     is_unambiguous_collab,
     safe_translit_artist_keys,
     split_artists_strict,
+    strict_artist_keys,
 )
 
 # Long-lived in-process index TTL + non-blocking targeted SQL on cold cache:
@@ -46,13 +48,13 @@ def _idx_lock(name: str) -> asyncio.Lock:
     return lock
 
 
+def _strict_artist_lookup_keys(name: str) -> list[str]:
+    return strict_artist_keys(name)
+
+
 def _artist_lookup_keys(name: str) -> list[str]:
-    keys: list[str] = []
-    for k in (
-        normalize_artist(name),
-        compact_artist_key(name),
-        *sorted(safe_translit_artist_keys(name)),
-    ):
+    keys: list[str] = strict_artist_keys(name)
+    for k in sorted(safe_translit_artist_keys(name)):
         if k and k not in keys:
             keys.append(k)
     return keys
@@ -104,9 +106,10 @@ async def build_track_dtos(
         params,
     )
     rows_by_id = {r["id"]: r for r in rows}
-    if _idx_cache_fresh("artists") and _idx_cache_fresh("albums"):
-        artist_index = _idx_cache["artists"][1]
-        album_index = _idx_cache["albums"][1]
+    artist_index = _get_warm_index("artists")
+    album_index_warm = _get_warm_index("albums")
+    if artist_index is not None and album_index_warm is not None:
+        album_index = album_index_warm
     else:
         artist_index, album_index = await _batch_entity_indexes(list(rows_by_id.values()))
     favorite_ids = await _cluster_flags(track_ids, rows_by_id, user_id, "favorites")
@@ -156,9 +159,38 @@ async def track_dto(track_id: int, user_id: int | None = None) -> dict[str, Any]
     return dtos[0] if dtos else None
 
 
+_idx_refresh_tasks: dict[str, asyncio.Task[Any]] = {}
+
+
 def _idx_cache_fresh(name: str) -> bool:
     cached = _idx_cache.get(name)
     return cached is not None and (time.monotonic() - cached[0]) < _IDX_TTL
+
+
+def _get_warm_index(name: str) -> dict[Any, int] | None:
+    """Return cached entity index even if past soft TTL, refreshing in background."""
+    cached = _idx_cache.get(name)
+    if cached is None:
+        return None
+    if (time.monotonic() - cached[0]) >= _IDX_TTL and name not in _idx_refresh_tasks:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            async def _refresh() -> None:
+                try:
+                    builder = _artist_id_index if name == "artists" else _album_id_index
+                    await builder(force=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 — keep serving existing warm cache
+                    pass
+                finally:
+                    _idx_refresh_tasks.pop(name, None)
+
+            _idx_refresh_tasks[name] = loop.create_task(_refresh())
+    return cached[1]
 
 
 async def _batch_entity_indexes(
@@ -178,8 +210,9 @@ async def _batch_entity_indexes(
                     names.append(part)
 
     artist_index: dict[str, int] = {}
-    if _idx_cache_fresh("artists"):
-        artist_index = dict(_idx_cache["artists"][1])
+    warm_artists = _get_warm_index("artists")
+    if warm_artists is not None:
+        artist_index = dict(warm_artists)
     elif names:
         tids = [int(r["id"]) for r in rows if r.get("id") is not None]
         artist_rows: list[dict[str, Any]] = []
@@ -210,8 +243,8 @@ async def _batch_entity_indexes(
         artist_index = _build_artist_index(artist_rows)
 
     album_index: dict[tuple[str, str], int] = {}
-    if _idx_cache_fresh("albums"):
-        album_index = _idx_cache["albums"][1]
+    if _get_warm_index("albums") is not None:
+        album_index = _get_warm_index("albums") or {}
     else:
         matched_aids = sorted(set(artist_index.values()))
         if matched_aids:
@@ -228,12 +261,12 @@ async def _batch_entity_indexes(
     return artist_index, album_index
 
 
-async def _artist_id_index() -> dict[str, int]:
-    """normalized artist name -> artist id (first wins on duplicates)."""
-    if _idx_cache_fresh("artists"):
+async def _artist_id_index(*, force: bool = False) -> dict[str, int]:
+    """normalized artist name -> artist id (best display name wins on duplicates)."""
+    if not force and _idx_cache_fresh("artists"):
         return _idx_cache["artists"][1]
     async with _idx_lock("artists"):
-        if _idx_cache_fresh("artists"):
+        if not force and _idx_cache_fresh("artists"):
             return _idx_cache["artists"][1]
         rows = await db.fetch_all("SELECT id, name FROM artists LIMIT 100000")
         index = await asyncio.to_thread(_build_artist_index, rows)
@@ -243,8 +276,15 @@ async def _artist_id_index() -> dict[str, int]:
 
 def _build_artist_index(rows: list[dict[str, Any]]) -> dict[str, int]:
     """CPU part of the index build: normalize 56k names off the event loop."""
+    ordered = sorted(
+        rows,
+        key=lambda r: (
+            *tuple(-x for x in artist_name_quality_rank(r.get("name") or "")),
+            int(r["id"]),
+        ),
+    )
     index: dict[str, int] = {}
-    for r in rows:
+    for r in ordered:
         for key in _artist_lookup_keys(r["name"] or ""):
             index.setdefault(key, r["id"])
     return index
@@ -344,12 +384,12 @@ async def _ensure_entity_rows(
             remember_album(title, artist_name, album_id)
 
 
-async def _album_id_index() -> dict[tuple[str, str], int]:
+async def _album_id_index(*, force: bool = False) -> dict[tuple[str, str], int]:
     """(normalized title, normalized artist name) -> album id."""
-    if _idx_cache_fresh("albums"):
+    if not force and _idx_cache_fresh("albums"):
         return _idx_cache["albums"][1]
     async with _idx_lock("albums"):
-        if _idx_cache_fresh("albums"):
+        if not force and _idx_cache_fresh("albums"):
             return _idx_cache["albums"][1]
         rows = await db.fetch_all(
             """

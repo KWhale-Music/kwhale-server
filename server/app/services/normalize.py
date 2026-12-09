@@ -12,6 +12,33 @@ import re
 import unicodedata
 
 _SPACES_RE = re.compile(r"\s+")
+_DZCDN_NESTED_RE = re.compile(
+    r"^https?://(?:cdns-images|e-cdns-images)\.dzcdn\.net/images/(?:cover|artist)/"
+    r"(https?://.+?)(?:/\d+x\d+(?:-\d+){2,}\.[a-z0-9]+)?$",
+    re.IGNORECASE,
+)
+_DZCDN_EMPTY_HASH_RE = re.compile(
+    r"^https?://(?:cdns-images|e-cdns-images)\.dzcdn\.net/images/(?:cover|artist)/"
+    r"(?:None|null|placeholder|undefined)?(?:/\d+x\d+[^/?#]*)?$",
+    re.IGNORECASE,
+)
+
+
+def sanitize_cover_url(url: str | None) -> str | None:
+    """Collapse malformed nested Deezer CDN URLs and reject empty/placeholder paths."""
+    if not url:
+        return None
+    cleaned = url.strip()
+    if not cleaned:
+        return None
+    for _ in range(3):
+        m = _DZCDN_NESTED_RE.match(cleaned)
+        if not m:
+            break
+        cleaned = m.group(1).strip()
+    if _DZCDN_EMPTY_HASH_RE.match(cleaned):
+        return None
+    return cleaned
 
 # "(feat. X)" / "[ft. X]" / "(featuring X)" / "(при уч. X)" / "(w/ X)"
 _FEAT_PAREN_RE = re.compile(
@@ -447,6 +474,36 @@ def safe_translit_artist_keys(text: str) -> set[str]:
     return keys
 
 
+def strict_translit_artist_keys(text: str) -> set[str]:
+    """Only deterministic Cyrillic->Latin `tr:` keys from `safe_translit_artist_keys`."""
+    return {k for k in safe_translit_artist_keys(text) if k.startswith("tr:")}
+
+
+def strict_artist_keys(text: str | None) -> list[str]:
+    """Ordered strict artist identity keys (normalized, compact, strict `tr:` translit)."""
+    raw = text or ""
+    keys: list[str] = []
+    for k in (
+        dedup_artist_key(raw),
+        compact_artist_key(raw),
+        *sorted(strict_translit_artist_keys(raw)),
+    ):
+        if k and k not in keys:
+            keys.append(k)
+    return keys
+
+
+def canonical_artist_match_key(text: str | None) -> str:
+    """Single canonical identity key collapsing safe Cyrillic/Latin artist spellings."""
+    raw = normalize_text(text or "")
+    if not raw:
+        return ""
+    tr_keys = strict_translit_artist_keys(raw)
+    if tr_keys:
+        return sorted(tr_keys)[0]
+    return compact_artist_key(raw) or dedup_artist_key(raw)
+
+
 def _is_all_upper(text: str) -> bool:
     letters = [ch for ch in text if ch.isalpha()]
     return bool(letters) and all(ch.isupper() for ch in letters)
@@ -473,6 +530,12 @@ def artist_name_quality_rank(name: str) -> tuple[int, int, int]:
     else:
         case_rank = 1
     return (has_cyr, case_rank, len(clean))
+
+
+def pick_better_artist_name(candidates: list[str]) -> str | None:
+    """Return the highest-quality non-empty artist display name from candidates."""
+    cleaned = [normalize_text(c) for c in candidates if normalize_text(c)]
+    return max(cleaned, key=artist_name_quality_rank) if cleaned else None
 
 
 def should_prefer_artist_name(current: str | None, candidate: str | None) -> bool:

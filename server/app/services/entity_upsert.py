@@ -20,6 +20,8 @@ from .normalize import (
     derive_album_type,
     flatten_artist_names,
     is_unambiguous_collab,
+    normalize_text,
+    sanitize_cover_url,
     should_prefer_artist_name,
     split_artists_strict,
 )
@@ -29,6 +31,7 @@ log = logging.getLogger("kwhale.entity")
 
 async def upsert_artist(meta: ArtistMeta) -> int:
     """Insert/merge an artist by normalized name; refresh source row."""
+    cover = sanitize_cover_url(meta.cover_url)
     existing = await _artist_by_name(meta.name)
     if existing is None:
         rows = await db.execute_returning(
@@ -37,7 +40,7 @@ async def upsert_artist(meta: ArtistMeta) -> int:
             VALUES (:n, :c, :g, NOW())
             RETURNING id
             """,
-            {"n": meta.name, "c": meta.cover_url or None, "g": meta.genre},
+            {"n": meta.name, "c": cover, "g": meta.genre},
         )
         artist_id = rows[0]["id"]
     else:
@@ -53,7 +56,7 @@ async def upsert_artist(meta: ArtistMeta) -> int:
                 last_seen_at = NOW()
             WHERE id = :i
             """,
-            {"n": new_name, "c": meta.cover_url or None, "g": meta.genre, "i": artist_id},
+            {"n": new_name, "c": cover, "g": meta.genre, "i": artist_id},
         )
     from .dto import remember_artist
 
@@ -72,11 +75,19 @@ async def _artist_by_name(name: str) -> dict[str, Any] | None:
     norm = normalize_artist(name)
     if not norm:
         return None
-    from .dto import _artist_lookup_keys, _idx_cache, _idx_cache_fresh, remember_artist
+    from .dto import (
+        _artist_lookup_keys,
+        _get_warm_index,
+        _strict_artist_lookup_keys,
+        remember_artist,
+    )
 
-    if _idx_cache_fresh("artists"):
-        index = _idx_cache["artists"][1]
-        for k in _artist_lookup_keys(name):
+    index = _get_warm_index("artists")
+    if index is not None:
+        ordered_keys = _strict_artist_lookup_keys(name) + [
+            k for k in _artist_lookup_keys(name) if k not in _strict_artist_lookup_keys(name)
+        ]
+        for k in ordered_keys:
             artist_id = index.get(k)
             if artist_id is not None:
                 row = await db.fetch_one(
@@ -130,6 +141,7 @@ async def upsert_album(meta: AlbumMeta, artist_id: int | None = None) -> int:
     album_type = (meta.album_type or "").strip().lower() or derive_album_type(
         meta.title, meta.track_count
     )
+    cover = sanitize_cover_url(meta.cover_url)
     existing = await _album_fuzzy(meta.title, artist_id, meta.year)
     if existing is None:
         rows = await db.execute_returning(
@@ -143,7 +155,7 @@ async def upsert_album(meta: AlbumMeta, artist_id: int | None = None) -> int:
                 "a": artist_id,
                 "y": meta.year,
                 "rd": release_date,
-                "c": meta.cover_url or None,
+                "c": cover,
                 "tc": meta.track_count,
                 "at": album_type,
             },
@@ -167,21 +179,22 @@ async def upsert_album(meta: AlbumMeta, artist_id: int | None = None) -> int:
                 "t": meta.title,
                 "y": meta.year,
                 "rd": release_date,
-                "c": meta.cover_url or None,
+                "c": cover,
                 "tc": meta.track_count,
                 "at": album_type,
                 "i": album_id,
             },
         )
-    artist_name = meta.artist_name or ""
-    if not artist_name and artist_id:
+    artist_name = ""
+    if artist_id:
         artist_row = await db.fetch_one(
             "SELECT name FROM artists WHERE id = :i", {"i": artist_id}
         )
         artist_name = (artist_row or {}).get("name") or ""
     from .dto import remember_album
 
-    remember_album(meta.title, artist_name, album_id)
+    for aname in dict.fromkeys(x for x in (artist_name, meta.artist_name or "") if x):
+        remember_album(meta.title, aname, album_id)
     await _upsert_album_source(album_id, meta)
     return album_id
 
@@ -245,12 +258,13 @@ async def ensure_artist_by_name(name: str, cover_url: str | None = None) -> int 
     """Create/find an artist row by normalized name (no connector source)."""
     if not name.strip():
         return None
+    cover = sanitize_cover_url(cover_url)
     existing = await _artist_by_name(name)
     if existing is not None:
         return existing["id"]
     rows = await db.execute_returning(
         "INSERT INTO artists (name, cover_url) VALUES (:n, :c) RETURNING id",
-        {"n": name.strip(), "c": cover_url or None},
+        {"n": name.strip(), "c": cover},
     )
     artist_id = rows[0]["id"]
     from .dto import remember_artist
@@ -273,6 +287,7 @@ async def ensure_album_by_title(
     """
     if not title.strip() or artist_id is None:
         return None
+    cover = sanitize_cover_url(cover_url)
     existing = await _album_fuzzy(title, artist_id, None)
     if existing is not None:
         album_id = existing["id"]
@@ -287,7 +302,7 @@ async def ensure_album_by_title(
                 "t": title.strip(),
                 "a": artist_id,
                 "y": year,
-                "c": cover_url or None,
+                "c": cover,
                 "at": derive_album_type(title),
             },
         )
@@ -300,6 +315,71 @@ async def ensure_album_by_title(
 
         remember_album(title, artist_row["name"], album_id)
     return album_id
+
+
+async def canonicalize_artist_names(names: list[str]) -> list[str]:
+    """Upgrade track artist display names against canonical DB artists using strict keys only."""
+    cleaned = [normalize_text(n) for n in names if normalize_text(n)]
+    if not cleaned:
+        return []
+    from .dto import _get_warm_index, _strict_artist_lookup_keys
+
+    index = _get_warm_index("artists")
+    matched_ids: set[int] = set()
+    misses: list[str] = []
+    strict_by_name: dict[str, list[str]] = {}
+    for name in cleaned:
+        keys = _strict_artist_lookup_keys(name)
+        strict_by_name[name] = keys
+        hit = False
+        if index is not None:
+            for k in keys:
+                aid = index.get(k)
+                if aid is not None:
+                    matched_ids.add(int(aid))
+                    hit = True
+        if not hit:
+            misses.append(name)
+
+    candidates: dict[str, list[str]] = {}
+    rows: list[dict[str, Any]] = []
+    if matched_ids:
+        id_list = sorted(matched_ids)
+        rows.extend(
+            await db.fetch_all(
+                "SELECT id, name FROM artists WHERE id = ANY(:ids)",
+                {"ids": id_list},
+            )
+        )
+    if misses:
+        norm_exprs = [f"public.artist_norm_imm(:m{i})" for i in range(len(misses))]
+        rows.extend(
+            await db.fetch_all(
+                f"SELECT id, name FROM artists WHERE public.artist_norm_imm(name) = ANY(ARRAY[{', '.join(norm_exprs)}])",
+                {f"m{i}": m for i, m in enumerate(misses)},
+            )
+        )
+    for r in rows:
+        db_name = normalize_text(r.get("name") or "")
+        if not db_name:
+            continue
+        for k in _strict_artist_lookup_keys(db_name):
+            candidates.setdefault(k, []).append(db_name)
+
+    out: list[str] = []
+    for name in cleaned:
+        best = name
+        seen_cands: list[str] = []
+        for k in strict_by_name.get(name, ()):
+            for cand in candidates.get(k, ()):
+                if cand not in seen_cands:
+                    seen_cands.append(cand)
+        for cand in seen_cands:
+            if should_prefer_artist_name(best, cand):
+                best = cand
+        if best and best not in out:
+            out.append(best)
+    return out
 
 
 async def resolve_artist_names(

@@ -22,6 +22,7 @@ from ..connectors.base import TrackMeta
 from .dedup import dedup_tracks
 from .genres import normalize_genres
 from .identity import identity_hash
+from .normalize import sanitize_cover_url
 
 log = logging.getLogger("kwhale.search")
 
@@ -221,7 +222,15 @@ async def _canonical_meta(sources: list[TrackMeta]) -> TrackMeta | None:
     from dataclasses import replace
 
     from ..v1.priority import metadata_order
-    from .normalize import flatten_artist_names, is_unambiguous_collab, split_artists_strict
+    from .dto import _strict_artist_lookup_keys
+    from .normalize import (
+        album_title_key,
+        canonical_artist_match_key,
+        flatten_artist_names,
+        is_unambiguous_collab,
+        pick_better_artist_name,
+        split_artists_strict,
+    )
 
     order = await metadata_order()
     rank = {name: idx for idx, name in enumerate(order)}
@@ -236,7 +245,9 @@ async def _canonical_meta(sources: list[TrackMeta]) -> TrackMeta | None:
     )
     dur = best.duration_sec or next((s.duration_sec for s in sources if s.duration_sec), 0)
     isrc = best.isrc or next((s.isrc for s in sources if s.isrc), None)
-    cover = best.cover_url or next((s.cover_url for s in sources if s.cover_url), "")
+    cover = sanitize_cover_url(best.cover_url) or next(
+        (cu for s in sources if (cu := sanitize_cover_url(s.cover_url))), ""
+    )
     year = best.year or next((s.year for s in sources if s.year), None)
     album = best.album or next((s.album for s in sources if s.album), "")
     artists = list(best.artists or [])
@@ -251,6 +262,41 @@ async def _canonical_meta(sources: list[TrackMeta]) -> TrackMeta | None:
         richest = max(split_candidates, key=lambda lst: len(flatten_artist_names(lst)))
         if len(richest) > len(artists) or single_unambiguous:
             artists = [p for a in richest for p in (split_artists_strict(a) or [a]) if p]
+
+    # Across sources of the same recording, prefer Cyrillic/mixed-case artist
+    # and compatible album spellings over raw Latin/ALL-CAPS strings.
+    all_part_cands: list[str] = []
+    for s in sources:
+        for a in s.artists or []:
+            for p in split_artists_strict(a) or [a]:
+                if p and p not in all_part_cands:
+                    all_part_cands.append(p)
+    upgraded_artists: list[str] = []
+    for cur in artists:
+        cur_keys = set(_strict_artist_lookup_keys(cur))
+        compat = [
+            cand
+            for cand in all_part_cands
+            if cur_keys and (cur_keys & set(_strict_artist_lookup_keys(cand)))
+        ]
+        better = pick_better_artist_name([cur, *compat])
+        upgraded_artists.append(better or cur)
+    artists = upgraded_artists
+
+    if album:
+        cur_alb_key = album_title_key(album)
+        cur_alb_canon = canonical_artist_match_key(album)
+        alb_cands = [
+            s.album
+            for s in sources
+            if s.album
+            and (
+                (cur_alb_key and album_title_key(s.album) == cur_alb_key)
+                or (cur_alb_canon and canonical_artist_match_key(s.album) == cur_alb_canon)
+            )
+        ]
+        album = pick_better_artist_name([album, *alb_cands]) or album
+
     explicit = True if any(s.explicit is True for s in sources) else best.explicit
     return replace(
         best,
@@ -262,6 +308,66 @@ async def _canonical_meta(sources: list[TrackMeta]) -> TrackMeta | None:
         year=year,
         explicit=explicit,
     )
+
+
+def _canonical_album_meta(winner: Any, sources: list[Any]) -> Any:
+    """Merge cleanest Cyrillic artist/title and non-corrupt cover across deduped album sources."""
+    from dataclasses import replace
+
+    from .dto import _strict_artist_lookup_keys
+    from .normalize import album_title_key, canonical_artist_match_key, pick_better_artist_name
+
+    cur_artist = getattr(winner, "artist_name", "") or ""
+    cur_keys = set(_strict_artist_lookup_keys(cur_artist))
+    artist_cands = [
+        s.artist_name
+        for s in sources
+        if getattr(s, "artist_name", None)
+        and (not cur_keys or (cur_keys & set(_strict_artist_lookup_keys(s.artist_name))))
+    ]
+    best_artist = pick_better_artist_name([cur_artist, *artist_cands]) or cur_artist
+
+    cur_title = getattr(winner, "title", "") or ""
+    cur_tk = album_title_key(cur_title)
+    cur_tc = canonical_artist_match_key(cur_title)
+    title_cands = [
+        s.title
+        for s in sources
+        if getattr(s, "title", None)
+        and (
+            (cur_tk and album_title_key(s.title) == cur_tk)
+            or (cur_tc and canonical_artist_match_key(s.title) == cur_tc)
+        )
+    ]
+    best_title = pick_better_artist_name([cur_title, *title_cands]) or cur_title
+    best_cover = sanitize_cover_url(getattr(winner, "cover_url", None)) or next(
+        (cu for s in sources if (cu := sanitize_cover_url(getattr(s, "cover_url", None)))),
+        "",
+    )
+    return replace(winner, title=best_title, artist_name=best_artist, cover_url=best_cover)
+
+
+def _canonical_artist_meta(winner: Any, sources: list[Any]) -> Any:
+    """Merge best artist display name and sanitized cover across deduped artist sources."""
+    from dataclasses import replace
+
+    from .dto import _strict_artist_lookup_keys
+    from .normalize import pick_better_artist_name
+
+    cur_name = getattr(winner, "name", "") or ""
+    cur_keys = set(_strict_artist_lookup_keys(cur_name))
+    name_cands = [
+        s.name
+        for s in sources
+        if getattr(s, "name", None)
+        and (not cur_keys or (cur_keys & set(_strict_artist_lookup_keys(s.name))))
+    ]
+    best_name = pick_better_artist_name([cur_name, *name_cands]) or cur_name
+    best_cover = sanitize_cover_url(getattr(winner, "cover_url", None)) or next(
+        (cu for s in sources if (cu := sanitize_cover_url(getattr(s, "cover_url", None)))),
+        "",
+    )
+    return replace(winner, name=best_name, cover_url=best_cover)
 
 
 _SOURCE_META_SQL = """
@@ -359,8 +465,13 @@ async def _upsert_track(
                 {"t": track_id},
             )
         )
+    from .entity_upsert import canonicalize_artist_names
+
     canonical = meta if has_local else (await _canonical_meta(sources) or meta)
     artists = [a for a in (canonical.artists or []) if a] or ["Unknown"]
+    if not has_local:
+        artists = await canonicalize_artist_names(artists) or ["Unknown"]
+    clean_cover = sanitize_cover_url(canonical.cover_url)
     ih = identity_hash(canonical.title, artists)
     gn = normalize_genres([canonical.genre]) or None
 
@@ -385,7 +496,7 @@ async def _upsert_track(
                     "al": canonical.album or None,
                     "d": canonical.duration_sec or None,
                     "i": canonical.isrc,
-                    "c": canonical.cover_url or None,
+                    "c": clean_cover,
                     "y": canonical.year,
                     "tn": canonical.track_number,
                     "tt": canonical.track_total,
@@ -413,7 +524,7 @@ async def _upsert_track(
                     "a": artists,
                     "al": canonical.album or None,
                     "d": canonical.duration_sec or None,
-                    "c": canonical.cover_url or None,
+                    "c": clean_cover,
                     "y": canonical.year,
                     "tn": canonical.track_number,
                     "tt": canonical.track_total,
@@ -454,7 +565,7 @@ async def _upsert_track(
                 "t": canonical.title,
                 "a": artists,
                 "d": canonical.duration_sec or None,
-                "c": canonical.cover_url or None,
+                "c": clean_cover,
                 "al": canonical.album or None,
                 "y": canonical.year,
                 "tn": canonical.track_number,
@@ -703,7 +814,7 @@ async def _persist_and_format_inner(
     for g in album_groups[: max(10, limit)]:
         try:
             async with db.savepoint():
-                album_ids.append(await upsert_album(g["winner"]))
+                album_ids.append(await upsert_album(_canonical_album_meta(g["winner"], g["sources"])))
         except Exception as e:
             log.warning("album upsert failed for %r: %s", g["winner"].title, e)
             errors.append(str(e))
@@ -719,7 +830,7 @@ async def _persist_and_format_inner(
     for g in artist_groups[: max(10, limit)]:
         try:
             async with db.savepoint():
-                artist_ids.append(await upsert_artist(g["winner"]))
+                artist_ids.append(await upsert_artist(_canonical_artist_meta(g["winner"], g["sources"])))
         except Exception as e:
             log.warning("artist upsert failed for %r: %s", g["winner"].name, e)
             errors.append(str(e))

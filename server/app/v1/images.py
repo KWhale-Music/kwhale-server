@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw
 
 from .. import db
 from ..errors import ProblemError
+from ..services.normalize import sanitize_cover_url
 from .schemas import ImageRef
 
 PLACEHOLDER_ID = "placeholder"
@@ -20,20 +21,22 @@ _MIME_BY_FORMAT = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp
 
 
 def image_id_for_url(url: str | None) -> str:
-    if not url:
+    cleaned = sanitize_cover_url(url)
+    if not cleaned:
         return PLACEHOLDER_ID
-    return hashlib.sha256(url.encode()).hexdigest()[:32]
+    return hashlib.sha256(cleaned.encode()).hexdigest()[:32]
 
 
 async def image_ref(url: str | None) -> ImageRef:
-    image_id = image_id_for_url(url)
-    if image_id != PLACEHOLDER_ID and url:
+    cleaned = sanitize_cover_url(url)
+    image_id = image_id_for_url(cleaned)
+    if image_id != PLACEHOLDER_ID and cleaned:
         await db.execute(
             """
             INSERT INTO images (id, source_url) VALUES (:i, :u)
             ON CONFLICT (id) DO NOTHING
             """,
-            {"i": image_id, "u": url},
+            {"i": image_id, "u": cleaned},
         )
     return ImageRef(id=image_id)
 
@@ -41,11 +44,16 @@ async def image_ref(url: str | None) -> ImageRef:
 async def image_refs_batch(urls: list[str | None]) -> dict[str, ImageRef]:
     """Batch-register cover URLs in a single DB round-trip and return url -> ImageRef."""
     pairs: dict[str, str] = {}
+    clean_by_raw: dict[str, str] = {}
     for u in urls:
         if u:
-            iid = image_id_for_url(u)
+            cleaned = sanitize_cover_url(u)
+            if not cleaned:
+                continue
+            iid = image_id_for_url(cleaned)
             if iid != PLACEHOLDER_ID:
-                pairs[iid] = u
+                pairs[iid] = cleaned
+                clean_by_raw[u] = iid
     if pairs:
         iids = list(pairs.keys())
         surls = [pairs[k] for k in iids]
@@ -60,7 +68,8 @@ async def image_refs_batch(urls: list[str | None]) -> dict[str, ImageRef]:
     out: dict[str, ImageRef] = {}
     for u in urls:
         if u:
-            out[u] = ImageRef(id=image_id_for_url(u))
+            iid = clean_by_raw.get(u) or PLACEHOLDER_ID
+            out[u] = ImageRef(id=iid)
     return out
 
 
@@ -101,17 +110,63 @@ def placeholder_ref() -> ImageRef:
 
 
 def _placeholder(size: str) -> tuple[bytes, str, str]:
+    """Render a crisp resolution-independent placeholder emblem (no bitmap fonts)."""
     edge = _SIZES.get(size, _SIZES["md"])
     if size == "original":
         edge = _SIZES["lg"]
-    img = Image.new("RGB", (edge, edge), (24, 28, 34))
+
+    # Build a smooth diagonal navy/slate gradient without per-pixel Python loops at high res.
+    base_sz = 64
+    base = Image.new("RGB", (base_sz, base_sz))
+    px = base.load()
+    for y in range(base_sz):
+        for x in range(base_sz):
+            t = (x + y) / (2 * (base_sz - 1))
+            r = int(20 + 18 * t)
+            g = int(27 + 25 * t)
+            b = int(45 + 42 * t)
+            px[x, y] = (r, g, b)
+    img = base.resize((edge, edge), Image.Resampling.BILINEAR)
     draw = ImageDraw.Draw(img)
+
+    pad = edge * 0.16
     draw.rounded_rectangle(
-        (edge * 0.18, edge * 0.18, edge * 0.82, edge * 0.82),
-        radius=edge * 0.08,
-        fill=(35, 42, 51),
+        (pad, pad, edge - pad, edge - pad),
+        radius=edge * 0.10,
+        fill=(32, 44, 68),
+        outline=(68, 96, 146),
+        width=max(2, round(edge * 0.008)),
     )
-    draw.text((edge * 0.43, edge * 0.34), "K", fill=(120, 180, 255))
+
+    # Geometric K emblem centered inside the badge.
+    cx, cy = edge * 0.5, edge * 0.5
+    h = edge * 0.34
+    stroke = edge * 0.068
+    left = cx - h * 0.42
+    right = cx + h * 0.44
+    top = cy - h * 0.5
+    bot = cy + h * 0.5
+    draw.rectangle((left, top, left + stroke, bot), fill=(138, 191, 255))
+    mid_x = left + stroke * 0.85
+    draw.polygon(
+        [
+            (mid_x, cy),
+            (right - stroke * 0.9, top),
+            (right, top),
+            (mid_x + stroke * 1.1, cy),
+        ],
+        fill=(138, 191, 255),
+    )
+    draw.polygon(
+        [
+            (mid_x + stroke * 0.35, cy - stroke * 0.35),
+            (right, bot),
+            (right - stroke * 0.95, bot),
+            (mid_x, cy + stroke * 0.45),
+        ],
+        fill=(110, 168, 250),
+    )
+
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     data = buf.getvalue()
@@ -143,7 +198,9 @@ async def _load(image_id: str) -> dict[str, Any]:
     if row.get("data") is None:
         from .. import httpcore
 
-        url = row["source_url"]
+        url = sanitize_cover_url(row["source_url"])
+        if not url:
+            raise ProblemError(502, "upstream_error", "image url is invalid")
         bucket = httpcore.connector_for_url(url)
         client = httpcore.client(bucket)
         try:
@@ -153,6 +210,8 @@ async def _load(image_id: str) -> dict[str, Any]:
             mime = (resp.headers.get("content-type") or "image/jpeg").split(";")[0]
         except Exception as e:  # noqa: BLE001
             raise ProblemError(502, "upstream_error", f"image fetch failed: {e}") from e
+        if not data:
+            raise ProblemError(502, "upstream_error", "upstream returned empty image")
         if len(data) > 20 * 1024 * 1024:
             raise ProblemError(413, "upload_too_large", "image is too large")
         etag = hashlib.sha256(data).hexdigest()
@@ -161,8 +220,8 @@ async def _load(image_id: str) -> dict[str, Any]:
         try:
             with Image.open(io.BytesIO(data)) as im:
                 width, height = im.size
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            raise ProblemError(502, "upstream_error", f"upstream returned invalid image: {e}") from e
         await db.execute(
             """
             UPDATE images
@@ -223,20 +282,7 @@ async def get_image(image_id: str, size: str = "md") -> Response:
             },
         )
 
-    try:
-        row = await _load(image_id)
-    except ProblemError as pe:
-        if pe.status == 502:
-            data, mime, etag = _placeholder(size)
-            return Response(
-                content=data,
-                media_type=mime,
-                headers={
-                    "Cache-Control": "public, max-age=300",
-                    "ETag": f'"{etag}"',
-                },
-            )
-        raise
+    row = await _load(image_id)
 
     if size == "original":
         data = row["data"]
@@ -252,7 +298,10 @@ async def get_image(image_id: str, size: str = "md") -> Response:
         else:
             # PIL is CPU-bound: resizing on the event loop stalled every other
             # request (a screenful of 20 new covers serialised the API).
-            data, mime, etag = await asyncio.to_thread(_resize, row["data"], size)
+            try:
+                data, mime, etag = await asyncio.to_thread(_resize, row["data"], size)
+            except Exception as e:  # noqa: BLE001
+                raise ProblemError(502, "upstream_error", f"cached image decode failed: {e}") from e
             if not mime:
                 mime = row.get("mime") or "image/jpeg"
             await db.execute(

@@ -24,7 +24,14 @@ from .services.merge import (
     merge_duplicates,
     split_collab_artists,
 )
-from .services.normalize import derive_album_type
+from .services.normalize import (
+    artist_name_quality_rank,
+    derive_album_type,
+    normalize_text,
+    sanitize_cover_url,
+    should_prefer_artist_name,
+    strict_artist_keys,
+)
 from .services.repair import repair_favorites
 
 
@@ -43,21 +50,115 @@ async def clean_synthetic_artist_sources(dry_run: bool = False) -> dict[str, Any
     return {"deleted": count, "dry_run": dry_run}
 
 
-async def backfill_identity_hash(dry_run: bool = False) -> dict[str, Any]:
-    """Fill tracks.identity_hash for rows created before the identity key."""
-    rows = await db.fetch_all(
-        "SELECT id, title, artists FROM tracks WHERE identity_hash IS NULL OR identity_hash = ''"
-    )
+async def backfill_identity_hash(dry_run: bool = False, *, recompute: bool = False) -> dict[str, Any]:
+    """Fill or recompute tracks.identity_hash using the current cross-script key."""
+    if recompute:
+        rows = await db.fetch_all("SELECT id, title, artists, identity_hash FROM tracks")
+    else:
+        rows = await db.fetch_all(
+            "SELECT id, title, artists, identity_hash FROM tracks WHERE identity_hash IS NULL OR identity_hash = ''"
+        )
     filled = 0
     for r in rows:
         h = identity_hash(r.get("title"), r.get("artists"))
+        if recompute and r.get("identity_hash") == h:
+            continue
         if not dry_run:
             await db.execute(
                 "UPDATE tracks SET identity_hash = :h WHERE id = :i",
                 {"h": h, "i": r["id"]},
             )
         filled += 1
-    return {"filled": filled, "dry_run": dry_run}
+    return {"filled": filled, "recompute": recompute, "dry_run": dry_run}
+
+
+async def sanitize_all_cover_urls(dry_run: bool = False) -> dict[str, Any]:
+    """Fix malformed nested dzcdn.net URLs in albums/artists/tracks and prune dead un-cached images rows."""
+    stats: dict[str, int] = {"albums": 0, "artists": 0, "tracks": 0, "images_deleted": 0}
+    for table in ("albums", "artists", "tracks"):
+        rows = await db.fetch_all(
+            f"SELECT id, cover_url FROM {table} WHERE cover_url IS NOT NULL AND cover_url LIKE '%dzcdn.net/images/%/http%'"
+        )
+        for r in rows:
+            cleaned = sanitize_cover_url(r.get("cover_url"))
+            if cleaned == r.get("cover_url"):
+                continue
+            stats[table] += 1
+            if not dry_run:
+                await db.execute(
+                    f"UPDATE {table} SET cover_url = :c WHERE id = :i",
+                    {"c": cleaned, "i": r["id"]},
+                )
+    bad_img_row = await db.fetch_one(
+        "SELECT COUNT(*) AS n FROM images WHERE data IS NULL AND source_url LIKE '%dzcdn.net/images/%/http%'"
+    )
+    stats["images_deleted"] = int((bad_img_row or {}).get("n") or 0)
+    if stats["images_deleted"] and not dry_run:
+        await db.execute(
+            "DELETE FROM images WHERE data IS NULL AND source_url LIKE '%dzcdn.net/images/%/http%'"
+        )
+    return {**stats, "dry_run": dry_run}
+
+
+async def localize_track_artists(dry_run: bool = False) -> dict[str, Any]:
+    """Upgrade track artist display names against best canonical names in `artists` (strict keys only)."""
+    artist_rows = await db.fetch_all("SELECT id, name FROM artists ORDER BY id")
+    canon_by_key: dict[str, tuple[int, str]] = {}
+    for ar in artist_rows:
+        aid = int(ar["id"])
+        name = normalize_text(ar.get("name") or "")
+        if not name:
+            continue
+        for k in strict_artist_keys(name):
+            prev = canon_by_key.get(k)
+            if prev is None or artist_name_quality_rank(name) > artist_name_quality_rank(prev[1]):
+                canon_by_key[k] = (aid, name)
+
+    track_rows = await db.fetch_all("SELECT id, title, artists, identity_hash FROM tracks")
+    updated = 0
+    for tr in track_rows:
+        raw_artists = [a for a in (tr.get("artists") or []) if a and a.strip()]
+        if not raw_artists:
+            continue
+        new_artists: list[str] = []
+        canon_ids: list[int] = []
+        changed = False
+        for a in raw_artists:
+            best_name = normalize_text(a)
+            matched_aid: int | None = None
+            for k in strict_artist_keys(best_name):
+                cand = canon_by_key.get(k)
+                if cand:
+                    if should_prefer_artist_name(best_name, cand[1]):
+                        best_name = cand[1]
+                        matched_aid = cand[0]
+                    elif normalize_text(cand[1]) == best_name and matched_aid is None:
+                        matched_aid = cand[0]
+            if best_name != a:
+                changed = True
+            if best_name and best_name not in new_artists:
+                new_artists.append(best_name)
+            if matched_aid is not None and matched_aid not in canon_ids:
+                canon_ids.append(matched_aid)
+        if not changed:
+            continue
+        updated += 1
+        if not dry_run:
+            ih = identity_hash(tr.get("title"), new_artists)
+            await db.execute(
+                "UPDATE tracks SET artists = :a, identity_hash = :ih WHERE id = :i",
+                {"a": new_artists, "ih": ih, "i": tr["id"]},
+            )
+            if canon_ids:
+                await db.execute(
+                    """
+                    INSERT INTO track_artists (track_id, artist_id)
+                    SELECT :t, unnest(CAST(:ids AS bigint[]))
+                    ON CONFLICT DO NOTHING
+                    """,
+                    {"t": tr["id"], "ids": canon_ids},
+                )
+    return {"updated": updated, "dry_run": dry_run}
 
 
 async def backfill_album_types(dry_run: bool = False) -> dict[str, Any]:
@@ -284,6 +385,9 @@ async def _cli() -> None:
     parser.add_argument("--albums", action="store_true", help="merge duplicate album rows")
     parser.add_argument("--album-types", action="store_true", help="backfill albums.album_type")
     parser.add_argument("--identity", action="store_true", help="backfill tracks.identity_hash")
+    parser.add_argument("--recompute-identity", action="store_true", help="recompute all tracks.identity_hash")
+    parser.add_argument("--sanitize-covers", action="store_true", help="fix nested dzcdn.net cover URLs")
+    parser.add_argument("--localize-artists", action="store_true", help="upgrade track artist names to canonical Cyrillic/mixed-case")
     parser.add_argument("--genres", action="store_true", help="backfill tracks.genres_norm families")
     parser.add_argument("--valence", action="store_true", help="recompute track_features.valence")
     parser.add_argument("--split-artists", action="store_true", help="split collab artist rows")
@@ -312,6 +416,9 @@ async def _cli() -> None:
         args.albums,
         args.album_types,
         args.identity,
+        args.recompute_identity,
+        args.sanitize_covers,
+        args.localize_artists,
         args.genres,
         args.valence,
         args.split_artists,
@@ -341,8 +448,14 @@ async def _cli() -> None:
             result["genres"] = await backfill_genres(dry_run=args.dry_run)
         if args.valence:
             result["valence"] = await backfill_valence(dry_run=args.dry_run)
-        if do_identity:
-            result["identity"] = await backfill_identity_hash(dry_run=args.dry_run)
+        if args.sanitize_covers:
+            result["sanitize_covers"] = await sanitize_all_cover_urls(dry_run=args.dry_run)
+        if args.localize_artists:
+            result["localize_artists"] = await localize_track_artists(dry_run=args.dry_run)
+        if do_identity or args.recompute_identity:
+            result["identity"] = await backfill_identity_hash(
+                dry_run=args.dry_run, recompute=args.recompute_identity
+            )
         if do_split_artists:
             result["split_artists"] = await split_collab_artists(dry_run=args.dry_run)
         if do_merge:
