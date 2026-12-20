@@ -13,19 +13,20 @@ import unicodedata
 
 _SPACES_RE = re.compile(r"\s+")
 _DZCDN_NESTED_RE = re.compile(
-    r"^https?://(?:cdns-images|e-cdns-images)\.dzcdn\.net/images/(?:cover|artist)/"
+    r"^https?://(?:cdn-images|cdns-images|e-cdns-images)\.dzcdn\.net/images/(?:cover|artist)/"
     r"(https?://.+?)(?:/\d+x\d+(?:-\d+){2,}\.[a-z0-9]+)?$",
     re.IGNORECASE,
 )
 _DZCDN_EMPTY_HASH_RE = re.compile(
-    r"^https?://(?:cdns-images|e-cdns-images)\.dzcdn\.net/images/(?:cover|artist)/"
+    r"^https?://(?:cdn-images|cdns-images|e-cdns-images)\.dzcdn\.net/images/(?:cover|artist)/"
     r"(?:None|null|placeholder|undefined)?(?:/\d+x\d+[^/?#]*)?$",
     re.IGNORECASE,
 )
+_ALLOWED_COVER_SCHEMES = ("http://", "https://", "upload://", "local-art://")
 
 
 def sanitize_cover_url(url: str | None) -> str | None:
-    """Collapse malformed nested Deezer CDN URLs and reject empty/placeholder paths."""
+    """Collapse malformed nested Deezer CDN URLs and reject invalid/placeholder paths."""
     if not url:
         return None
     cleaned = url.strip()
@@ -37,6 +38,8 @@ def sanitize_cover_url(url: str | None) -> str | None:
             break
         cleaned = m.group(1).strip()
     if _DZCDN_EMPTY_HASH_RE.match(cleaned):
+        return None
+    if not cleaned.lower().startswith(_ALLOWED_COVER_SCHEMES):
         return None
     return cleaned
 

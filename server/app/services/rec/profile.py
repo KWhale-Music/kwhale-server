@@ -9,6 +9,7 @@ from typing import Any
 from ... import db
 from ..genres import genre_families
 from .features import feature_vector, load_corpus_stats
+from .queue import MODEL_VERSIONS
 
 
 def _days_since(dt: datetime | None, now: datetime) -> float:
@@ -317,13 +318,14 @@ async def load_taste_vectors(user_id: int) -> dict[str, Any]:
           ON f.track_id = tf.track_id AND f.user_id = :u
         LEFT JOIN track_emb_text te
           ON te.track_id = tf.track_id
+         AND te.model_version = :text_mv
         WHERE st.track_id IS NOT NULL OR f.track_id IS NOT NULL
         """,
-        {"u": user_id},
+        {"u": user_id, "text_mv": MODEL_VERSIONS["text"]},
     )
     now = datetime.now(UTC)
     taste_parts: list[tuple[float, list[float]]] = []
-    text_parts: list[tuple[float, list[float]]] = []
+    text_parts: list[tuple[float, list[float], bool, Any]] = []
     skip_parts: list[tuple[float, list[float]]] = []
     recent_rows: list[tuple[datetime, list[float]]] = []
 
@@ -352,13 +354,23 @@ async def load_taste_vectors(user_id: int) -> dict[str, Any]:
             if skips >= 2 and completes == 0 and not liked:
                 skip_parts.append((skips, vec))
 
-        if (liked or completes > 0 or plays >= 2) and weight > 0.5 and len(text_parts) < 100 and row.get("text_vec"):
+        if (liked or completes > 0 or plays >= 2) and weight > 0.5 and row.get("text_vec"):
             try:
                 tvec = [float(x) for x in str(row["text_vec"]).strip("[]").split(",")]
                 if tvec:
-                    text_parts.append((weight, tvec))
+                    text_parts.append((weight, tvec, liked, ts))
             except ValueError:
                 pass
+
+    text_parts.sort(
+        key=lambda item: (
+            bool(item[2]),
+            (item[3] if item[3].tzinfo else item[3].replace(tzinfo=UTC)) if item[3] is not None else datetime.min.replace(tzinfo=UTC),
+            item[0],
+        ),
+        reverse=True,
+    )
+    text_weighted = [(item[0], item[1]) for item in text_parts[:100]]
 
     recent_rows.sort(key=lambda pair: pair[0], reverse=True)
     recent_parts = [(1.0 / (1.0 + 0.05 * idx), vec) for idx, (_, vec) in enumerate(recent_rows[:40])]
@@ -377,7 +389,7 @@ async def load_taste_vectors(user_id: int) -> dict[str, Any]:
         "taste": _weighted_mean(taste_parts),
         "recent": _weighted_mean(recent_parts),
         "skip": _weighted_mean(skip_parts),
-        "text_taste": _weighted_mean(text_parts),
+        "text_taste": _weighted_mean(text_weighted),
         "moods": mood_centroids,
     }
 

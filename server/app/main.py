@@ -37,7 +37,11 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+# Silence httpx/httpcore request-URL INFO logging so VK access_token queries never leak to stdout.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("kwhale")
+_bg_tasks: set[asyncio.Task] = set()
 
 
 async def _warm_entity_indexes() -> None:
@@ -78,17 +82,27 @@ async def lifespan(app: FastAPI):
         await ensure_favorite_entities()
     except Exception:
         log.exception("favorite entity backfill failed")
-    asyncio.create_task(_warm_entity_indexes())
+    warm_task = asyncio.create_task(_warm_entity_indexes())
+    _bg_tasks.add(warm_task)
+    warm_task.add_done_callback(_bg_tasks.discard)
     log.info("kwhale-v3 up (music_dir=%s)", settings.music_dir)
     yield
+    await maintenance.stop()
+    for task in list(_bg_tasks):
+        if not task.done():
+            task.cancel()
+    if _bg_tasks:
+        await asyncio.gather(*_bg_tasks, return_exceptions=True)
+    _bg_tasks.clear()
     from .connectors import get_connectors
 
     for conn in get_connectors().values():
         if hasattr(conn, "aclose"):
             await conn.aclose()
     from . import httpcore
-    from .services import embed_service, stream_service
+    from .services import embed_service, stream_service, transcode
 
+    await transcode.stop_worker()
     await embed_service.aclose_background_tasks()
     await stream_service.aclose_clients()
     await httpcore.aclose_all()

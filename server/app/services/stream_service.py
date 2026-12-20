@@ -11,6 +11,7 @@ import inspect
 import logging
 import os
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from email.utils import formatdate
 from pathlib import Path
@@ -77,7 +78,8 @@ RESOLVE_TTL_SEC = 300.0
 RESOLVE_STREAM_TIMEOUT_SEC = 8.0
 _CONNECTOR_COOLDOWN_SEC = 180.0
 _CONNECTOR_COOLDOWN_STREAK = 3
-_resolve_cache: dict[tuple[str, str], tuple[float, StreamInfo]] = {}
+_RESOLVE_CACHE_MAX = 1024
+_resolve_cache: OrderedDict[tuple[str, str, bool], tuple[float, StreamInfo]] = OrderedDict()
 _connector_failures: dict[str, int] = {}
 _connector_cooldown_until: dict[str, float] = {}
 
@@ -117,6 +119,7 @@ async def _resolve_cached(
     key = (connector_name, external_id, use_compat)
     cached = _resolve_cache.get(key)
     if cached is not None and cached[0] > time.monotonic():
+        _resolve_cache.move_to_end(key)
         return cached[1]
     accepts_compat = "compat" in inspect.signature(connector.resolve_stream).parameters
     coro = (
@@ -132,6 +135,9 @@ async def _resolve_cached(
     # short-lived segment URLs and must be rebuilt on every open.
     if info is not None and info.url and not info.transform and not info.segment_urls:
         _resolve_cache[key] = (time.monotonic() + RESOLVE_TTL_SEC, info)
+        _resolve_cache.move_to_end(key)
+        while len(_resolve_cache) > _RESOLVE_CACHE_MAX:
+            _resolve_cache.popitem(last=False)
     return info
 
 
@@ -386,6 +392,7 @@ async def _local_response(
     cache_control: str = "private, max-age=3600",
     etag_prefix: str = "file",
     accel_expires: str | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> Response:
     path = Path(file_path)
     if not path.is_file():
@@ -406,6 +413,8 @@ async def _local_response(
     }
     if accel_expires is not None:
         common_headers["X-Accel-Expires"] = accel_expires
+    if extra_headers:
+        common_headers.update(extra_headers)
     if head_only:
         bounds = _parse_single_range(range_header, total)
         headers = {
@@ -506,7 +515,14 @@ async def stream_response(
     head_only: bool = False,
     cache_control: str = "private, max-age=3600",
     compat: bool = False,
+    quality: str = "original",
+    accel_expires_override: str | None = None,
 ) -> Response:
+    from . import transcode
+
+    req_quality = transcode.normalize_quality(quality)
+    if req_quality is None:
+        raise HTTPException(400, "invalid quality profile")
     _, sources = await _load_track(track_id)
 
     # 1) permanent local source in Library. A local file can exist yet be
@@ -523,14 +539,25 @@ async def stream_response(
                 local["quality_error"],
             )
             continue
+        serve_path = local["file_path"]
+        rep = "original"
+        etag_prefix = f"local:{local['id']}"
+        eff_accel = accel_expires_override if accel_expires_override is not None else "3600"
+        if req_quality != "original" and not compat:
+            tc_path = await transcode.ensure_transcoded(track_id, local["file_path"], req_quality)
+            if tc_path is not None:
+                serve_path = str(tc_path)
+                rep = transcode.representation_header(req_quality)
+                etag_prefix = f"local:{local['id']}:{rep}"
         try:
             return await _local_response(
-                local["file_path"],
+                serve_path,
                 range_header,
                 head_only=head_only,
                 cache_control=cache_control,
-                etag_prefix=f"local:{local['id']}",
-                accel_expires="3600",
+                etag_prefix=etag_prefix,
+                accel_expires=eff_accel,
+                extra_headers={"X-Audio-Representation": rep},
             )
         except HTTPException as e:
             if e.status_code != 410:
@@ -552,6 +579,7 @@ async def stream_response(
             cache_control="private, no-store",
             etag_prefix=f"cache:{track_id}",
             accel_expires="0",
+            extra_headers={"X-Audio-Representation": "original"},
         )
 
     # 3) remote sources by rank
@@ -994,10 +1022,10 @@ def _content_disposition(filename: str, fallback_prefix: str = "track") -> str:
     return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{encoded}'
 
 
-async def download_response(track_id: int) -> Response:
-    """Same-origin attachment: local file or proxied remote source."""
+async def download_response(track_id: int, *, quality: str = "original") -> Response:
+    """Same-origin attachment: local file (original or WebM Opus) or proxied remote source."""
     track, _sources = await _load_track(track_id)
-    resp = await stream_response(track_id, None)
+    resp = await stream_response(track_id, None, quality=quality)
     suffix = ".mp3"
     path = getattr(resp, "path", None)
     if path:

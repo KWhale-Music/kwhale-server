@@ -615,6 +615,25 @@ async def claim_audio_batch(limit: int) -> list[dict]:
     )
 
 
+async def claim_text_batch(limit: int = 24) -> list[dict]:
+    """Claim up to `limit` pending text-embedding jobs in one round-trip."""
+    return await db.execute_returning(
+        """
+        UPDATE index_jobs
+        SET status = 'running', updated_at = NOW()
+        WHERE id IN (
+            SELECT id FROM index_jobs
+            WHERE status = 'pending' AND kind = 'text' AND model_version = :v
+            ORDER BY id
+            LIMIT :n
+            FOR UPDATE SKIP LOCKED
+        )
+        RETURNING id, track_id, kind
+        """,
+        {"n": limit, "v": TEXT_MODEL_VERSION},
+    )
+
+
 async def _file_path(track_id: int) -> str | None:
     row = await db.fetch_one(
         """
@@ -697,20 +716,27 @@ async def _text_input(track_id: int) -> str | None:
     return text or None
 
 
-async def embed_text(text: str) -> list[float]:
+async def embed_texts_batch(texts: list[str]) -> list[list[float]]:
+    if not texts:
+        return []
     url = (settings.giga_embeddings_url or "").strip()
     if not url:
         raise EmbeddingsUnavailable("GIGA_EMBEDDINGS_URL is empty")
     try:
-        async with httpx.AsyncClient(timeout=settings.giga_embeddings_timeout) as client:
-            response = await client.post(url, json={"input": [text]})
+        async with httpx.AsyncClient(timeout=max(30.0, settings.giga_embeddings_timeout)) as client:
+            response = await client.post(url, json={"input": texts})
             if response.status_code in (502, 503, 504):
                 raise EmbeddingsUnavailable(f"embeddings HTTP {response.status_code}")
             response.raise_for_status()
             data = response.json()
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
         raise EmbeddingsUnavailable(str(exc)) from exc
-    return list(data["data"][0]["embedding"])
+    items = sorted(data["data"], key=lambda item: item.get("index", 0))
+    return [list(item["embedding"]) for item in items]
+
+
+async def embed_text(text: str) -> list[float]:
+    return (await embed_texts_batch([text]))[0]
 
 
 _INDEX_STORE_TIMEOUT_MS = 60000
@@ -918,8 +944,21 @@ async def process(job: dict) -> None:
 
     features = await _extract_dsp_isolated(path)
     await store(track_id, features)
-    # New DSP features invalidate the semantic tags and the audio embedding.
-    await enqueue_track(track_id, kinds=("tags", "audio"), force=True)
+    # New DSP features invalidate audio embeddings; keep current LLM tags intact.
+    tf_row = await db.fetch_one(
+        "SELECT tags_source, tags_version FROM track_features WHERE track_id = :t",
+        {"t": track_id},
+    )
+    keep_llm_tags = (
+        tf_row is not None
+        and tf_row.get("tags_source") == "llm"
+        and tf_row.get("tags_version") == TAGS_MODEL_VERSION
+    )
+    await enqueue_track(
+        track_id,
+        kinds=("audio",) if keep_llm_tags else ("tags", "audio"),
+        force=True,
+    )
 
 
 async def mark(
@@ -1066,6 +1105,53 @@ async def _process_audio_job(job: dict) -> bool:
 async def _run_audio_job(job: dict, worker_slots: asyncio.Semaphore) -> bool:
     async with worker_slots:
         return await _process_audio_job(job)
+
+
+async def drain_text(limit: int = 0, batch_size: int = 24) -> int:
+    """Drain `text` embedding jobs in batches of 16-32 via POST /v1/embeddings."""
+    if not (settings.giga_embeddings_url or "").strip():
+        return 0
+    processed = 0
+    eff_batch = max(1, min(32, batch_size))
+    while True:
+        size = min(eff_batch, limit - processed) if limit else eff_batch
+        if size <= 0:
+            return processed
+        jobs = await claim_text_batch(size)
+        if not jobs:
+            return processed
+        ready: list[tuple[dict, str]] = []
+        for job in jobs:
+            tid = int(job["track_id"])
+            text = await _text_input(tid)
+            if not text:
+                await mark(job["id"], "failed", f"no text for track {tid}", terminal=True)
+                continue
+            ready.append((job, text))
+        if not ready:
+            continue
+        try:
+            vectors = await embed_texts_batch([text for _, text in ready])
+            if len(vectors) != len(ready):
+                raise ValueError(f"embeddings count mismatch: got {len(vectors)} expected {len(ready)}")
+        except EmbeddingsUnavailable as exc:
+            log.warning("text embeddings unavailable, deferring batch of %s: %s", len(ready), exc)
+            for job, _ in ready:
+                await mark(job["id"], "pending", str(exc)[:500])
+            return processed
+        except Exception as exc:  # noqa: BLE001
+            log.exception("text embeddings batch failed")
+            for job, _ in ready:
+                await mark(job["id"], "failed", str(exc)[:500])
+            continue
+        for (job, _), vec in zip(ready, vectors, strict=True):
+            try:
+                await store_text(int(job["track_id"]), vec)
+                await mark(job["id"], "done")
+                processed += 1
+            except Exception as exc:  # noqa: BLE001
+                log.exception("store_text failed for track %s", job["track_id"])
+                await mark(job["id"], "failed", str(exc)[:500])
 
 
 async def drain_audio(limit: int = 0) -> int:
@@ -1217,7 +1303,7 @@ async def main() -> None:
                 await drain(kinds=("dsp",))
                 + await drain_tags()
                 + await drain_audio()
-                + await drain(kinds=("text",))
+                + await drain_text(batch_size=24)
             )
         log.info("processed %s jobs", processed)
         return
@@ -1249,7 +1335,7 @@ async def main() -> None:
                 await drain(kinds=("dsp",), limit=200)
                 + await drain_tags(limit=200)
                 + await drain_audio(limit=400)
-                + await drain(kinds=("text",), limit=200)
+                + await drain_text(limit=200, batch_size=24)
             )
         log.info("idle, processed %s jobs", processed)
         if processed == 0:

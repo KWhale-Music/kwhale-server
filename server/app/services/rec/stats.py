@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 from typing import Any
 
 from ... import db
@@ -143,7 +144,7 @@ async def refresh_mood_profiles() -> int:
     return updated
 
 
-async def calibrate_scoring_profiles() -> int:
+async def calibrate_scoring_profiles(*, min_signals: int = 30) -> int:
     """Safely nudge scoring_profiles weights from bounded 60-day engagement feedback."""
     import json
 
@@ -165,7 +166,22 @@ async def calibrate_scoring_profiles() -> int:
     if not rows:
         return 0
 
-    counts: dict[str, dict[str, int]] = {
+    existing_rows = await db.fetch_all("SELECT label, params FROM scoring_profiles")
+    existing_params: dict[str, dict[str, Any]] = {}
+    for er in existing_rows:
+        raw_p = er.get("params") or {}
+        if isinstance(raw_p, str):
+            try:
+                raw_p = json.loads(raw_p)
+            except ValueError:
+                raw_p = {}
+        if isinstance(raw_p, dict):
+            existing_params[str(er["label"])] = raw_p
+
+    mix_counts: dict[str, dict[str, int]] = {
+        label: {"pos": 0, "neg": 0} for label in PRESET_WEIGHTS
+    }
+    all_counts: dict[str, dict[str, int]] = {
         label: {"pos": 0, "neg": 0} for label in PRESET_WEIGHTS
     }
     for row in rows:
@@ -187,7 +203,7 @@ async def calibrate_scoring_profiles() -> int:
                 tz = int(tz_min) if tz_min is not None else 180
             except (TypeError, ValueError):
                 tz = 180
-            local_hour = (row["ts"].hour + (tz // 60)) % 24
+            local_hour = (row["ts"] + timedelta(minutes=tz)).hour
             preset = _preset_for_local_hour(local_hour)
 
         ev = row["type"]
@@ -200,30 +216,43 @@ async def calibrate_scoring_profiles() -> int:
             and dur > 0
             and listened >= 0.85 * dur
         )
+        # Keep short manual skips (<5s) as genuine negative signals.
         is_pos = ev in ("complete", "like", "repeat") or implicit_complete
         target_labels = ["default"]
-        if preset and preset in counts and preset != "default":
+        if preset and preset in all_counts and preset != "default":
             target_labels.append(preset)
         for lbl in target_labels:
-            if is_pos:
-                counts[lbl]["pos"] += 1
-            else:
-                counts[lbl]["neg"] += 1
+            bucket_key = "pos" if is_pos else "neg"
+            all_counts[lbl][bucket_key] += 1
+            if mix_id:
+                mix_counts[lbl][bucket_key] += 1
 
     updated = 0
-    for label, (base_pref, _base_ctx, base_nov) in PRESET_WEIGHTS.items():
-        stat = counts[label]
-        total = stat["pos"] + stat["neg"]
-        if total < 5:
+    for label, (_base_pref, base_ctx, base_nov) in PRESET_WEIGHTS.items():
+        mix_stat = mix_counts[label]
+        all_stat = all_counts[label]
+        mix_total = mix_stat["pos"] + mix_stat["neg"]
+        all_total = all_stat["pos"] + all_stat["neg"]
+        if mix_total >= min_signals:
+            stat, total, scope = mix_stat, mix_total, "mix"
+        elif all_total >= min_signals:
+            stat, total, scope = all_stat, all_total, "all"
+        else:
             continue
         pos_rate = stat["pos"] / total
-        # Higher skip rate gently increases novelty & context while clamping strictly.
-        nov_shift = (0.65 - pos_rate) * 0.12
-        novelty = max(0.10, min(0.42, base_nov + nov_shift))
-        pref = max(0.35, min(0.75, base_pref - nov_shift * 0.7))
-        ctx = max(0.10, min(0.40, 1.0 - pref - novelty))
+        # High skip rate must NOT push novelty toward 0.42: tighten novelty around
+        # the preset baseline and shift weight gently toward context & preference.
+        nov_shift = max(-0.05, min(0.05, (pos_rate - 0.55) * 0.08))
+        novelty = max(0.08, min(0.32, base_nov + nov_shift))
+        skip_pressure = max(-0.06, min(0.08, (0.55 - pos_rate) * 0.14))
+        ctx = max(0.15, min(0.38, base_ctx + skip_pressure * 0.6))
+        pref = max(0.40, min(0.72, 1.0 - ctx - novelty))
         norm = pref + ctx + novelty
+
+        stored = existing_params.get(label) or {}
         params = dict(DEFAULT_PROFILE)
+        if isinstance(stored.get("pref_parts"), dict):
+            params["pref_parts"] = dict(stored["pref_parts"])
         params.update(
             {
                 "preset": label,
@@ -231,6 +260,7 @@ async def calibrate_scoring_profiles() -> int:
                 "ctx": round(ctx / norm, 4),
                 "novelty": round(novelty / norm, 4),
                 "calibratedSignals": total,
+                "calibratedScope": scope,
                 "positiveRate": round(pos_rate, 3),
             }
         )

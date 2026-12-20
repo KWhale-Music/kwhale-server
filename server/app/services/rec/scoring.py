@@ -583,56 +583,69 @@ def diversify(
     max_per_album: int = 2,
     target_size: int | None = None,
 ) -> list[Scored]:
-    """Strict diversity in the returned slice, relaxing caps gradually only if starved."""
+    """Rolling-window diversity across the full list (relaxed gradually if starved)."""
     if not items:
         return []
-    goal = target_size if target_size is not None else len(items)
-    genre_cap = max(1, int(max(goal, 1) * max_genre_share))
+    window = max(1, target_size) if target_size is not None else len(items)
+    genre_cap = max(1, int(max(window, 1) * max_genre_share))
 
-    picked: list[Scored] = []
     remaining = list(items)
-    artist_counts: dict[str, int] = {}
-    album_counts: dict[str, int] = {}
-    genre_counts: dict[str, int] = {}
+    result: list[Scored] = []
 
-    # Progressive cap rounds: start strict (max_per_artist), only relax if under goal.
-    for extra in range(4):
-        if len(picked) >= goal or not remaining:
+    while remaining:
+        goal = min(window, len(remaining))
+        picked: list[Scored] = []
+        pool = remaining
+        artist_counts: dict[str, int] = {}
+        album_counts: dict[tuple[str, str], int] = {}
+        genre_counts: dict[str, int] = {}
+
+        # Progressive cap rounds: start strict, relax only if this window is starved.
+        for extra in range(4):
+            if len(picked) >= goal or not pool:
+                break
+            cur_artist_cap = max_per_artist + extra
+            cur_album_cap = max_per_album + extra
+            enforce_genre = extra == 0 and max_genre_share < 0.99
+            next_pool: list[Scored] = []
+
+            for item in pool:
+                if len(picked) >= goal:
+                    next_pool.append(item)
+                    continue
+                artists = _candidate_artists(item.candidate)
+                primary_artist = artists[0] if artists else ""
+                album = (item.candidate.album or "").strip().lower()
+                album_key = (primary_artist, album) if album else None
+                genre = (item.candidate.genre or "").strip().lower()
+
+                if artists and any(artist_counts.get(a, 0) >= cur_artist_cap for a in artists):
+                    next_pool.append(item)
+                    continue
+                if album_key is not None and album_counts.get(album_key, 0) >= cur_album_cap:
+                    next_pool.append(item)
+                    continue
+                if enforce_genre and genre and genre_counts.get(genre, 0) >= genre_cap:
+                    next_pool.append(item)
+                    continue
+
+                picked.append(item)
+                for a in artists:
+                    artist_counts[a] = artist_counts.get(a, 0) + 1
+                if album_key is not None:
+                    album_counts[album_key] = album_counts.get(album_key, 0) + 1
+                if genre:
+                    genre_counts[genre] = genre_counts.get(genre, 0) + 1
+
+            pool = next_pool
+
+        if not picked:
+            result.extend(pool)
             break
-        cur_artist_cap = max_per_artist + extra
-        cur_album_cap = max_per_album + extra
-        enforce_genre = extra == 0 and max_genre_share < 0.99
-        next_remaining: list[Scored] = []
+        result.extend(picked)
+        remaining = pool
 
-        for item in remaining:
-            if len(picked) >= goal:
-                next_remaining.append(item)
-                continue
-            artists = _candidate_artists(item.candidate)
-            album = (item.candidate.album or "").strip().lower()
-            genre = (item.candidate.genre or "").strip().lower()
-
-            if artists and any(artist_counts.get(a, 0) >= cur_artist_cap for a in artists):
-                next_remaining.append(item)
-                continue
-            if album and album_counts.get(album, 0) >= cur_album_cap:
-                next_remaining.append(item)
-                continue
-            if enforce_genre and genre and genre_counts.get(genre, 0) >= genre_cap:
-                next_remaining.append(item)
-                continue
-
-            picked.append(item)
-            for a in artists:
-                artist_counts[a] = artist_counts.get(a, 0) + 1
-            if album:
-                album_counts[album] = album_counts.get(album, 0) + 1
-            if genre:
-                genre_counts[genre] = genre_counts.get(genre, 0) + 1
-
-        remaining = next_remaining
-
-    return picked + remaining
+    return result
 
 
 def apply_exploration(

@@ -190,26 +190,93 @@ async def ensure_seed_user() -> None:
     )
 
 
-# ── login brute-force throttle (per IP+account) ─────────────────────────────
+# ── login/register brute-force throttle (per real IP+account) ──────────────
 _login_failures: dict[str, list[float]] = defaultdict(list)
+_register_failures: dict[str, list[float]] = defaultdict(list)
 _LOGIN_MAX_FAILURES = 5
+_REGISTER_MAX_ATTEMPTS = 10
 _LOGIN_WINDOW_SEC = 300.0
+_THROTTLE_MAX_KEYS = 4096
+
+
+def real_client_ip(request: Any) -> str:
+    """Resolve client IP honoring X-Forwarded-For / X-Real-IP when peer is loopback/RFC1918."""
+    import ipaddress
+
+    peer = request.client.host if getattr(request, "client", None) else ""
+    if not peer:
+        return "?"
+    is_trusted_proxy = False
+    try:
+        addr = ipaddress.ip_address(peer)
+        is_trusted_proxy = addr.is_loopback or addr.is_private
+    except ValueError:
+        is_trusted_proxy = False
+    if is_trusted_proxy:
+        headers = getattr(request, "headers", None) or {}
+        xff = (headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            for raw_ip in reversed(parts):
+                try:
+                    cand = ipaddress.ip_address(raw_ip)
+                    if not (cand.is_loopback or cand.is_private):
+                        return raw_ip
+                except ValueError:
+                    continue
+            if parts:
+                return parts[0]
+        xri = (headers.get("x-real-ip") or "").strip()
+        if xri:
+            return xri
+    return peer
+
+
+def _prune_throttle_bucket(bucket: dict[str, list[float]], now: float) -> None:
+    stale = [k for k, vals in bucket.items() if not vals or all(now - t >= _LOGIN_WINDOW_SEC for t in vals)]
+    for k in stale:
+        bucket.pop(k, None)
+    if len(bucket) > _THROTTLE_MAX_KEYS:
+        excess = len(bucket) - _THROTTLE_MAX_KEYS
+        for k in list(bucket.keys())[:excess]:
+            bucket.pop(k, None)
 
 
 def check_login_throttle(key: str) -> None:
     now = time.monotonic()
-    recent = [t for t in _login_failures[key] if now - t < _LOGIN_WINDOW_SEC]
-    _login_failures[key] = recent
+    recent = [t for t in _login_failures.get(key, ()) if now - t < _LOGIN_WINDOW_SEC]
+    if recent:
+        _login_failures[key] = recent
+    else:
+        _login_failures.pop(key, None)
+    if len(_login_failures) > _THROTTLE_MAX_KEYS:
+        _prune_throttle_bucket(_login_failures, now)
     if len(recent) >= _LOGIN_MAX_FAILURES:
         raise ProblemError(429, "rate_limited", "Слишком много попыток входа. Попробуйте позже.")
 
 
 def record_login_failure(key: str) -> None:
-    _login_failures[key].append(time.monotonic())
+    now = time.monotonic()
+    recent = [t for t in _login_failures.get(key, ()) if now - t < _LOGIN_WINDOW_SEC]
+    recent.append(now)
+    _login_failures[key] = recent
+    if len(_login_failures) > _THROTTLE_MAX_KEYS:
+        _prune_throttle_bucket(_login_failures, now)
 
 
 def clear_login_failures(key: str) -> None:
     _login_failures.pop(key, None)
+
+
+def check_register_throttle(ip: str) -> None:
+    now = time.monotonic()
+    recent = [t for t in _register_failures.get(ip, ()) if now - t < _LOGIN_WINDOW_SEC]
+    recent.append(now)
+    _register_failures[ip] = recent
+    if len(_register_failures) > _THROTTLE_MAX_KEYS:
+        _prune_throttle_bucket(_register_failures, now)
+    if len(recent) > _REGISTER_MAX_ATTEMPTS:
+        raise ProblemError(429, "rate_limited", "Слишком много попыток регистрации. Попробуйте позже.")
 
 
 async def login(body: LoginRequest) -> dict[str, Any]:
@@ -273,22 +340,23 @@ async def register(body: RegisterRequest) -> dict[str, Any]:
 
 
 async def refresh_session(body: RefreshRequest) -> dict[str, Any]:
-    row = await db.fetch_one(
+    rows = await db.execute_returning(
         """
-        SELECT rt.id AS token_id, u.*
-        FROM refresh_tokens rt
-        JOIN users u ON u.id = rt.user_id
-        WHERE rt.token_hash = :h AND rt.revoked_at IS NULL AND rt.expires_at > NOW()
+        WITH revoked AS (
+            UPDATE refresh_tokens
+            SET revoked_at = NOW()
+            WHERE token_hash = :h AND revoked_at IS NULL AND expires_at > NOW()
+            RETURNING user_id
+        )
+        SELECT u.*
+        FROM revoked r
+        JOIN users u ON u.id = r.user_id
         """,
         {"h": hash_token(body.refreshToken)},
     )
-    if row is None:
+    if not rows:
         raise ProblemError(401, "token_expired", "Refresh token is invalid or expired")
-    await db.execute(
-        "UPDATE refresh_tokens SET revoked_at = NOW() WHERE id = :i",
-        {"i": row["token_id"]},
-    )
-    return await _issue_tokens(row)
+    return await _issue_tokens(rows[0])
 
 
 async def logout_session(body: LogoutRequest) -> None:

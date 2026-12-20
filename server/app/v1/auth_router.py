@@ -11,11 +11,13 @@ from ..auth import (
     RegisterRequest,
     change_user_password,
     check_login_throttle,
+    check_register_throttle,
     clear_login_failures,
     current_user,
     login,
     logout_session,
     public_user,
+    real_client_ip,
     record_login_failure,
     refresh_session,
     register,
@@ -29,13 +31,14 @@ me_router = APIRouter(prefix="/me", tags=["me"])
 
 
 @router.post("/register", response_model=AuthResponse, status_code=201)
-async def register_endpoint(body: RegisterRequest) -> dict:
+async def register_endpoint(body: RegisterRequest, request: Request) -> dict:
+    check_register_throttle(real_client_ip(request))
     return await register(body)
 
 
 @router.post("/login", response_model=AuthResponse)
 async def login_endpoint(body: LoginRequest, request: Request) -> dict:
-    key = f"{request.client.host if request.client else '?'}:{body.email.strip().lower()}"
+    key = f"{real_client_ip(request)}:{body.email.strip().lower()}"
     check_login_throttle(key)
     try:
         result = await login(body)

@@ -596,10 +596,6 @@ async def _upsert_track(
             await _store_source_meta(track_id, s)
         else:
             meta_rows.append(meta_row)
-    if enqueue:
-        from .rec.queue import enqueue_track
-
-        await enqueue_track(track_id, kinds=("text",))
     return track_id
 
 
@@ -788,20 +784,6 @@ async def _persist_and_format_inner(
     except Exception as e:  # noqa: BLE001
         log.exception("source rows flush failed: %s", e)
         errors.append(str(e))
-
-    if track_ids:
-        from .rec.queue import MODEL_VERSIONS
-
-        await db.execute(
-            """
-            INSERT INTO index_jobs (track_id, kind, model_version)
-            SELECT unnest(CAST(:ids AS bigint[])), 'text', :v
-            ON CONFLICT (track_id, kind, model_version) DO UPDATE
-            SET status = 'pending', attempts = 0, last_error = NULL, updated_at = NOW()
-            WHERE index_jobs.status = 'failed'
-            """,
-            {"ids": list(dict.fromkeys(track_ids)), "v": MODEL_VERSIONS["text"]},
-        )
 
     album_groups = dedup_albums(album_metas)
     album_groups.sort(

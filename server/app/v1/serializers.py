@@ -126,11 +126,14 @@ async def build_track_dtos(track_ids: list[int], user_id: int | None) -> list[Tr
         album = None
         if r.get("album_id") and r.get("album"):
             album_url = (covers.get(r["album_id"]) or r.get("cover_url") or "").strip()
+            album_cover = image_map.get(album_url) or images.placeholder_ref()
             album = AlbumRef(
                 id=str(r["album_id"]),
                 title=r["album"],
-                cover=image_map.get(album_url) or images.placeholder_ref(),
+                cover=album_cover,
             )
+            if track_cover.id == images.PLACEHOLDER_ID and album_cover.id != images.PLACEHOLDER_ID:
+                track_cover = album_cover
         artists: list[ArtistRef] = []
         artist_ids = r.get("artist_ids") or []
         for idx, name in enumerate(r.get("artists") or []):

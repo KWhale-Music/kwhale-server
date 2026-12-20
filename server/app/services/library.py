@@ -19,7 +19,7 @@ from .tagging import Canonical, fetch_cover, write_tags
 log = logging.getLogger("kwhale.library")
 
 # service dirs live at the top level of music_dir
-_SERVICE_DIRS = ("_incoming", "_dropbox", "_failed", "_orphaned")
+_SERVICE_DIRS = ("_incoming", "_dropbox", "_failed", "_orphaned", "_transcode")
 
 
 def music_dir() -> Path:
@@ -236,6 +236,23 @@ async def finalize(
         await quality.measure_track(track_id, target, source_id=local_source_id)
     except Exception:
         log.warning("quality measure failed for track %s", track_id, exc_info=True)
+
+    # Guarantee cached cover in `images` (URL -> album -> embedded art -> iTunes).
+    try:
+        from ..v1 import images as v1_images
+
+        await v1_images.ensure_local_track_cover(track_id, target, allow_itunes_fallback=False)
+    except Exception:
+        log.warning("cover cache failed for track %s", track_id, exc_info=True)
+
+    # Refresh 3 working WebM Opus profiles (160/96/64 kbps) asynchronously.
+    try:
+        from . import transcode
+
+        transcode.cleanup_track_transcodes(track_id)
+        transcode.enqueue_transcode(track_id, target)
+    except Exception:
+        log.debug("transcode enqueue skipped for track %s", track_id, exc_info=True)
     return target
 
 

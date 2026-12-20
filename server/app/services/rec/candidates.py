@@ -10,6 +10,7 @@ from ... import db
 from ..genres import family_set, genre_families
 from .audio_embed import pad_to_column
 from .features import cosine, feature_vector, load_corpus_stats
+from .queue import MODEL_VERSIONS
 from .scoring import Candidate
 
 if TYPE_CHECKING:
@@ -195,12 +196,13 @@ async def _audio_vec_neighbors(
         SELECT e.track_id AS id
         FROM track_emb_audio e
         JOIN tracks t ON t.id = e.track_id
-        WHERE {LOCAL} {exc_clause} {tid_clause}
+        WHERE e.model_version = :mv AND {LOCAL} {exc_clause} {tid_clause}
         ORDER BY e.vec <=> CAST(:v AS vector)
         LIMIT :l
         """,
         {
             "u": user_id,
+            "mv": MODEL_VERSIONS["audio"],
             "v": padded,
             "l": limit,
             "exc": exclude_genres or [],
@@ -227,12 +229,13 @@ async def _text_vec_neighbors(
         SELECT e.track_id AS id, (1.0 - (e.vec <=> CAST(:v AS vector))) AS sim
         FROM track_emb_text e
         JOIN tracks t ON t.id = e.track_id
-        WHERE {LOCAL} {exc_clause} {tid_clause}
+        WHERE e.model_version = :mv AND {LOCAL} {exc_clause} {tid_clause}
         ORDER BY e.vec <=> CAST(:v AS vector)
         LIMIT :l
         """,
         {
             "u": user_id,
+            "mv": MODEL_VERSIONS["text"],
             "v": lit,
             "l": limit,
             "exc": exclude_genres or [],
@@ -947,13 +950,15 @@ async def collect(user_id: int, profile: dict, limit: int = 500) -> list[Candida
     return cands
 
 
-async def neighbours(track_id: int, limit: int = 150, user_id: int | None = None) -> list[int]:
+async def cooc_neighbours_with_weight(
+    track_id: int, limit: int = 150, user_id: int | None = None
+) -> dict[int, float]:
     dis_clause = (
         "AND NOT EXISTS (SELECT 1 FROM dislikes d WHERE d.user_id = :u AND d.track_id = t.id)"
         if user_id is not None
         else ""
     )
-    return await _ids(
+    rows = await db.fetch_all(
         f"""
         SELECT q.id, SUM(q.w) AS w
         FROM (
@@ -971,12 +976,21 @@ async def neighbours(track_id: int, limit: int = 150, user_id: int | None = None
         """,
         {"s": track_id, "l": limit, "u": user_id},
     )
+    if not rows:
+        return {}
+    peak = max(float(r["w"]) for r in rows) or 1.0
+    return {int(r["id"]): min(1.0, max(0.0, float(r["w"]) / peak)) for r in rows}
+
+
+async def neighbours(track_id: int, limit: int = 150, user_id: int | None = None) -> list[int]:
+    return list((await cooc_neighbours_with_weight(track_id, limit=limit, user_id=user_id)).keys())
 
 
 async def audio_neighbours(user_id: int, track_id: int, limit: int = 150) -> list[int]:
     """Local tracks that SOUND like the seed — pgvector HNSW over `track_emb_audio`."""
     emb_row = await db.fetch_one(
-        "SELECT vec::text AS vec FROM track_emb_audio WHERE track_id = :s", {"s": track_id}
+        "SELECT vec::text AS vec FROM track_emb_audio WHERE track_id = :s AND model_version = :mv",
+        {"s": track_id, "mv": MODEL_VERSIONS["audio"]},
     )
     if emb_row and emb_row.get("vec"):
         rows = await _ids(
@@ -984,11 +998,11 @@ async def audio_neighbours(user_id: int, track_id: int, limit: int = 150) -> lis
             SELECT e.track_id AS id
             FROM track_emb_audio e
             JOIN tracks t ON t.id = e.track_id
-            WHERE e.track_id <> :s AND {LOCAL}
+            WHERE e.track_id <> :s AND e.model_version = :mv AND {LOCAL}
             ORDER BY e.vec <=> CAST(:v AS vector)
             LIMIT :l
             """,
-            {"u": user_id, "s": track_id, "v": emb_row["vec"], "l": limit},
+            {"u": user_id, "s": track_id, "mv": MODEL_VERSIONS["audio"], "v": emb_row["vec"], "l": limit},
         )
         if rows:
             return rows
@@ -1019,24 +1033,37 @@ async def audio_neighbours(user_id: int, track_id: int, limit: int = 150) -> lis
     return [track for _, track in scored[:limit]]
 
 
-async def text_neighbours(user_id: int, track_id: int, limit: int = 150) -> list[int]:
-    """Local tracks semantically close to `track_id` via `track_emb_text` HNSW."""
+async def text_neighbours_with_sim(
+    user_id: int, track_id: int, limit: int = 150
+) -> dict[int, float]:
+    """Local tracks semantically close to `track_id` with real cosine similarity."""
     emb_row = await db.fetch_one(
-        "SELECT vec::text AS vec FROM track_emb_text WHERE track_id = :s", {"s": track_id}
+        "SELECT vec::text AS vec FROM track_emb_text WHERE track_id = :s AND model_version = :mv",
+        {"s": track_id, "mv": MODEL_VERSIONS["text"]},
     )
     if not emb_row or not emb_row.get("vec"):
-        return []
-    return await _ids(
+        return {}
+    rows = await db.fetch_all(
         f"""
-        SELECT e.track_id AS id
+        SELECT e.track_id AS id, (1.0 - (e.vec <=> CAST(:v AS vector))) AS sim
         FROM track_emb_text e
         JOIN tracks t ON t.id = e.track_id
-        WHERE e.track_id <> :s AND {LOCAL}
+        WHERE e.track_id <> :s AND e.model_version = :mv AND {LOCAL}
         ORDER BY e.vec <=> CAST(:v AS vector)
         LIMIT :l
         """,
-        {"u": user_id, "s": track_id, "v": emb_row["vec"], "l": limit},
+        {"u": user_id, "s": track_id, "mv": MODEL_VERSIONS["text"], "v": emb_row["vec"], "l": limit},
     )
+    return {
+        int(r["id"]): float(r["sim"])
+        for r in rows
+        if r.get("id") is not None and r.get("sim") is not None
+    }
+
+
+async def text_neighbours(user_id: int, track_id: int, limit: int = 150) -> list[int]:
+    """Local tracks semantically close to `track_id` via `track_emb_text` HNSW."""
+    return list((await text_neighbours_with_sim(user_id, track_id, limit=limit)).keys())
 
 
 async def same_artist_or_genre(user_id: int, track_id: int, limit: int = 150) -> list[int]:

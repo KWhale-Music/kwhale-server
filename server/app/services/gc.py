@@ -107,7 +107,7 @@ async def run_gc() -> dict[str, int]:
     # 1. unlike-grace: files first (rows reference them)
     expired_files = await db.fetch_all(
         """
-        SELECT s.id, s.file_path
+        SELECT s.id, s.track_id, s.file_path
         FROM track_sources s
         WHERE s.connector = 'local'
           AND s.permanent = FALSE
@@ -136,6 +136,10 @@ async def run_gc() -> dict[str, int]:
                     stats["files_deleted"] += 1
                 except OSError as e:
                     log.warning("file delete %s: %s", p, e)
+        if row.get("track_id") is not None:
+            from . import transcode
+
+            transcode.cleanup_track_transcodes(int(row["track_id"]))
         await db.execute("DELETE FROM track_sources WHERE id = :i", {"i": row["id"]})
 
     # 2. ephemeral tracks (favorites, liked albums, playlists, and active embeds pin their tracks)
@@ -267,39 +271,43 @@ async def run_gc() -> dict[str, int]:
     stats["cache_deleted"] = await purge_search_cache()
 
     # 6. disposable covers. A cover is pinned while it belongs to a liked
-    # track, a liked album/artist, a local/downloaded track, a queued
-    # download, or an active embed widget. Everything else expires after the TTL.
+    # track, a playlist track, a liked album/artist, a local/downloaded track, a
+    # queued download, or an active embed widget. Everything else expires after the TTL.
     pinned_urls = """
-        SELECT t.cover_url AS url
+        SELECT btrim(t.cover_url) AS url
         FROM favorites f JOIN tracks t ON t.id = f.track_id
-        WHERE COALESCE(t.cover_url, '') <> ''
+        WHERE COALESCE(btrim(t.cover_url), '') <> ''
         UNION
-        SELECT m.cover_url AS url
+        SELECT btrim(m.cover_url) AS url
         FROM favorites f JOIN track_source_metadata m ON m.track_id = f.track_id
-        WHERE COALESCE(m.cover_url, '') <> ''
+        WHERE COALESCE(btrim(m.cover_url), '') <> ''
         UNION
-        SELECT t.cover_url AS url
+        SELECT btrim(t.cover_url) AS url
+        FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
+        WHERE COALESCE(btrim(t.cover_url), '') <> ''
+        UNION
+        SELECT btrim(t.cover_url) AS url
         FROM tracks t JOIN track_sources s
           ON s.track_id = t.id AND s.connector = 'local'
-        WHERE COALESCE(t.cover_url, '') <> ''
+        WHERE COALESCE(btrim(t.cover_url), '') <> ''
         UNION
-        SELECT a.cover_url AS url
+        SELECT btrim(a.cover_url) AS url
         FROM favorite_albums fa JOIN albums a ON a.id = fa.album_id
-        WHERE COALESCE(a.cover_url, '') <> ''
+        WHERE COALESCE(btrim(a.cover_url), '') <> ''
         UNION
-        SELECT ar.cover_url AS url
+        SELECT btrim(ar.cover_url) AS url
         FROM favorite_artists far JOIN artists ar ON ar.id = far.artist_id
-        WHERE COALESCE(ar.cover_url, '') <> ''
+        WHERE COALESCE(btrim(ar.cover_url), '') <> ''
         UNION
-        SELECT t.cover_url AS url
+        SELECT btrim(t.cover_url) AS url
         FROM download_jobs dj JOIN tracks t ON t.id = dj.track_id
-        WHERE COALESCE(t.cover_url, '') <> ''
+        WHERE COALESCE(btrim(t.cover_url), '') <> ''
         UNION
-        SELECT t.cover_url AS url
+        SELECT btrim(t.cover_url) AS url
         FROM embed_widget_tracks ewt
         JOIN embed_widgets ew ON ew.id = ewt.widget_id
         JOIN tracks t ON t.id = ewt.track_id
-        WHERE ew.active AND COALESCE(t.cover_url, '') <> ''
+        WHERE ew.active AND COALESCE(btrim(t.cover_url), '') <> ''
     """
     stats["images_deleted"] = await _delete_in_batches(
         f"""
@@ -310,7 +318,14 @@ async def run_gc() -> dict[str, int]:
             WHERE i.id <> 'placeholder'
               AND COALESCE(i.last_accessed_at, i.fetched_at, i.created_at)
                   < NOW() - make_interval(days => :ttl)
-              AND NOT EXISTS (SELECT 1 FROM pinned p WHERE p.url = i.source_url)
+              AND NOT EXISTS (SELECT 1 FROM pinned p WHERE p.url = btrim(i.source_url))
+              AND NOT (
+                  i.source_url LIKE 'local-art://%'
+                  AND EXISTS (
+                      SELECT 1 FROM tracks t
+                      WHERE 'local-art://' || t.id::text = i.source_url
+                  )
+              )
               AND NOT EXISTS (SELECT 1 FROM playlists pl WHERE pl.cover_image_id = i.id)
               AND NOT EXISTS (
                   SELECT 1 FROM share_links sl

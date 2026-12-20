@@ -396,7 +396,7 @@ async def test_scoring_profiles_calibration_and_weekly_releases(client, monkeypa
     try:
         active_preset = await mixes._user_active_preset(uid)
         assert active_preset in {"morning", "focus", "evening_chill", "night"}
-        updated_profiles = await stats.calibrate_scoring_profiles()
+        updated_profiles = await stats.calibrate_scoring_profiles(min_signals=5)
         assert updated_profiles >= 1
 
         res = await weekly_releases.run(force=True)
@@ -631,6 +631,14 @@ async def test_fast_local_search_and_personalized_genres(client, monkeypatch):
         await db.execute(
             "INSERT INTO track_sources (track_id, connector, external_id, quality_tier, available) VALUES (:t, 'local', :e, 100, TRUE)",
             {"t": t1, "e": f"loc-{slug}"},
+        )
+        await db.execute(
+            "INSERT INTO track_sources (track_id, connector, external_id, quality_tier, available) VALUES (:t, 'local', :e, 100, TRUE)",
+            {"t": t2, "e": f"loc-p1-{slug}"},
+        )
+        await db.execute(
+            "INSERT INTO track_sources (track_id, connector, external_id, quality_tier, available) VALUES (:t, 'local', :e, 100, TRUE)",
+            {"t": t3, "e": f"loc-p2-{slug}"},
         )
         await db.execute("INSERT INTO favorites (user_id, track_id) VALUES (:u, :t)", {"u": uid, "t": t1})
 

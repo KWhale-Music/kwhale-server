@@ -100,6 +100,164 @@ async def sanitize_all_cover_urls(dry_run: bool = False) -> dict[str, Any]:
     return {**stats, "dry_run": dry_run}
 
 
+async def repair_covers(dry_run: bool = False, *, recompress: bool = False) -> dict[str, Any]:
+    """Repair invalid URLs, backfill missing images rows, cache local covers, and optionally recompress to AVIF."""
+    from .v1 import images as v1_images
+
+    stats: dict[str, Any] = {
+        "junk_urls_nulled": 0,
+        "broken_images_deleted": 0,
+        "refs_backfilled": 0,
+        "local_checked": 0,
+        "local_repaired": 0,
+        "vk_eager_fetched": 0,
+        "recompressed": 0,
+        "bytes_before": 0,
+        "bytes_after": 0,
+        "dry_run": dry_run,
+    }
+
+    # 1. Null out non-http(s)/upload/local-art cover_urls and delete matching broken images rows.
+    for table in ("tracks", "albums", "artists"):
+        rows = await db.fetch_all(
+            f"""
+            SELECT id, cover_url FROM {table}
+            WHERE cover_url IS NOT NULL AND btrim(cover_url) <> ''
+              AND cover_url !~* '^(https?|upload|local-art)://'
+            """
+        )
+        for r in rows:
+            cleaned = sanitize_cover_url(r.get("cover_url"))
+            if cleaned is None:
+                stats["junk_urls_nulled"] += 1
+                if not dry_run:
+                    await db.execute(
+                        f"UPDATE {table} SET cover_url = NULL WHERE id = :i",
+                        {"i": r["id"]},
+                    )
+    broken_imgs = await db.fetch_one(
+        """
+        SELECT COUNT(*) AS n FROM images
+        WHERE id <> 'placeholder'
+          AND source_url !~* '^(https?|upload|local-art)://'
+        """
+    )
+    stats["broken_images_deleted"] = int((broken_imgs or {}).get("n") or 0)
+    if stats["broken_images_deleted"] and not dry_run:
+        await db.execute(
+            """
+            DELETE FROM images
+            WHERE id <> 'placeholder'
+              AND source_url !~* '^(https?|upload|local-art)://'
+            """
+        )
+
+    # 2. Backfill missing images rows for local, favorite, and playlist tracks.
+    url_rows = await db.fetch_all(
+        """
+        SELECT DISTINCT btrim(t.cover_url) AS url
+        FROM tracks t
+        WHERE COALESCE(btrim(t.cover_url), '') <> ''
+          AND (
+              EXISTS (SELECT 1 FROM track_sources s WHERE s.track_id = t.id AND s.connector = 'local' AND s.available)
+              OR EXISTS (SELECT 1 FROM favorites f WHERE f.track_id = t.id)
+              OR EXISTS (SELECT 1 FROM playlist_tracks pt WHERE pt.track_id = t.id)
+          )
+        """
+    )
+    urls = [str(r["url"]) for r in url_rows if r.get("url")]
+    stats["refs_backfilled"] = len(urls)
+    if urls and not dry_run:
+        for i in range(0, len(urls), 500):
+            await v1_images.image_refs_batch(urls[i : i + 500])
+
+    # 3. Guarantee cached cover for local tracks missing cover_url or with images.data IS NULL.
+    missing_local = await db.fetch_all(
+        """
+        SELECT t.id,
+               (SELECT s.file_path FROM track_sources s
+                WHERE s.track_id = t.id AND s.connector = 'local' AND s.available
+                ORDER BY s.id DESC LIMIT 1) AS file_path
+        FROM tracks t
+        WHERE EXISTS (
+            SELECT 1 FROM track_sources s
+            WHERE s.track_id = t.id AND s.connector = 'local' AND s.available
+        )
+        AND (
+            COALESCE(btrim(t.cover_url), '') = ''
+            OR NOT EXISTS (
+                SELECT 1 FROM images i
+                WHERE btrim(i.source_url) = btrim(t.cover_url) AND i.data IS NOT NULL
+            )
+        )
+        ORDER BY t.id
+        """
+    )
+    stats["local_checked"] = len(missing_local)
+    if missing_local and not dry_run:
+        sem = asyncio.Semaphore(6)
+
+        async def _fix_one(item: dict[str, Any]) -> bool:
+            async with sem:
+                got = await v1_images.ensure_local_track_cover(
+                    int(item["id"]), item.get("file_path")
+                )
+                return bool(got)
+
+        results = await asyncio.gather(*(_fix_one(r) for r in missing_local), return_exceptions=True)
+        stats["local_repaired"] = sum(1 for r in results if r is True)
+
+    # 4. Eagerly fetch remaining un-cached vkuserphoto.ru images.
+    vk_rows = await db.fetch_all(
+        """
+        SELECT id FROM images
+        WHERE data IS NULL AND source_url ILIKE '%vkuserphoto%'
+        """
+    )
+    stats["vk_eager_fetched"] = len(vk_rows)
+    if vk_rows and not dry_run:
+        sem = asyncio.Semaphore(4)
+
+        async def _fetch_vk(iid: str) -> None:
+            async with sem:
+                try:
+                    await v1_images._load(iid)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        await asyncio.gather(*(_fetch_vk(str(r["id"])) for r in vk_rows))
+
+    # 5. Optional AVIF recompression of oversized or non-AVIF stored images (>150 KB or non-AVIF).
+    if recompress:
+        img_rows = await db.fetch_all(
+            """
+            SELECT id, octet_length(data) AS sz, mime FROM images
+            WHERE id <> 'placeholder' AND data IS NOT NULL
+              AND (octet_length(data) > 153600 OR COALESCE(mime, '') <> 'image/avif')
+            ORDER BY id
+            """
+        )
+        if dry_run:
+            stats["recompressed"] = len(img_rows)
+            stats["bytes_before"] = sum(int(r["sz"] or 0) for r in img_rows)
+        else:
+            for r in img_rows:
+                full = await db.fetch_one("SELECT data FROM images WHERE id = :i", {"i": r["id"]})
+                if not full or not full.get("data"):
+                    continue
+                raw = bytes(full["data"])
+                before = len(raw)
+                try:
+                    after, _mime = await v1_images.recompress_image_row(str(r["id"]), raw)
+                    stats["bytes_before"] += before
+                    stats["bytes_after"] += after
+                    stats["recompressed"] += 1
+                except Exception:  # noqa: BLE001
+                    continue
+
+    return stats
+
+
 async def localize_track_artists(dry_run: bool = False) -> dict[str, Any]:
     """Upgrade track artist display names against best canonical names in `artists` (strict keys only)."""
     artist_rows = await db.fetch_all("SELECT id, name FROM artists ORDER BY id")
@@ -387,6 +545,9 @@ async def _cli() -> None:
     parser.add_argument("--identity", action="store_true", help="backfill tracks.identity_hash")
     parser.add_argument("--recompute-identity", action="store_true", help="recompute all tracks.identity_hash")
     parser.add_argument("--sanitize-covers", action="store_true", help="fix nested dzcdn.net cover URLs")
+    parser.add_argument("--sanitize-covers", action="store_true", help="fix malformed nested dzcdn.net cover URLs")
+    parser.add_argument("--repair-covers", action="store_true", help="clean junk URLs, backfill and cache local track covers")
+    parser.add_argument("--recompress-covers", action="store_true", help="re-encode oversized/non-AVIF stored covers to AVIF")
     parser.add_argument("--localize-artists", action="store_true", help="upgrade track artist names to canonical Cyrillic/mixed-case")
     parser.add_argument("--genres", action="store_true", help="backfill tracks.genres_norm families")
     parser.add_argument("--valence", action="store_true", help="recompute track_features.valence")
@@ -418,6 +579,8 @@ async def _cli() -> None:
         args.identity,
         args.recompute_identity,
         args.sanitize_covers,
+        args.repair_covers,
+        args.recompress_covers,
         args.localize_artists,
         args.genres,
         args.valence,
@@ -450,6 +613,10 @@ async def _cli() -> None:
             result["valence"] = await backfill_valence(dry_run=args.dry_run)
         if args.sanitize_covers:
             result["sanitize_covers"] = await sanitize_all_cover_urls(dry_run=args.dry_run)
+        if args.repair_covers or args.recompress_covers:
+            result["repair_covers"] = await repair_covers(
+                dry_run=args.dry_run, recompress=args.recompress_covers
+            )
         if args.localize_artists:
             result["localize_artists"] = await localize_track_artists(dry_run=args.dry_run)
         if do_identity or args.recompute_identity:

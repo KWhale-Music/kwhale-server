@@ -122,9 +122,22 @@ async def _stream_track_response(
     *,
     head_only: bool,
     compat: bool = False,
+    quality: str = "original",
+    via_query_override: bool = False,
 ) -> Response:
+    from ..services import transcode
+
+    canon_quality = transcode.normalize_quality(quality)
+    if canon_quality is None:
+        raise ProblemError(400, "validation_failed", "invalid audio quality profile")
     signed = bool(getattr(request.state, "media_signed", False))
     cache_control = "public, max-age=3600" if signed else "private, max-age=3600"
+    accel_override: str | None = None
+    # Prague Edge keys /v1/tracks/*/stream strictly by $uri path (ignoring ?quality=).
+    # Never let a non-original query override populate the shared /stream slice cache.
+    if via_query_override and canon_quality != "original":
+        cache_control = "private, no-store"
+        accel_override = "0"
     ua = (request.headers.get("user-agent") or "").lower()
     use_compat = bool(compat or ("lavaplayer" in ua))
     return await stream_service.stream_response(
@@ -133,6 +146,8 @@ async def _stream_track_response(
         head_only=head_only,
         cache_control=cache_control,
         compat=use_compat,
+        quality=canon_quality,
+        accel_expires_override=accel_override,
     )
 
 
@@ -141,11 +156,18 @@ async def stream_track(
     trackId: str,
     request: Request,
     compat: bool = Query(False),
+    quality: str = Query("original"),
     range_header: Annotated[str | None, Header(alias="Range")] = None,
     user: dict = Depends(media_access),
 ) -> Response:
     return await _stream_track_response(
-        trackId, request, range_header, head_only=False, compat=compat
+        trackId,
+        request,
+        range_header,
+        head_only=False,
+        compat=compat,
+        quality=quality,
+        via_query_override=(quality != "original"),
     )
 
 
@@ -154,11 +176,60 @@ async def head_stream_track(
     trackId: str,
     request: Request,
     compat: bool = Query(False),
+    quality: str = Query("original"),
     range_header: Annotated[str | None, Header(alias="Range")] = None,
     user: dict = Depends(media_access),
 ) -> Response:
     return await _stream_track_response(
-        trackId, request, range_header, head_only=True, compat=compat
+        trackId,
+        request,
+        range_header,
+        head_only=True,
+        compat=compat,
+        quality=quality,
+        via_query_override=(quality != "original"),
+    )
+
+
+@router.get("/tracks/{trackId}/stream/{quality}", tags=["tracks"])
+async def stream_track_quality(
+    trackId: str,
+    quality: str,
+    request: Request,
+    range_header: Annotated[str | None, Header(alias="Range")] = None,
+    user: dict = Depends(media_access),
+) -> Response:
+    if quality not in ("high", "normal", "low"):
+        raise ProblemError(400, "validation_failed", "invalid audio quality profile")
+    return await _stream_track_response(
+        trackId,
+        request,
+        range_header,
+        head_only=False,
+        compat=False,
+        quality=quality,
+        via_query_override=False,
+    )
+
+
+@router.head("/tracks/{trackId}/stream/{quality}", tags=["tracks"], include_in_schema=False)
+async def head_stream_track_quality(
+    trackId: str,
+    quality: str,
+    request: Request,
+    range_header: Annotated[str | None, Header(alias="Range")] = None,
+    user: dict = Depends(media_access),
+) -> Response:
+    if quality not in ("high", "normal", "low"):
+        raise ProblemError(400, "validation_failed", "invalid audio quality profile")
+    return await _stream_track_response(
+        trackId,
+        request,
+        range_header,
+        head_only=True,
+        compat=False,
+        quality=quality,
+        via_query_override=False,
     )
 
 
@@ -188,8 +259,17 @@ async def get_track_stream_link(
 
 
 @router.get("/tracks/{trackId}/download", tags=["tracks"])
-async def download_track(trackId: str, user: dict = Depends(current_user)) -> Response:
-    return await stream_service.download_response(parse_id(trackId, "trackId"))
+async def download_track(
+    trackId: str,
+    quality: str = Query("original"),
+    user: dict = Depends(current_user),
+) -> Response:
+    from ..services import transcode
+
+    canon_quality = transcode.normalize_quality(quality)
+    if canon_quality is None:
+        raise ProblemError(400, "validation_failed", "invalid audio quality profile")
+    return await stream_service.download_response(parse_id(trackId, "trackId"), quality=canon_quality)
 
 
 @router.get("/tracks/{trackId}/lyrics", response_model=Lyrics, tags=["tracks"])

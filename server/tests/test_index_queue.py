@@ -62,7 +62,7 @@ async def test_force_requeues_done_audio_and_tags_after_dsp_change():
 
 
 @pytest.mark.asyncio
-async def test_catalog_upsert_enqueues_text():
+async def test_catalog_upsert_skips_ephemeral_text_enqueue():
     meta = TrackMeta(
         connector="yandex",
         external_id="auto-text-1",
@@ -78,7 +78,8 @@ async def test_catalog_upsert_enqueues_text():
         "SELECT kind FROM index_jobs WHERE track_id = :t",
         {"t": ids[0]},
     )
-    assert [r["kind"] for r in rows] == ["text"]
+    # Ephemeral non-local catalog/search results must NOT flood text embeddings.
+    assert rows == []
 
 
 @pytest.mark.asyncio

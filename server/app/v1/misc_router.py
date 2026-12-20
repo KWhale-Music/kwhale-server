@@ -41,6 +41,8 @@ from .schemas import (
     PlaylistReorder,
     PlaylistsPage,
     PromptMixRequest,
+    ShuffleRequest,
+    ShuffleResponse,
     TrackRecommendation,
     TrackRecommendationsPage,
     TracksPage,
@@ -259,6 +261,10 @@ async def genres(user: dict = Depends(current_user)) -> GenresResponse:
         """
         SELECT genre, COUNT(*) AS n FROM tracks
         WHERE genre IS NOT NULL AND genre <> ''
+          AND EXISTS (
+              SELECT 1 FROM track_sources s
+              WHERE s.track_id = tracks.id AND s.connector = 'local' AND s.available
+          )
         GROUP BY genre ORDER BY n DESC, lower(genre) LIMIT 150
         """
     )
@@ -283,6 +289,23 @@ async def genres(user: dict = Depends(current_user)) -> GenresResponse:
         reverse=True,
     )
     return GenresResponse(items=[item[2] for item in ranked[:50]])
+
+
+@router.post("/recommendations/shuffle", response_model=ShuffleResponse)
+async def smart_shuffle_endpoint(
+    body: ShuffleRequest, user: dict = Depends(current_user)
+) -> ShuffleResponse:
+    track_ids: list[int] = []
+    for raw in body.track_ids:
+        track_ids.append(parse_id(raw, "trackId"))
+    seed_tid = parse_id(body.seed_track_id, "seedTrackId") if body.seed_track_id else None
+    ordered = await rec_mixes.smart_shuffle(
+        int(user["id"]),
+        track_ids,
+        seed_track_id=seed_tid,
+        seed=body.seed,
+    )
+    return ShuffleResponse(track_ids=[str(tid) for tid in ordered])
 
 
 @router.get("/recommendations/onboarding", response_model=Onboarding)

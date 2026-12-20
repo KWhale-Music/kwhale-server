@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import OrderedDict
 from typing import Any
 
 from .. import db
@@ -21,12 +22,14 @@ from .track_upsert import upsert_track_metas_bulk
 log = logging.getLogger("kwhale.artists")
 
 _DETAIL_TTL_SECONDS = 60.0
-_detail_cache: dict[int, tuple[float, list[dict[str, Any]], list[int]]] = {}
-_latest_cache: dict[int, tuple[float, dict[str, Any] | None]] = {}
+_CACHE_MAX = 512
+_detail_cache: OrderedDict[int, tuple[float, list[dict[str, Any]], list[int]]] = OrderedDict()
+_latest_cache: OrderedDict[int, tuple[float, dict[str, Any] | None]] = OrderedDict()
 
 
 def clear_detail_cache() -> None:
     _detail_cache.clear()
+    _latest_cache.clear()
 
 
 async def _best_effort(coro, default, seconds: float = 2.0):
@@ -108,7 +111,32 @@ async def artist_dto_by_ids(
         with_content = [r for r in rows if r.get("has_content")]
         rows = with_content or rows
     favorites = await favorite_artist_ids(user_id, artist_ids) if user_id else set()
-    by_id = {r["id"]: r for r in rows}
+    missing_cover_ids = [
+        int(r["id"]) for r in rows if not (r.get("cover_url") or "").strip()
+    ]
+    album_covers: dict[int, str] = {}
+    if missing_cover_ids:
+        cov_rows = await db.fetch_all(
+            """
+            SELECT DISTINCT ON (artist_id) artist_id, cover_url
+            FROM albums
+            WHERE artist_id = ANY(:ids)
+              AND COALESCE(btrim(cover_url), '') <> ''
+            ORDER BY artist_id, year DESC NULLS LAST, id DESC
+            """,
+            {"ids": missing_cover_ids},
+        )
+        album_covers = {
+            int(cr["artist_id"]): str(cr["cover_url"]).strip()
+            for cr in cov_rows
+            if cr.get("cover_url")
+        }
+    by_id: dict[int, dict[str, Any]] = {}
+    for r in rows:
+        rid = int(r["id"])
+        if not (r.get("cover_url") or "").strip() and rid in album_covers:
+            r = {**r, "cover_url": album_covers[rid]}
+        by_id[rid] = r
     return [
         artist_dto(by_id[i], in_library=False, is_favorite=i in favorites)
         for i in artist_ids
@@ -153,6 +181,7 @@ async def get_artist(
     now = time.monotonic()
     cached = _detail_cache.get(artist_id)
     if cached is not None and now - cached[0] < _DETAIL_TTL_SECONDS:
+        _detail_cache.move_to_end(artist_id)
         album_items, all_track_ids = cached[1], cached[2]
     else:
         album_ids = await _artist_album_ids(row["name"])
@@ -183,6 +212,9 @@ async def get_artist(
 
         album_items = await _album_dtos(album_ids)
         _detail_cache[artist_id] = (now, album_items, all_track_ids)
+        _detail_cache.move_to_end(artist_id)
+        while len(_detail_cache) > _CACHE_MAX:
+            _detail_cache.popitem(last=False)
 
     top_tracks = await build_track_dtos(all_track_ids[:track_limit], user_id)
     favorite = await db.fetch_one(
@@ -493,6 +525,7 @@ async def schedule_artist_sync_if_due(artist_id: int) -> None:
 async def _latest_release(artist_id: int, artist_name: str) -> dict[str, Any] | None:
     cached = _latest_cache.get(artist_id)
     if cached is not None and time.monotonic() - cached[0] < _DETAIL_TTL_SECONDS:
+        _latest_cache.move_to_end(artist_id)
         return cached[1]
     ids = await _artist_album_ids(artist_name)
     if not ids:
@@ -523,6 +556,9 @@ async def _latest_release(artist_id: int, artist_name: str) -> dict[str, Any] | 
             artist_id, row["title"], row["artist_name"]
         )
     _latest_cache[artist_id] = (time.monotonic(), dto)
+    _latest_cache.move_to_end(artist_id)
+    while len(_latest_cache) > _CACHE_MAX:
+        _latest_cache.popitem(last=False)
     return dto
 
 

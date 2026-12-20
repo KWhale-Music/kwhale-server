@@ -42,9 +42,13 @@ async def overview() -> dict[str, Any]:
     embeddings = await db.fetch_one(
         """
         SELECT count(*) AS total,
-               count(*) FILTER (WHERE model_version = :v) AS v2_total,
-               max(indexed_at) AS last_indexed
-        FROM track_emb_text
+               count(*) FILTER (WHERE te.model_version = :v) AS v2_total,
+               max(te.indexed_at) AS last_indexed
+        FROM track_emb_text te
+        WHERE EXISTS (
+            SELECT 1 FROM track_sources s
+            WHERE s.track_id = te.track_id AND s.connector = 'local' AND s.available
+        )
         """,
         {"v": MODEL_VERSIONS["text"]},
     )

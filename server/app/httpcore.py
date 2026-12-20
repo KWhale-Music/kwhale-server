@@ -220,7 +220,43 @@ def connector_for_url(url: str) -> str:
         return "qobuz"
     if "byicloud.online" in u:
         return "icm"
+    if any(h in u for h in ("mzstatic.com", "itunes.apple.com")):
+        return "itunes"
     return "providers"
+
+
+def fallback_proxy_for(connector: str) -> tuple[bool, str | None]:
+    """Return (has_alt, alt_proxy) to retry image/CDN fetches toggling proxy vs direct."""
+    from .config import settings
+
+    current = proxy_for(connector)
+    if current:
+        return True, None
+    state = _init_runtime_proxy()
+    default_px = (state.get("default_proxy") or settings.vpn_proxy or "").strip()
+    if state.get("enabled") and default_px and default_px.lower() not in ("direct", "none", "off", "false", "0"):
+        return True, default_px
+    return False, None
+
+
+def client_with_proxy(proxy_url: str | None, *, headers: dict[str, str] | None = None) -> Any:
+    """Cached async client bound explicitly to proxy_url (or None for direct)."""
+    import httpx
+
+    cache_key = f"__explicit__::{proxy_url or 'direct'}"
+    c = _clients.get(cache_key)
+    if c is None or c.is_closed:
+        merged = {"User-Agent": CHROME_UA, "Accept": "*/*"}
+        if headers:
+            merged.update(headers)
+        c = httpx.AsyncClient(
+            timeout=30.0,
+            follow_redirects=True,
+            proxy=proxy_url,
+            headers=merged,
+        )
+        _clients[cache_key] = c
+    return c
 
 
 def client(connector: str, *, headers: dict[str, str] | None = None) -> Any:

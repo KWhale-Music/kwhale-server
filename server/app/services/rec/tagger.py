@@ -431,14 +431,31 @@ def parse_llm_json(raw: str) -> dict[str, Any]:
     return parsed
 
 
+_llm_consecutive_failures = 0
+_llm_cooldown_until = 0.0
+_LLM_FAILURE_THRESHOLD = 3
+_LLM_COOLDOWN_SEC = 120.0
+
+
+def reset_llm_circuit_breaker() -> None:
+    global _llm_consecutive_failures, _llm_cooldown_until
+    _llm_consecutive_failures = 0
+    _llm_cooldown_until = 0.0
+
+
 async def tag_batch(
     rows: list[dict[str, Any]],
     *,
     api_key: str | None = None,
     endpoint: str | None = None,
     model: str | None = None,
+    _depth: int = 0,
 ) -> dict[int, dict[str, Any]]:
-    """Tag a batch of track rows via LLM with automatic heuristic fallback."""
+    """Tag a batch of track rows via LLM with bounded split retry and circuit breaker."""
+    import time
+
+    global _llm_consecutive_failures, _llm_cooldown_until
+
     heuristics: dict[int, dict[str, Any]] = {
         int(r["track_id"]): heuristic_tags(r) for r in rows
     }
@@ -446,6 +463,9 @@ async def tag_batch(
     base_url = (endpoint or "").strip() or settings.deepseek_base_url
     mdl = (model or "").strip() or settings.deepseek_model
     if not key or not rows:
+        return heuristics
+    if time.monotonic() < _llm_cooldown_until:
+        log.debug("LLM tagger circuit breaker open; using heuristics for %s rows", len(rows))
         return heuristics
 
     payload_items = [_track_prompt_item(r) for r in rows]
@@ -480,17 +500,40 @@ async def tag_batch(
                 continue
             if tid in out:
                 out[tid] = _merge_llm_with_heuristic(item, out[tid])
+        _llm_consecutive_failures = 0
+        _llm_cooldown_until = 0.0
         return out
-    except (httpx.TimeoutException, json.JSONDecodeError, ValueError) as exc:
-        if len(rows) > 1:
-            log.warning("LLM batch (%s rows) failed (%s); retrying split halves", len(rows), exc)
+    except (httpx.TimeoutException, httpx.HTTPStatusError, json.JSONDecodeError, ValueError) as exc:
+        is_rate_or_srv = isinstance(exc, httpx.TimeoutException) or (
+            isinstance(exc, httpx.HTTPStatusError)
+            and exc.response.status_code in (429, 500, 502, 503, 504)
+        )
+        if is_rate_or_srv:
+            _llm_consecutive_failures += 1
+            if _llm_consecutive_failures >= _LLM_FAILURE_THRESHOLD:
+                _llm_cooldown_until = time.monotonic() + _LLM_COOLDOWN_SEC
+                log.warning(
+                    "LLM tagger circuit breaker opened for %ss after %s failures",
+                    int(_LLM_COOLDOWN_SEC),
+                    _llm_consecutive_failures,
+                )
+                return heuristics
+        if _depth < 1 and len(rows) >= 2 and not isinstance(exc, httpx.HTTPStatusError):
+            log.warning("LLM batch (%s rows) failed (%s); retrying single split half", len(rows), exc)
             mid = len(rows) // 2
-            left = await tag_batch(rows[:mid], api_key=api_key, endpoint=endpoint, model=model)
-            right = await tag_batch(rows[mid:], api_key=api_key, endpoint=endpoint, model=model)
+            left = await tag_batch(
+                rows[:mid], api_key=api_key, endpoint=endpoint, model=model, _depth=_depth + 1
+            )
+            right = await tag_batch(
+                rows[mid:], api_key=api_key, endpoint=endpoint, model=model, _depth=_depth + 1
+            )
             return {**left, **right}
-        log.exception("LLM batch tagging failed; falling back to heuristic tags")
+        log.warning("LLM batch tagging failed (%s); falling back to heuristic tags", exc)
         return heuristics
     except Exception:
+        _llm_consecutive_failures += 1
+        if _llm_consecutive_failures >= _LLM_FAILURE_THRESHOLD:
+            _llm_cooldown_until = time.monotonic() + _LLM_COOLDOWN_SEC
         log.exception("LLM batch tagging failed; falling back to heuristic tags")
         return heuristics
 

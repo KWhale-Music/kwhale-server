@@ -209,18 +209,36 @@ async def _entity_index_refresh_loop() -> None:
             log.exception("background entity index refresh failed")
 
 
+_tasks: set[asyncio.Task] = set()
+
+
 async def start() -> None:
-    asyncio.create_task(_loop())
-    asyncio.create_task(_cache_cleanup_loop())
-    asyncio.create_task(_entity_index_refresh_loop())
-    asyncio.create_task(_dropbox_loop())
-    asyncio.create_task(_icm_loop())
-    asyncio.create_task(_vk_loop())
+    for coro in (
+        _loop(),
+        _cache_cleanup_loop(),
+        _entity_index_refresh_loop(),
+        _dropbox_loop(),
+        _icm_loop(),
+        _vk_loop(),
+    ):
+        task = asyncio.create_task(coro)
+        _tasks.add(task)
+        task.add_done_callback(_tasks.discard)
     log.info(
         "maintenance started (icm keepalive every %sh, dropbox poll %ss)",
         settings.icm_keepalive_hours,
         _DROPBOX_POLL,
     )
+
+
+async def stop() -> None:
+    tasks = list(_tasks)
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _tasks.clear()
 
 
 async def _loop() -> None:

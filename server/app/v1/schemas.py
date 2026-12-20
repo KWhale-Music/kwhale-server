@@ -326,6 +326,16 @@ class GenresResponse(ApiModel):
     items: list[Genre] = Field(default_factory=list)
 
 
+class ShuffleRequest(ApiModel):
+    track_ids: list[str] = Field(min_length=1, max_length=2000)
+    seed_track_id: str | None = None
+    seed: int | None = None
+
+
+class ShuffleResponse(ApiModel):
+    track_ids: list[str] = Field(default_factory=list)
+
+
 class HistoryEntry(ApiModel):
     track: Track
     played_at: str

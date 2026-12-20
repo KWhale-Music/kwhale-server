@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import OrderedDict
 from typing import Any
 
 from .. import db
@@ -26,7 +27,8 @@ log = logging.getLogger("kwhale.albums")
 # sequential network round-trips on EVERY open (~5 s for a single). The cache
 # is invalidated whenever a new source is linked or tracks are upserted.
 _TRACKLIST_TTL_SECONDS = 600.0
-_tracklist_cache: dict[int, tuple[float, list[int]]] = {}
+_TRACKLIST_CACHE_MAX = 512
+_tracklist_cache: OrderedDict[int, tuple[float, list[int]]] = OrderedDict()
 
 
 def clear_tracklist_cache(album_id: int | None = None) -> None:
@@ -310,6 +312,7 @@ async def _album_track_ids_cached(
     """Tracklist for the album page: multi-source online + local merge, bounded."""
     cached = _tracklist_cache.get(album_id)
     if cached is not None and time.monotonic() - cached[0] < _TRACKLIST_TTL_SECONDS:
+        _tracklist_cache.move_to_end(album_id)
         return cached[1]
 
     online_ids = await _best_effort(_lazy_online_tracklist(album_id), [], 4.5)
@@ -337,6 +340,9 @@ async def _album_track_ids_cached(
     )
     if track_ids:
         _tracklist_cache[album_id] = (time.monotonic(), track_ids)
+        _tracklist_cache.move_to_end(album_id)
+        while len(_tracklist_cache) > _TRACKLIST_CACHE_MAX:
+            _tracklist_cache.popitem(last=False)
     return track_ids
 
 

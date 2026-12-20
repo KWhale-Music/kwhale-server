@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import random
 import time
+from collections import OrderedDict
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -36,9 +38,51 @@ from .sequencer import sequence_discovery, sequence_playlist
 log = logging.getLogger("kwhale.rec.mixes")
 
 CACHE_TTL = 900.0
-_cache: dict[str, tuple[float, list[Scored]]] = {}
-_counts: dict[str, int] = {}
+_CACHE_MAX = 128
+_COUNTS_MAX = 512
+_cache: OrderedDict[str, tuple[float, list[Scored]]] = OrderedDict()
+_counts: OrderedDict[str, int] = OrderedDict()
 _warming: set[int] = set()
+_warm_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _cache_set(key: str, val: list[Scored]) -> None:
+    _cache[key] = (time.monotonic(), val)
+    _cache.move_to_end(key)
+    while len(_cache) > _CACHE_MAX:
+        _cache.popitem(last=False)
+
+
+def _count_set(key: str, count: int) -> None:
+    _counts[key] = count
+    _counts.move_to_end(key)
+    while len(_counts) > _COUNTS_MAX:
+        _counts.popitem(last=False)
+
+
+def _explore_in_windows(
+    items: list[Scored],
+    window_size: int,
+    *,
+    rate: float,
+    seed: int,
+    min_score_ratio: float,
+) -> list[Scored]:
+    if rate <= 0.0 or not items:
+        return list(items)
+    step = max(1, window_size)
+    out: list[Scored] = []
+    for idx in range(0, len(items), step):
+        chunk = items[idx : idx + step]
+        out.extend(
+            apply_exploration(
+                chunk,
+                rate=rate,
+                seed=seed + idx,
+                min_score_ratio=min_score_ratio,
+            )
+        )
+    return out
 
 _QEMB_CACHE_TTL = 3600.0
 _QEMB_CACHE_MAX = 512
@@ -302,7 +346,9 @@ async def list_mixes(user_id: int) -> list[dict]:
 
     if user_id not in _warming:
         _warming.add(user_id)
-        asyncio.create_task(_warm_counts(user_id, [i["id"] for i in items]))
+        task = asyncio.create_task(_warm_counts(user_id, [i["id"] for i in items]))
+        _warm_tasks.add(task)
+        task.add_done_callback(_warm_tasks.discard)
 
     return items
 
@@ -584,6 +630,7 @@ async def _assemble(
         cached = _cache.get(key)
         now = time.monotonic()
         if cached and now - cached[0] < CACHE_TTL:
+            _cache.move_to_end(key)
             return cached[1]
     else:
         now = time.monotonic()
@@ -621,7 +668,7 @@ async def _assemble(
         if plan is not None and (
             len(profile.get("artists") or {}) >= 3 or len(profile.get("seeds") or []) >= 5
         ):
-            boosted_blend = min(0.60, float(plan.taste_blend) + 0.18)
+            boosted_blend = min(0.40, float(plan.taste_blend) + 0.08)
             plan = plan.model_copy(update={"taste_blend": round(boosted_blend, 2)})
     elif kind == "discovery":
         base.update({"pref": 0.45, "ctx": 0.10, "novelty": 0.45})
@@ -654,9 +701,9 @@ async def _assemble(
         }
         scored = score_candidates(cands, radio_profile, profile.get("context") or {})
         scored = diversify(scored, max_per_artist=2, max_genre_share=0.75, target_size=50)
-        scored = sequence_playlist(scored[:50], arc="wave", seed=seed)
-        _cache[key] = (now, scored)
-        _counts[_count_key(user_id, mix_id)] = len(scored)
+        scored = sequence_playlist(scored[:50], arc="wave", seed=seed, lookahead_window=80)
+        _cache_set(key, scored)
+        _count_set(_count_key(user_id, mix_id), len(scored))
         return scored
 
     cands, _cooc = await candidates_service.collect_for_request(
@@ -733,10 +780,15 @@ async def _assemble(
             max_genre_share=cap_genre,
             target_size=plan.size,
         )
-        # Apply exploration only within high-relevance corridor of the selected mix
-        head = scored[: max(plan.size, min(len(scored), plan.size + 10))]
-        head = apply_exploration(head, rate=plan.exploration, seed=seed, min_score_ratio=0.75)
-        scored = sequence_playlist(head[: plan.size], arc=plan.arc, seed=seed) + scored[len(head) :]
+        if kind != "artist":
+            scored = _explore_in_windows(
+                scored,
+                plan.size,
+                rate=plan.exploration,
+                seed=seed,
+                min_score_ratio=0.75,
+            )
+            scored = sequence_playlist(scored, arc=plan.arc, seed=seed, lookahead_window=80)
     else:
         score_mode = "discovery" if kind == "discovery" else "personal"
         history_days = float(profile.get("history_days") or 60.0)
@@ -770,8 +822,8 @@ async def _assemble(
                 max_genre_share=cap_genre,
                 target_size=target_sz,
             )
-            head = sequence_discovery(scored[:target_sz], seed=seed, anchor_ratio=0.25)
-            scored = _cap_recent(head + scored[target_sz:], target_sz, days=3, share=0.1)
+            scored = sequence_discovery(scored, seed=seed, anchor_ratio=0.25)
+            scored = _cap_recent(scored, target_sz, days=3, share=0.1)
         else:
             scored = diversify(
                 scored,
@@ -779,48 +831,66 @@ async def _assemble(
                 max_genre_share=cap_genre,
                 target_size=target_sz,
             )
-            scored = apply_exploration(
-                scored,
-                rate=float(base.get("exploration", 0.2)),
-                seed=seed,
-                min_score_ratio=0.55,
-            )
             if kind != "artist":
-                head = sequence_playlist(scored[:target_sz], arc="wave", seed=seed)
-                scored = head + scored[target_sz:]
+                scored = _explore_in_windows(
+                    scored,
+                    target_sz,
+                    rate=float(base.get("exploration", 0.2)),
+                    seed=seed,
+                    min_score_ratio=0.55,
+                )
+                scored = sequence_playlist(scored, arc="wave", seed=seed, lookahead_window=80)
 
-    _cache[key] = (now, scored)
+    _cache_set(key, scored)
     if not prompt and plan_override is None:
-        _counts[_count_key(user_id, mix_id)] = len(scored)
+        _count_set(_count_key(user_id, mix_id), len(scored))
     return scored
 
 
 async def _assemble_similar_candidates(
     user_id: int, profile: dict[str, Any], track_id: int
 ) -> list[Candidate]:
-    audio_ids = await candidates_service.audio_neighbours(user_id, track_id, limit=120)
-    text_ids = await candidates_service.text_neighbours(user_id, track_id, limit=120)
-    cooc_ids = await candidates_service.neighbours(track_id, limit=100, user_id=user_id)
+    audio_ids = await candidates_service.audio_neighbours(user_id, track_id, limit=150)
+    text_sim_map = await candidates_service.text_neighbours_with_sim(user_id, track_id, limit=120)
+    cooc_weight_map = await candidates_service.cooc_neighbours_with_weight(
+        track_id, limit=100, user_id=user_id
+    )
+    text_ids = list(text_sim_map.keys())
+    cooc_ids = list(cooc_weight_map.keys())
     fallback_ids = (
         await candidates_service.same_artist_or_genre(user_id, track_id, limit=100)
         if len(audio_ids) + len(text_ids) < 20
         else []
     )
 
-    seen: set[int] = set()
+    # Reserve quotas per channel and interleave so cooc is never truncated away.
     unique: list[int] = []
-    for tid in audio_ids + text_ids + cooc_ids + fallback_ids:
-        if tid != track_id and tid not in seen:
+    seen: set[int] = {track_id}
+    for tid in audio_ids[:150]:
+        if tid not in seen:
             seen.add(tid)
             unique.append(tid)
+    for tid in text_ids[:120]:
+        if tid not in seen:
+            seen.add(tid)
+            unique.append(tid)
+    for tid in cooc_ids[:80]:
+        if tid not in seen:
+            seen.add(tid)
+            unique.append(tid)
+    for tid in fallback_ids:
+        if len(unique) >= 350:
+            break
+        if tid not in seen:
+            seen.add(tid)
+            unique.append(tid)
+    unique = unique[:350]
 
-    cands = await candidates_service.hydrate(user_id, profile, unique[:250])
+    cands = await candidates_service.hydrate(user_id, profile, unique)
     seed_list = await candidates_service.hydrate(user_id, profile, [track_id])
     seed_cand = seed_list[0] if seed_list else None
 
     audio_rank = {tid: 1.0 - (idx / max(1, len(audio_ids))) for idx, tid in enumerate(audio_ids)}
-    text_rank = {tid: 1.0 - (idx / max(1, len(text_ids))) for idx, tid in enumerate(text_ids)}
-    cooc_set = set(cooc_ids)
 
     seed_tags = set(
         (seed_cand.subgenres or []) + (seed_cand.moods or []) + (seed_cand.textures or [])
@@ -832,16 +902,114 @@ async def _assemble_similar_candidates(
         elif cand.track_id in audio_rank:
             cand.sim_audio = 2.0 * audio_rank[cand.track_id] - 1.0
 
-        if cand.track_id in text_rank:
-            cand.sim_text = 2.0 * text_rank[cand.track_id] - 1.0
-        if cand.track_id in cooc_set:
-            cand.cooc = 0.85
+        if cand.track_id in text_sim_map:
+            cand.sim_text = text_sim_map[cand.track_id]
+        if cand.track_id in cooc_weight_map:
+            cand.cooc = cooc_weight_map[cand.track_id]
         if seed_tags:
             c_tags = set((cand.subgenres or []) + (cand.moods or []) + (cand.textures or []))
             overlap = len(seed_tags & c_tags)
             if overlap:
                 cand.ref_sim = min(1.0, overlap / max(1.0, len(seed_tags)))
     return cands
+
+
+async def smart_shuffle(
+    user_id: int,
+    track_ids: list[int],
+    *,
+    seed_track_id: int | None = None,
+    seed: int | None = None,
+) -> list[int]:
+    """Recommendation-aware shuffle preserving the exact input multiset."""
+    if len(track_ids) <= 2:
+        return list(track_ids)
+    eff_seed = seed if seed is not None else random.SystemRandom().randint(1, 2**31 - 1)
+    profile = await profile_service.load_profile(user_id)
+    base = await _personalize_profile_params(
+        user_id,
+        profile,
+        await _load_profile_params(await _user_active_preset(user_id)),
+    )
+
+    unique_ids = list(dict.fromkeys(track_ids))
+    # Preserve exact multiplicity (e.g., if a user playlist contains duplicates).
+    counts_by_id: dict[int, int] = {}
+    for tid in track_ids:
+        counts_by_id[tid] = counts_by_id.get(tid, 0) + 1
+
+    hydrated = await candidates_service.hydrate(user_id, profile, unique_ids)
+    by_id = {c.track_id: c for c in hydrated}
+
+    seed_cand: Candidate | None = None
+    if seed_track_id is not None:
+        seed_cand = by_id.get(seed_track_id)
+        if seed_cand is None:
+            seed_rows = await candidates_service.hydrate(user_id, profile, [seed_track_id])
+            seed_cand = seed_rows[0] if seed_rows else None
+
+    cands: list[Candidate] = []
+    for tid in unique_ids:
+        cand = by_id.get(tid)
+        if cand is None:
+            cand = Candidate(track_id=tid, has_features=False)
+        elif seed_cand is not None and seed_cand.vec and cand.vec:
+            cand.sim_audio = cosine(seed_cand.vec, cand.vec)
+        cands.append(cand)
+
+    _attach_taste_vectors(cands, profile)
+    scored = score_candidates(
+        cands,
+        base,
+        profile.get("context") or {},
+        mode="personal",
+        history_days=float(profile.get("history_days") or 60.0),
+    )
+    if seed_cand is not None:
+        # Gently pull tracks closer to the seed track when toggling shuffle mid-play.
+        boosted: list[Scored] = []
+        for item in scored:
+            bonus = 0.0
+            if item.candidate.sim_audio is not None:
+                bonus = 0.12 * ((float(item.candidate.sim_audio) + 1.0) / 2.0)
+            boosted.append(
+                Scored(
+                    candidate=item.candidate,
+                    score=item.score + bonus,
+                    reason_code=item.reason_code,
+                    reason_detail=item.reason_detail,
+                )
+            )
+        boosted.sort(key=lambda s: s.score, reverse=True)
+        scored = boosted
+
+    reranked = probabilistic_rerank(scored, seed=eff_seed, temperature=0.11)
+    diversified = diversify(
+        reranked,
+        max_per_artist=2,
+        max_per_album=2,
+        max_genre_share=1.0,
+        target_size=40,
+    )
+    ordered_unique = sequence_playlist(
+        diversified,
+        arc="wave",
+        seed=eff_seed,
+        lookahead_window=80,
+    )
+
+    # Expand back to exact multiset: keep first pass spaced, append any duplicate occurrences.
+    out: list[int] = []
+    extras: list[int] = []
+    for item in ordered_unique:
+        tid = item.candidate.track_id
+        rem = counts_by_id.pop(tid, 0)
+        if rem > 0:
+            out.append(tid)
+            if rem > 1:
+                extras.extend([tid] * (rem - 1))
+    out.extend(extras)
+    return out
 
 
 async def build(
@@ -890,7 +1058,8 @@ async def similar(user_id: int, track_id: int, limit: int = 40) -> list[Scored]:
     }
     scored = score_candidates(cands, sim_profile, profile.get("context") or {})
     scored = diversify(scored, max_per_artist=2, max_genre_share=0.8, target_size=limit)
-    return sequence_playlist(scored[:limit], arc="steady", seed=track_id)
+    # Keep the #1 closest neighbor at slot 0 for track-similarity shelves.
+    return sequence_playlist(scored[:limit], arc="steady", seed=0)
 
 
 def reason_text(item: Scored) -> str:
