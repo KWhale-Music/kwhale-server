@@ -544,7 +544,6 @@ async def _cli() -> None:
     parser.add_argument("--album-types", action="store_true", help="backfill albums.album_type")
     parser.add_argument("--identity", action="store_true", help="backfill tracks.identity_hash")
     parser.add_argument("--recompute-identity", action="store_true", help="recompute all tracks.identity_hash")
-    parser.add_argument("--sanitize-covers", action="store_true", help="fix nested dzcdn.net cover URLs")
     parser.add_argument("--sanitize-covers", action="store_true", help="fix malformed nested dzcdn.net cover URLs")
     parser.add_argument("--repair-covers", action="store_true", help="clean junk URLs, backfill and cache local track covers")
     parser.add_argument("--recompress-covers", action="store_true", help="re-encode oversized/non-AVIF stored covers to AVIF")
