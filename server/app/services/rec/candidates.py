@@ -97,8 +97,9 @@ async def hydrate(
                (tf.track_id IS NOT NULL) AS has_tf,
                COALESCE(st.plays, 0)     AS plays,
                COALESCE(st.completes, 0) AS completes,
-               COALESCE(st.skips, 0)     AS skips,
-               COALESCE(st.repeats, 0)   AS repeats,
+               COALESCE(st.skips, 0)         AS skips,
+               COALESCE(st.skip_weight, 0) AS skip_weight,
+               COALESCE(st.repeats, 0)       AS repeats,
                st.last_played,
                (f.track_id IS NOT NULL)  AS liked
         FROM tracks t
@@ -166,6 +167,7 @@ async def hydrate(
             plays=int(row["plays"] or 0),
             completes=int(row["completes"] or 0),
             skips=int(row["skips"] or 0),
+            skip_weight=float(row["skip_weight"] or 0.0),
             repeats=int(row["repeats"] or 0),
             liked=bool(row.get("liked")),
             last_played=row.get("last_played"),
@@ -751,7 +753,7 @@ async def collect_for_request(
                           OR COALESCE(st.repeats, 0) > 0
                       )
                       AND NOT (
-                          COALESCE(st.skips, 0) >= 2
+                          COALESCE(st.skip_weight, 0.0) >= 1.4
                           AND COALESCE(st.completes, 0) = 0
                           AND f.track_id IS NULL
                       )

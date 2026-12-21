@@ -104,6 +104,7 @@ class Candidate:
     plays: int = 0
     completes: int = 0
     skips: int = 0
+    skip_weight: float | None = None
     repeats: int = 0
     liked: bool = False
     last_played: datetime | None = None
@@ -198,7 +199,8 @@ def pref_terms(candidate: Candidate) -> dict[str, float]:
             + (0.9 if candidate.liked else 0.0)
             + 0.15 * min(candidate.plays, 4)
         )
-        den = candidate.plays + 2.5 + 1.5 * candidate.skips
+        sk_w = candidate.skip_weight if candidate.skip_weight is not None else float(candidate.skips)
+        den = candidate.plays + 2.5 + 1.5 * sk_w
         terms["engagement"] = _clamp((num / den) * 1.4)
     return terms
 
@@ -521,7 +523,8 @@ def score_candidates(
         else:
             total = w_pref * pref_adj + w_ctx * ctx + w_novelty * nov
 
-        if candidate.skips >= 2 and candidate.completes == 0 and not candidate.liked:
+        sk_w = candidate.skip_weight if candidate.skip_weight is not None else float(candidate.skips)
+        if sk_w >= 1.4 and candidate.completes == 0 and not candidate.liked:
             total *= 0.3
             reason = "skipped"
         if candidate.skip_sim is not None and candidate.skip_sim > 0.92:

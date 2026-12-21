@@ -165,6 +165,9 @@ class Settings:
     # SoundCloud
     soundcloud_client_id: str = field(default_factory=lambda: _env("SOUNDCLOUD_CLIENT_ID"))
 
+    # MusicAPI (optional ISRC -> Spotify / Apple Music lookup for public Share links)
+    musicapi_client_id: str = field(default_factory=lambda: _env("MUSICAPI_CLIENT_ID"))
+
     # ── proxy / network routing (modular across machines) ─────────────────
     # Global switch: set PROXY_ENABLED=false when running on a host with system VPN
     proxy_enabled: bool = field(default_factory=lambda: _env_bool("PROXY_ENABLED", True))

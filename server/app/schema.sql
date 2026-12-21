@@ -728,6 +728,26 @@ SELECT user_id,
                      >= 0.85 * (payload->>'trackDurationMs')::double precision
              )
        ) AS skips,
+       COALESCE(SUM(
+           CASE
+               WHEN (payload->>'listenedMs') ~ '^\d+$'
+                AND (payload->>'trackDurationMs') ~ '^\d+$'
+                AND (payload->>'trackDurationMs')::bigint > 0
+               THEN CASE
+                   WHEN (payload->>'listenedMs')::double precision
+                        >= 0.85 * (payload->>'trackDurationMs')::double precision
+                   THEN 0.0
+                   ELSE POWER(
+                       GREATEST(0.0, 1.0 - LEAST(1.0,
+                           (payload->>'listenedMs')::double precision
+                           / (payload->>'trackDurationMs')::double precision
+                       )),
+                       1.5
+                   )
+               END
+               ELSE 0.6
+           END
+       ) FILTER (WHERE type = 'skip'), 0.0)::double precision AS skip_weight,
        COUNT(*) FILTER (WHERE type = 'repeat')   AS repeats,
        MAX(COALESCE(occurred_at, received_at)) FILTER (WHERE type IN ('play', 'complete', 'repeat')) AS last_played
 FROM events
@@ -738,10 +758,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS mv_user_track_stats_pk ON mv_user_track_stats 
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv_user_artist_stats AS
 SELECT s.user_id,
        an.artist_name,
-       SUM(s.plays)     AS plays,
-       SUM(s.completes) AS completes,
-       SUM(s.skips)     AS skips,
-       SUM(s.repeats)   AS repeats,
+       SUM(s.plays)       AS plays,
+       SUM(s.completes)   AS completes,
+       SUM(s.skips)       AS skips,
+       SUM(s.skip_weight) AS skip_weight,
+       SUM(s.repeats)     AS repeats,
        COUNT(*) FILTER (WHERE f.track_id IS NOT NULL) AS liked
 FROM mv_user_track_stats s
 JOIN tracks t ON t.id = s.track_id

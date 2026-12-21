@@ -14,6 +14,22 @@ log = logging.getLogger("kwhale.rec")
 _VIEWS = ("mv_user_track_stats", "mv_user_artist_stats", "mv_item_cooccurrence")
 
 
+def _event_skip_weight(ev_type: str, listened: Any, dur: Any) -> float:
+    """Continuous skip penalty in [0.0, 1.0]: (1 - ratio)^1.5, 0 at >=0.85, 0.6 if duration missing."""
+    if ev_type == "dislike":
+        return 1.0
+    if (
+        isinstance(listened, (int, float))
+        and isinstance(dur, (int, float))
+        and dur > 0
+    ):
+        ratio = max(0.0, min(1.0, float(listened) / float(dur)))
+        if ratio >= 0.85:
+            return 0.0
+        return (1.0 - ratio) ** 1.5
+    return 0.6
+
+
 def _preset_for_local_hour(hour: int) -> str:
     if 6 <= hour <= 11:
         return "morning"
@@ -113,7 +129,7 @@ async def refresh_mood_profiles() -> int:
         elif ev_type in ("skip", "dislike"):
             entry["neg_n"] += 1
             if explicit_mix:
-                penalty_w = 0.25
+                penalty_w = 0.25 * _event_skip_weight(ev_type, listened, dur)
                 for idx, v in enumerate(vec):
                     entry["pos_sum"][idx] -= penalty_w * v
 
@@ -178,11 +194,11 @@ async def calibrate_scoring_profiles(*, min_signals: int = 30) -> int:
         if isinstance(raw_p, dict):
             existing_params[str(er["label"])] = raw_p
 
-    mix_counts: dict[str, dict[str, int]] = {
-        label: {"pos": 0, "neg": 0} for label in PRESET_WEIGHTS
+    mix_counts: dict[str, dict[str, float]] = {
+        label: {"pos": 0.0, "neg": 0.0} for label in PRESET_WEIGHTS
     }
-    all_counts: dict[str, dict[str, int]] = {
-        label: {"pos": 0, "neg": 0} for label in PRESET_WEIGHTS
+    all_counts: dict[str, dict[str, float]] = {
+        label: {"pos": 0.0, "neg": 0.0} for label in PRESET_WEIGHTS
     }
     for row in rows:
         payload = row.get("payload") or {}
@@ -216,16 +232,17 @@ async def calibrate_scoring_profiles(*, min_signals: int = 30) -> int:
             and dur > 0
             and listened >= 0.85 * dur
         )
-        # Keep short manual skips (<5s) as genuine negative signals.
+        # Keep short manual skips as full negative signals, tapering toward 0 at 85%.
         is_pos = ev in ("complete", "like", "repeat") or implicit_complete
         target_labels = ["default"]
         if preset and preset in all_counts and preset != "default":
             target_labels.append(preset)
+        inc = 1.0 if is_pos else _event_skip_weight(ev, listened, dur)
         for lbl in target_labels:
             bucket_key = "pos" if is_pos else "neg"
-            all_counts[lbl][bucket_key] += 1
+            all_counts[lbl][bucket_key] += inc
             if mix_id:
-                mix_counts[lbl][bucket_key] += 1
+                mix_counts[lbl][bucket_key] += inc
 
     updated = 0
     for label, (_base_pref, base_ctx, base_nov) in PRESET_WEIGHTS.items():

@@ -146,7 +146,13 @@ async def _seed_entities() -> dict[str, int]:
 
 
 @pytest.mark.asyncio
-async def test_share_track_album_artist_canonical_and_connected_sources(client, admin_headers):
+async def test_share_track_album_artist_canonical_and_connected_sources(
+    client, admin_headers, monkeypatch
+):
+    async def _no_live(*_args, **_kwargs):
+        return {}
+
+    monkeypatch.setattr(share_service, "_resolve_live_track_links", _no_live)
     ids = await _seed_entities()
 
     # 1. Track share: canonical ID reuse + sliding TTL

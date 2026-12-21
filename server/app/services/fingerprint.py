@@ -39,6 +39,22 @@ def _read_existing_tags(filepath: Path) -> dict[str, Any]:
             pass
     date = _get("date")
     duration = int(mf.info.length) if getattr(mf, "info", None) and mf.info.length else None
+    isrc = _get("isrc") or _get("tsrc")
+    if not isrc:
+        try:
+            raw_mf = mutagen.File(str(filepath), easy=False)
+            if raw_mf is not None:
+                val = raw_mf.get("----:com.apple.iTunes:ISRC") or raw_mf.get("TSRC")
+                if val:
+                    item = val[0] if isinstance(val, list) else val
+                    if isinstance(item, bytes):
+                        isrc = item.decode("utf-8", errors="ignore").strip()
+                    elif hasattr(item, "text") and item.text:
+                        isrc = str(item.text[0]).strip()
+                    else:
+                        isrc = str(item).strip()
+        except Exception:  # noqa: S110 — best-effort raw ISRC tag read
+            pass
     return {
         "title": _get("title"),
         "artist": ", ".join(raw_artists) if len(raw_artists) > 1 else _get("artist"),
@@ -48,7 +64,7 @@ def _read_existing_tags(filepath: Path) -> dict[str, Any]:
         "track_number": track_number,
         "year": int(date[:4]) if date[:4].isdigit() else None,
         "genre": _get("genre"),
-        "isrc": _get("isrc") or _get("tsrc"),
+        "isrc": isrc or None,
         "duration": duration,
     }
 

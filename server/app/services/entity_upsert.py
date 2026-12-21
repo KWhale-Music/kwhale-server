@@ -29,7 +29,7 @@ from .normalize import (
 log = logging.getLogger("kwhale.entity")
 
 
-async def upsert_artist(meta: ArtistMeta) -> int:
+async def upsert_artist(meta: ArtistMeta, *, force_cover: bool = False) -> int:
     """Insert/merge an artist by normalized name; refresh source row."""
     cover = sanitize_cover_url(meta.cover_url)
     existing = await _artist_by_name(meta.name)
@@ -51,12 +51,19 @@ async def upsert_artist(meta: ArtistMeta) -> int:
             """
             UPDATE artists SET
                 name = COALESCE(NULLIF(:n, ''), name),
-                cover_url = COALESCE(:c, cover_url),
+                cover_url = CASE
+                    WHEN CAST(:fc AS boolean)
+                         OR cover_url IS NULL
+                         OR cover_url = ''
+                         OR cover_url LIKE '%vkuserphoto.ru%'
+                    THEN COALESCE(:c, cover_url)
+                    ELSE cover_url
+                END,
                 genre = COALESCE(:g, genre),
                 last_seen_at = NOW()
             WHERE id = :i
             """,
-            {"n": new_name, "c": cover, "g": meta.genre, "i": artist_id},
+            {"n": new_name, "c": cover, "g": meta.genre, "i": artist_id, "fc": force_cover},
         )
     from .dto import remember_artist
 
@@ -122,7 +129,9 @@ async def _upsert_artist_source(artist_id: int, connector: str, external_id: str
     )
 
 
-async def upsert_album(meta: AlbumMeta, artist_id: int | None = None) -> int:
+async def upsert_album(
+    meta: AlbumMeta, artist_id: int | None = None, *, force_cover: bool = False
+) -> int:
     """Insert/merge an album by normalized(title)+artist+year; refresh source."""
     resolved_artist_name = meta.artist_name or ""
     if artist_id is None and meta.artist_name:
@@ -169,7 +178,14 @@ async def upsert_album(meta: AlbumMeta, artist_id: int | None = None) -> int:
                 title = COALESCE(NULLIF(:t, ''), title),
                 year = COALESCE(:y, year),
                 release_date = COALESCE(:rd, release_date),
-                cover_url = COALESCE(:c, cover_url),
+                cover_url = CASE
+                    WHEN CAST(:fc AS boolean)
+                         OR cover_url IS NULL
+                         OR cover_url = ''
+                         OR cover_url LIKE '%vkuserphoto.ru%'
+                    THEN COALESCE(:c, cover_url)
+                    ELSE cover_url
+                END,
                 track_count = COALESCE(:tc, track_count),
                 album_type = COALESCE(NULLIF(:at, ''), album_type),
                 last_seen_at = NOW()
@@ -183,6 +199,7 @@ async def upsert_album(meta: AlbumMeta, artist_id: int | None = None) -> int:
                 "tc": meta.track_count,
                 "at": album_type,
                 "i": album_id,
+                "fc": force_cover,
             },
         )
     artist_name = ""

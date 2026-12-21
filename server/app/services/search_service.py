@@ -77,7 +77,10 @@ async def _active_connectors() -> dict[str, Any]:
     return {name: c for name, c in get_connectors().items() if name in enabled}
 
 
-CONNECTOR_TIMEOUT_SEC = 4.5
+CONNECTOR_TIMEOUT_SEC = 5.5
+CONNECTOR_MAX_CONCURRENCY = 3
+CONNECTOR_CB_THRESHOLD = 3
+CONNECTOR_CB_COOLDOWN_SEC = 60.0
 # The client follows a partial quick response with wait=true, so the first
 # wave only needs to fill the screen fast. 2.8 s pushed the worst quick call to
 # 3.3 s; 1.5 s keeps the visible result under the 2 s budget and lets the full
@@ -86,15 +89,21 @@ FIRST_WAVE_TIMEOUT_SEC = 1.5
 FIRST_WAVE_COALESCE_SEC = 0.15
 # A second wave must never outlive the Android client's 20 s read timeout.
 WAIT_ALL_TIMEOUT_SEC = 8.0
+# Kept for backwards compatibility with callers/tests that clear it on teardown.
 _INFLIGHT_BG_SEARCHES: dict[tuple[str, int], Any] = {}
+# Singleflight registry for per-connector upstream calls shared across quick/wait/repeat waves.
+_INFLIGHT_CONNECTOR_TASKS: dict[tuple[str, str, str, int], asyncio.Task] = {}
+_CONNECTOR_SEMS: dict[tuple[int, str], asyncio.Semaphore] = {}
+_CB_STATE: dict[str, tuple[int, float]] = {}
 
 # Process-local cache of completed search ids. A repeated query (the client
 # fires quick + wait=true for the same text) then skips connectors and the
 # persistence pass entirely. Only ids are cached: DTOs are rebuilt per user so
 # likes/download flags stay fresh.
 RESULT_CACHE_TTL_SEC = 600.0
+PARTIAL_RESULT_CACHE_TTL_SEC = 60.0
 _RESULT_CACHE_MAX = 200
-_RESULT_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+_RESULT_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
 
 # One writer at a time. The quick response and the background merge both
 # persist overlapping tracks; running them concurrently deadlocked on
@@ -103,12 +112,82 @@ _RESULT_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
 _PERSIST_LOCK = asyncio.Lock()
 
 
+def _connector_sem(name: str) -> asyncio.Semaphore:
+    key = (id(asyncio.get_running_loop()), name)
+    sem = _CONNECTOR_SEMS.get(key)
+    if sem is None:
+        if len(_CONNECTOR_SEMS) > 64:
+            _CONNECTOR_SEMS.clear()
+        sem = asyncio.Semaphore(CONNECTOR_MAX_CONCURRENCY)
+        _CONNECTOR_SEMS[key] = sem
+    return sem
+
+
+def _cb_is_open(name: str) -> bool:
+    import time
+
+    state = _CB_STATE.get(name)
+    if state is None:
+        return False
+    _fails, open_until = state
+    if open_until > time.monotonic():
+        return True
+    if open_until > 0.0:
+        _CB_STATE.pop(name, None)
+    return False
+
+
+def _cb_record_success(name: str) -> None:
+    _CB_STATE.pop(name, None)
+
+
+def _cb_record_failure(name: str) -> None:
+    import time
+
+    fails, _open_until = _CB_STATE.get(name, (0, 0.0))
+    fails += 1
+    if fails >= CONNECTOR_CB_THRESHOLD:
+        _CB_STATE[name] = (fails, time.monotonic() + CONNECTOR_CB_COOLDOWN_SEC)
+        log.warning(
+            "connector %s search circuit opened for %.0fs after %d failures",
+            name,
+            CONNECTOR_CB_COOLDOWN_SEC,
+            fails,
+        )
+    else:
+        _CB_STATE[name] = (fails, 0.0)
+
+
+def _get_or_start_connector_task(
+    name: str,
+    kind: str,
+    query: str,
+    limit: int,
+    coro_factory,
+) -> asyncio.Task:
+    key = (name, kind, query.strip().lower(), limit)
+    existing = _INFLIGHT_CONNECTOR_TASKS.get(key)
+    if existing is not None and not existing.done():
+        return existing
+    task = asyncio.create_task(coro_factory())
+    _INFLIGHT_CONNECTOR_TASKS[key] = task
+
+    def _cleanup(done_task: asyncio.Task) -> None:
+        if _INFLIGHT_CONNECTOR_TASKS.get(key) is done_task:
+            _INFLIGHT_CONNECTOR_TASKS.pop(key, None)
+        if not done_task.cancelled():
+            done_task.exception()
+
+    task.add_done_callback(_cleanup)
+    return task
+
+
 def _is_deadlock(exc: BaseException) -> bool:
     orig = getattr(exc, "orig", None) or exc
     return getattr(orig, "sqlstate", None) == "40P01"
 
 
-def _result_cache_get(key: tuple[str, int]) -> dict[str, Any] | None:
+def _result_cache_get(key: tuple[Any, ...]) -> dict[str, Any] | None:
     import time
 
     item = _RESULT_CACHE.get(key)
@@ -121,13 +200,15 @@ def _result_cache_get(key: tuple[str, int]) -> dict[str, Any] | None:
     return payload
 
 
-def _result_cache_put(key: tuple[str, int], payload: dict[str, Any]) -> None:
+def _result_cache_put(
+    key: tuple[Any, ...], payload: dict[str, Any], ttl_sec: float = RESULT_CACHE_TTL_SEC
+) -> None:
     import time
 
     if len(_RESULT_CACHE) >= _RESULT_CACHE_MAX:
         oldest = min(_RESULT_CACHE, key=lambda k: _RESULT_CACHE[k][0])
         _RESULT_CACHE.pop(oldest, None)
-    _RESULT_CACHE[key] = (time.monotonic() + RESULT_CACHE_TTL_SEC, payload)
+    _RESULT_CACHE[key] = (time.monotonic() + ttl_sec, payload)
 
 
 def _is_playable_search_hit(meta: TrackMeta) -> bool:
@@ -157,17 +238,24 @@ async def _connector_search(name: str, connector, query: str, limit: int) -> lis
     if cached is not None:
         return [TrackMeta(**m) for m in cached]
 
+    if _cb_is_open(name):
+        log.debug("connector %s tracks skipped (circuit open)", name)
+        return []
+
     async def _fetch() -> list[TrackMeta]:
         if not await connector.is_available():
             return []
-        return await connector.search(query, limit)
+        async with _connector_sem(name):
+            return await connector.search(query, limit)
 
     try:
         metas = await asyncio.wait_for(_fetch(), timeout=CONNECTOR_TIMEOUT_SEC)
     except Exception as exc:
+        _cb_record_failure(name)
         log.warning("connector %s tracks search failed/timed out: %s", name, exc)
         return []
 
+    _cb_record_success(name)
     metas = [m for m in metas if _is_playable_search_hit(m)]
 
     serialisable = [
@@ -475,6 +563,7 @@ async def _upsert_track(
     ih = identity_hash(canonical.title, artists)
     gn = normalize_genres([canonical.genre]) or None
 
+    best_isrc = canonical.isrc or next((s.isrc for s in sources if s.isrc), None)
     if existing is None:
         if canonical.isrc:
             rows = await db.execute_returning(
@@ -538,8 +627,25 @@ async def _upsert_track(
             )
         track_id = rows[0]["id"]
     elif has_local:
-        # Local file is the source of truth; just refresh the ephemeral TTL.
-        await db.execute("UPDATE tracks SET last_seen_at = NOW() WHERE id = :id", {"id": track_id})
+        # Local file is the source of truth; refresh ephemeral TTL and opportunistically
+        # backfill missing ISRC from verified source metadata without clobbering existing values.
+        await db.execute(
+            """
+            UPDATE tracks SET
+                isrc = CASE
+                    WHEN (isrc IS NULL OR isrc = '')
+                     AND NULLIF(CAST(:i AS text), '') IS NOT NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM tracks t2 WHERE t2.isrc = :i AND t2.id <> :id
+                     )
+                    THEN :i
+                    ELSE isrc
+                END,
+                last_seen_at = NOW()
+            WHERE id = :id
+            """,
+            {"id": track_id, "i": best_isrc},
+        )
     else:
         await db.execute(
             """
@@ -547,7 +653,22 @@ async def _upsert_track(
                 title = COALESCE(NULLIF(:t, ''), title),
                 artists = :a,
                 duration_sec = COALESCE(:d, duration_sec),
-                cover_url = COALESCE(:c, cover_url),
+                isrc = CASE
+                    WHEN (isrc IS NULL OR isrc = '')
+                     AND NULLIF(CAST(:i AS text), '') IS NOT NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM tracks t2 WHERE t2.isrc = :i AND t2.id <> :id
+                     )
+                    THEN :i
+                    ELSE isrc
+                END,
+                cover_url = CASE
+                    WHEN cover_url IS NULL
+                         OR cover_url = ''
+                         OR cover_url LIKE '%vkuserphoto.ru%'
+                    THEN COALESCE(:c, cover_url)
+                    ELSE cover_url
+                END,
                 album = COALESCE(:al, album),
                 year = COALESCE(:y, year),
                 track_number = COALESCE(:tn, track_number),
@@ -565,6 +686,7 @@ async def _upsert_track(
                 "t": canonical.title,
                 "a": artists,
                 "d": canonical.duration_sec or None,
+                "i": best_isrc,
                 "c": clean_cover,
                 "al": canonical.album or None,
                 "y": canonical.year,
@@ -698,6 +820,18 @@ async def _persist_and_format(
     `with_dtos=False` returns ids only — the caller builds DTOs once for the
     whole response instead of paying for them twice.
     """
+    if not track_metas and not album_metas and not artist_metas:
+        def _empty_section() -> dict[str, Any]:
+            return {"items": [], "errors": errors}
+
+        return {
+            "query": query,
+            "tracks": _empty_section(),
+            "albums": _empty_section(),
+            "artists": _empty_section(),
+            "errors": errors,
+            "partial": partial,
+        }
     async with _PERSIST_LOCK:
         async with db.batch():
             return await _persist_and_format_inner(
@@ -896,15 +1030,31 @@ async def search(
     for name, conn in connectors.items():
         if "tracks" in want_sections:
             task_entries.append(
-                (name, "tracks", asyncio.create_task(_connector_search(name, conn, query, limit)))
+                (
+                    name,
+                    "tracks",
+                    _get_or_start_connector_task(
+                        name,
+                        "tracks",
+                        query,
+                        limit,
+                        lambda _n=name, _c=conn: _connector_search(_n, _c, query, limit),
+                    ),
+                )
             )
         if "albums" in want_sections:
             task_entries.append(
                 (
                     name,
                     "albums",
-                    asyncio.create_task(
-                        _cached_section(name, conn, query, limit, "albums", conn.search_albums)
+                    _get_or_start_connector_task(
+                        name,
+                        "albums",
+                        query,
+                        limit,
+                        lambda _n=name, _c=conn: _cached_section(
+                            _n, _c, query, limit, "albums", _c.search_albums
+                        ),
                     ),
                 )
             )
@@ -913,8 +1063,14 @@ async def search(
                 (
                     name,
                     "artists",
-                    asyncio.create_task(
-                        _cached_section(name, conn, query, limit, "artists", conn.search_artists)
+                    _get_or_start_connector_task(
+                        name,
+                        "artists",
+                        query,
+                        limit,
+                        lambda _n=name, _c=conn: _cached_section(
+                            _n, _c, query, limit, "artists", _c.search_artists
+                        ),
                     ),
                 )
             )
@@ -970,6 +1126,8 @@ async def search(
     artist_metas: list[Any] = []
     errors: list[str] = []
     section_failed = False
+    ok_tasks = 0
+    failed_tasks = 0
     for _name, kind, t in task_entries:
         if not t.done():
             continue
@@ -979,29 +1137,33 @@ async def search(
         if exc is not None:
             errors.append(f"{kind}: {exc}")
             section_failed = True
+            failed_tasks += 1
             continue
         res = t.result()
         if kind == "tracks":
+            ok_tasks += 1
             track_metas.extend(res)
         elif kind == "albums":
-            items, ok = res
+            items, ok = res if isinstance(res, tuple) else (res, True)
             if not ok:
                 section_failed = True
+                failed_tasks += 1
+            else:
+                ok_tasks += 1
             album_metas.extend(items)
         else:
-            items, ok = res
+            items, ok = res if isinstance(res, tuple) else (res, True)
             if not ok:
                 section_failed = True
+                failed_tasks += 1
+            else:
+                ok_tasks += 1
             artist_metas.extend(items)
 
     is_partial = bool(pending) or section_failed
-    if pending:
-        # Cancel still-pending async tasks, but DO NOT `await asyncio.gather(*pending)`
-        # synchronously here: thread-backed calls (yt-dlp / sync clients) cannot be
-        # interrupted mid-flight and would stall `mode=fast` for several seconds.
-        for task in pending:
-            task.cancel()
-            task.add_done_callback(lambda _t: _t.exception() if not _t.cancelled() else None)
+    # Do NOT cancel still-pending connector tasks: singleflight lets them finish
+    # inside CONNECTOR_TIMEOUT_SEC and populate search_cache / serve the follow-up
+    # wait=true wave instead of aborting mid-flight (which killed SoundCloud scraping).
     if not wait_all:
         # Quick preview: persist at most one page. The wait=true pass merges
         # the complete union, so truncating here only bounds the preview write
@@ -1010,12 +1172,6 @@ async def search(
         track_metas = track_metas[:limit]
         album_metas = album_metas[:limit]
         artist_metas = artist_metas[:limit]
-    # No automatic background persist: the client immediately follows a partial
-    # quick response with wait=true, and that full pass persists the union once.
-    # The old fire-and-forget merge duplicated the same rows, and with a write
-    # lock it queued behind new searches (one cold search took 29 s). Pending
-    # connector tasks are left running so their results land in search_cache for
-    # the wait=true pass.
     result = await _persist_and_format(
         query,
         limit,
@@ -1028,7 +1184,15 @@ async def search(
         with_dtos=with_dtos,
     )
     if not is_partial and not with_dtos:
-        _result_cache_put(inflight_key, result)
+        _result_cache_put(inflight_key, result, RESULT_CACHE_TTL_SEC)
+    elif (
+        not with_dtos
+        and not pending
+        and bool(track_metas or album_metas or artist_metas)
+        and len(connectors) >= 2
+        and (ok_tasks >= 2 or failed_tasks <= 1)
+    ):
+        _result_cache_put(inflight_key, result, PARTIAL_RESULT_CACHE_TTL_SEC)
     return result
 
 
@@ -1048,16 +1212,23 @@ async def _cached_section(name: str, conn, query: str, limit: int, kind: str, fn
         cls = AlbumMeta if kind == "albums" else ArtistMeta
         return [cls(**m) for m in cached], True
 
+    if _cb_is_open(name):
+        log.debug("connector %s %s skipped (circuit open)", name, kind)
+        return [], False
+
     async def _fetch() -> list:
         if not await conn.is_available():
             return []
-        return await fn(query, limit)
+        async with _connector_sem(name):
+            return await fn(query, limit)
 
     try:
         metas = await asyncio.wait_for(_fetch(), timeout=CONNECTOR_TIMEOUT_SEC)
     except Exception as exc:
+        _cb_record_failure(name)
         log.warning("connector %s %s search failed/timed out: %s", name, kind, exc)
         return [], False
+    _cb_record_success(name)
     serialisable = [
         {
             "connector": m.connector,

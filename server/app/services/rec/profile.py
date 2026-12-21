@@ -44,8 +44,9 @@ async def _track_interactions(user_id: int) -> list[dict[str, Any]]:
                t.genres_norm,
                COALESCE(s.plays, 0)     AS plays,
                COALESCE(s.completes, 0) AS completes,
-               COALESCE(s.skips, 0)     AS skips,
-               COALESCE(s.repeats, 0)   AS repeats,
+               COALESCE(s.skips, 0)         AS skips,
+               COALESCE(s.skip_weight, 0) AS skip_weight,
+               COALESCE(s.repeats, 0)       AS repeats,
                s.last_played,
                (f.track_id IS NOT NULL) AS liked,
                f.created_at             AS liked_at
@@ -96,14 +97,18 @@ async def load_artist_affinity(
         plays = float(row.get("plays") or 0)
         completes = float(row.get("completes") or 0)
         repeats = float(row.get("repeats") or 0)
-        skips = float(row.get("skips") or 0)
+        skip_weight = (
+            float(row["skip_weight"])
+            if row.get("skip_weight") is not None
+            else float(row.get("skips") or 0)
+        )
 
         days = _days_since(row.get("last_played") or row.get("liked_at"), now)
         decay = math.exp(-days / 90.0)
         like_decay = math.exp(-_days_since(row.get("liked_at"), now) / 365.0) if liked else 0.0
 
         pos = 3.0 * like_decay + (1.8 * completes + 1.0 * repeats + 0.35 * plays) * decay
-        neg = 0.7 * skips * decay
+        neg = 0.7 * skip_weight * decay
         net = max(-1.5, pos - neg)
         if net == 0.0:
             continue
@@ -150,13 +155,17 @@ async def load_genre_affinity(
         plays = float(row.get("plays") or 0)
         completes = float(row.get("completes") or 0)
         repeats = float(row.get("repeats") or 0)
-        skips = float(row.get("skips") or 0)
+        skip_weight = (
+            float(row["skip_weight"])
+            if row.get("skip_weight") is not None
+            else float(row.get("skips") or 0)
+        )
 
         days = _days_since(row.get("last_played") or row.get("liked_at"), now)
         decay = math.exp(-days / 90.0)
         like_decay = math.exp(-_days_since(row.get("liked_at"), now) / 365.0) if liked else 0.0
 
-        weight = 3.0 * like_decay + (1.8 * completes + 1.0 * repeats + 0.35 * plays) * decay - 0.5 * skips * decay
+        weight = 3.0 * like_decay + (1.8 * completes + 1.0 * repeats + 0.35 * plays) * decay - 0.5 * skip_weight * decay
         if weight <= 0.0:
             continue
         for family in families:
@@ -266,7 +275,7 @@ async def load_seed_ids(user_id: int, limit: int = 50) -> list[int]:
             FROM favorites
             WHERE user_id = :u
             UNION ALL
-            SELECT track_id, (2.0 * completes + 1.5 * repeats + 0.3 * plays - skips) AS score
+            SELECT track_id, (2.0 * completes + 1.5 * repeats + 0.3 * plays - skip_weight) AS score
             FROM mv_user_track_stats
             WHERE user_id = :u AND (completes >= 1 OR repeats >= 1 OR plays >= 2)
         ) q
@@ -305,8 +314,9 @@ async def load_taste_vectors(user_id: int) -> dict[str, Any]:
         SELECT tf.*,
                COALESCE(st.plays, 0)     AS plays,
                COALESCE(st.completes, 0) AS completes,
-               COALESCE(st.skips, 0)     AS skips,
-               COALESCE(st.repeats, 0)   AS repeats,
+               COALESCE(st.skips, 0)         AS skips,
+               COALESCE(st.skip_weight, 0) AS skip_weight,
+               COALESCE(st.repeats, 0)       AS repeats,
                st.last_played,
                (f.track_id IS NOT NULL)  AS liked,
                f.created_at              AS liked_at,
@@ -334,14 +344,18 @@ async def load_taste_vectors(user_id: int) -> dict[str, Any]:
         plays = float(row.get("plays") or 0)
         completes = float(row.get("completes") or 0)
         repeats = float(row.get("repeats") or 0)
-        skips = float(row.get("skips") or 0)
+        skip_weight = (
+            float(row["skip_weight"])
+            if row.get("skip_weight") is not None
+            else float(row.get("skips") or 0)
+        )
         ts = row.get("last_played") or row.get("liked_at")
         days = _days_since(ts, now)
         decay = math.exp(-days / 120.0)
         weight = (
             (3.0 if liked else 0.0)
             + (1.8 * completes + 1.0 * repeats + 0.35 * plays) * decay
-            - 0.6 * skips * decay
+            - 0.6 * skip_weight * decay
         )
 
         vec = feature_vector(row, stats)
@@ -351,8 +365,8 @@ async def load_taste_vectors(user_id: int) -> dict[str, Any]:
                 if ts is not None:
                     ts_tz = ts if ts.tzinfo else ts.replace(tzinfo=UTC)
                     recent_rows.append((ts_tz, vec))
-            if skips >= 2 and completes == 0 and not liked:
-                skip_parts.append((skips, vec))
+            if skip_weight >= 1.4 and completes == 0 and not liked:
+                skip_parts.append((skip_weight, vec))
 
         if (liked or completes > 0 or plays >= 2) and weight > 0.5 and row.get("text_vec"):
             try:

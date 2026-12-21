@@ -150,6 +150,10 @@ class Connector(ABC):
         """Optional: lazy album track-number lookup (ICM). Default: None."""
         return None
 
+    async def permalink_url(self, kind: str, external_id: str) -> str | None:
+        """Optional: resolve a canonical public web URL for share links."""
+        return None
+
     async def search_albums(self, query: str, limit: int) -> list[AlbumMeta]:
         """Search albums. Default: none (not all providers support it)."""
         return []
