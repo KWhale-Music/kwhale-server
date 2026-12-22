@@ -70,3 +70,26 @@ async def test_overall_deadline_interrupts_slow_attempts(monkeypatch) -> None:
     assert res["status"] == "error"
     assert str(res["error"]).startswith("llm_deadline_exceeded")
     assert elapsed < 3.0, f"Overall deadline must interrupt work promptly, took {elapsed:.2f}s"
+
+
+def test_image_content_encodes_compact_jpeg(tmp_path) -> None:
+    import base64
+    import io
+
+    from PIL import Image
+
+    p = tmp_path / "ov.png"
+    im = Image.new("RGB", (1400, 950), (80, 40, 20))
+    # Add some high-frequency noise so PNG would otherwise be large
+    for x in range(0, 1400, 3):
+        for y in range(0, 950, 3):
+            im.putpixel((x, y), ((x * 7) % 255, (y * 13) % 255, (x * y) % 255))
+    im.save(p, format="PNG")
+
+    out = llm.image_content(p)
+    url = out["image_url"]["url"]
+    assert url.startswith("data:image/jpeg;base64,")
+    raw_jpeg = base64.b64decode(url.split(",", 1)[1])
+    back = Image.open(io.BytesIO(raw_jpeg))
+    assert max(back.size) <= 1280
+    assert len(raw_jpeg) < 600 * 1024

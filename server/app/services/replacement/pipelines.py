@@ -702,7 +702,9 @@ async def _process_censored_job(job: dict[str, Any], slsk_client: SoulseekClient
         return
 
     v1_sha = await asyncio.to_thread(providers.sha256_file, v1_path)
-    v1_lossless = await asyncio.to_thread(lossless.analyze_file, v1_path)
+    v1_lossless = await ml_subproc.analyze_lossless(
+        v1_path, cache_key_sha=v1_sha, cancel_check=_job_cancel_checker(job_id)
+    )
 
     staging_root = settings.uncensored_staging_dir / str(job_id)
     img_dir = settings.replacement_cache_dir / "images" / str(job_id)
@@ -735,7 +737,14 @@ async def _process_censored_job(job: dict[str, Any], slsk_client: SoulseekClient
                     reject_reason=str(meta.get("error") or "download_failed"),
                 )
                 continue
-            la = await asyncio.to_thread(lossless.analyze_file, staged)
+            try:
+                la = await ml_subproc.analyze_lossless(
+                    staged, cache_key_sha=str(sha), cancel_check=_job_cancel_checker(job_id)
+                )
+            except ml_subproc.MLSubprocessError as exc:
+                la = lossless.LosslessAnalysis(
+                    verdict="invalid", decode_ok=False, reason=f"lossless_subproc:{exc.reason}"
+                )
             # Post-download decode & duration checks for Soulseek unknown-length items
             reject: str | None = None
             if not la.decode_ok or la.verdict == "invalid":
@@ -1020,7 +1029,8 @@ async def _process_quality_job(job: dict[str, Any], slsk_client: SoulseekClient)
         return
 
     v1_sha = await asyncio.to_thread(providers.sha256_file, v1_path)
-    v1_lossless = await asyncio.to_thread(lossless.analyze_file, v1_path)
+    q_cancel = _job_cancel_checker(job_id)
+    v1_lossless = await ml_subproc.analyze_lossless(v1_path, cache_key_sha=v1_sha, cancel_check=q_cancel)
     staging_root = settings.uncensored_staging_dir / str(job_id)
 
     for cand in pool[:3]:
@@ -1035,7 +1045,12 @@ async def _process_quality_job(job: dict[str, Any], slsk_client: SoulseekClient)
                 reject_reason=str(meta.get("error") or "download_failed"),
             )
             continue
-        la = await asyncio.to_thread(lossless.analyze_file, staged)
+        try:
+            la = await ml_subproc.analyze_lossless(staged, cache_key_sha=str(sha), cancel_check=q_cancel)
+        except ml_subproc.MLSubprocessError as exc:
+            la = lossless.LosslessAnalysis(
+                verdict="invalid", decode_ok=False, reason=f"lossless_subproc:{exc.reason}"
+            )
         eff, eff_why = lossless.compare_with_v1(la, v1_lossless, mode="quality_scan")
         await _update_candidate_result(
             db_id,
@@ -1049,14 +1064,23 @@ async def _process_quality_job(job: dict[str, Any], slsk_client: SoulseekClient)
         )
         if eff != "verified_clean":
             continue
-        def _prep_file(p: Path) -> Any:
-            return audio.preprocess(audio.decode_pcm16k(p))
-
-        x = await asyncio.to_thread(_prep_file, v1_path)
-        y = await asyncio.to_thread(_prep_file, staged)
-        tf = await asyncio.to_thread(audio.track_features, x, y)
-        ok_q, q_why = audio.check_q_same_song(tf["profile"])
-        await _save_pair(job_id, db_id, "Q", v1_sha, sha, "ok" if ok_q else q_why, tf["profile"], None, None)
+        q_prof_dir = settings.replacement_cache_dir / "profiles" / str(job_id)
+        q_res = await ml_subproc.analyze_pair(
+            v1_path,
+            staged,
+            prof_path=q_prof_dir / f"q_{db_id}.json",
+            ov_path=q_prof_dir / f"q_{db_id}_ov.png",
+            zm_path=q_prof_dir / f"q_{db_id}_zm.png",
+            title="",
+            hint_s=None,
+            v1_sha=v1_sha,
+            cand_sha=str(sha),
+            run_gate=False,
+            render_images=False,
+            cancel_check=q_cancel,
+        )
+        ok_q, q_why = audio.check_q_same_song(q_res["profile"])
+        await _save_pair(job_id, db_id, "Q", v1_sha, sha, "ok" if ok_q else q_why, q_res["profile"], None, None)
         if not ok_q:
             await _update_candidate_result(db_id, reject_reason=f"q_gate:{q_why}")
             continue
@@ -1105,7 +1129,14 @@ async def _process_wrong_version_job(job: dict[str, Any], slsk_client: SoulseekC
         await _update_candidate_result(db_id, download_status="failed", reject_reason=str(meta.get("error")))
         await _set_job(job_id, state="not_found", error="wrong_version_download_failed", finished=True)
         return
-    la = await asyncio.to_thread(lossless.analyze_file, staged)
+    try:
+        la = await ml_subproc.analyze_lossless(
+            staged, cache_key_sha=str(sha), cancel_check=_job_cancel_checker(job_id)
+        )
+    except ml_subproc.MLSubprocessError as exc:
+        la = lossless.LosslessAnalysis(
+            verdict="invalid", decode_ok=False, reason=f"lossless_subproc:{exc.reason}"
+        )
     w_reject: str | None = None
     if not la.decode_ok or la.verdict == "invalid":
         w_reject = f"lossless_invalid:{la.reason}"

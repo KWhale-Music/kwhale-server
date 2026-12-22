@@ -124,9 +124,29 @@ def compact_profile_for_llm(profile: dict[str, Any], top_windows: int = 8) -> di
 
 
 def image_content(path: str | Path) -> dict[str, Any]:
-    raw = Path(path).read_bytes()
+    """Encode PNG for vision LLM as compact JPEG (~250 KiB vs ~1.7 MiB PNG).
+
+    Lossless PNG stays on disk for Admin UI; JPEG keeps HTTP POST bodies small
+    enough to upload within write timeouts without losing spectrogram legibility.
+    """
+    raw: bytes
+    mime = "image/png"
+    try:
+        import io
+
+        from PIL import Image
+
+        im = Image.open(path).convert("RGB")
+        if max(im.size) > 1280:
+            im.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=85, optimize=True)
+        raw = buf.getvalue()
+        mime = "image/jpeg"
+    except Exception:  # noqa: BLE001
+        raw = Path(path).read_bytes()
     b64 = base64.b64encode(raw).decode("ascii")
-    return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
 
 
 def build_user_content(
@@ -265,7 +285,7 @@ async def call_teamorouter(
     base_url = settings.deepseek_base_url.rstrip("/")
     model = settings.deepseek_model
     read_timeout = max(float(settings.deepseek_timeout), 150.0)
-    timeout_cfg = httpx.Timeout(connect=10.0, read=read_timeout, write=30.0, pool=10.0)
+    timeout_cfg = httpx.Timeout(connect=10.0, read=read_timeout, write=60.0, pool=10.0)
     if not api_key:
         return {"status": "error", "error": "DEEPSEEK_API_KEY is unset", "tokens": {}, "cost_usd": 0.0}
 

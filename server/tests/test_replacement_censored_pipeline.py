@@ -142,7 +142,10 @@ def _setup_harness(tmp_path: Path, monkeypatch, *, ml_enabled: bool):
     la = lossless.LosslessAnalysis(
         verdict="verified_clean", codec="flac", decode_ok=True, duration_sec=180.0, bitrate_kbps=950
     )
-    monkeypatch.setattr(lossless, "analyze_file", lambda p: la)
+    async def fake_lossless(path_arg, **kw):
+        return la
+
+    monkeypatch.setattr(ml_subproc, "analyze_lossless", fake_lossless)
 
     prof = _mk_profile()
 

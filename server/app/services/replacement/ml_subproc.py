@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -31,9 +32,12 @@ import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...config import settings
+
+if TYPE_CHECKING:
+    from .. import lossless
 
 log = logging.getLogger("kwhale.replacement.ml_subproc")
 
@@ -359,6 +363,7 @@ def _child_pair(spec: dict[str, Any], out_path: Path) -> None:
     prof_path = Path(spec["prof_path"])
     ov_path = Path(spec["ov_path"])
     zm_path = Path(spec["zm_path"])
+    do_render = bool(spec.get("render_images", True))
 
     x = audio.preprocess(audio.decode_pcm16k(v1_path))
     y = audio.preprocess(audio.decode_pcm16k(cand_path))
@@ -366,16 +371,17 @@ def _child_pair(spec: dict[str, Any], out_path: Path) -> None:
     prof = res["profile"]
 
     _atomic_write_json(prof_path, prof)
-    title = str(spec.get("title") or "")
-    hint_s = spec.get("hint_s")
-    render.render_overview(
-        res["arrays"],
-        prof,
-        ov_path,
-        title,
-        hint_position_s=(float(hint_s) if hint_s is not None else None),
-    )
-    render.render_zoom_top(res["arrays"], prof, zm_path, title)
+    if do_render:
+        title = str(spec.get("title") or "")
+        hint_s = spec.get("hint_s")
+        render.render_overview(
+            res["arrays"],
+            prof,
+            ov_path,
+            title,
+            hint_position_s=(float(hint_s) if hint_s is not None else None),
+        )
+        render.render_zoom_top(res["arrays"], prof, zm_path, title)
 
     if spec.get("run_gate", True):
         gate_status, gate_reason = audio.gate_censored_candidate(prof, spec.get("v1_sha"), spec.get("cand_sha"))
@@ -390,10 +396,24 @@ def _child_pair(spec: dict[str, Any], out_path: Path) -> None:
             "gate_status": gate_status,
             "gate_reason": gate_reason,
             "prof_path": str(prof_path),
-            "ov_path": str(ov_path) if ov_path.is_file() else None,
-            "zm_path": str(zm_path) if zm_path.is_file() else None,
+            "ov_path": str(ov_path) if (do_render and ov_path.is_file()) else None,
+            "zm_path": str(zm_path) if (do_render and zm_path.is_file()) else None,
         },
     )
+
+
+def _lossless_from_dict(d: dict[str, Any]) -> lossless.LosslessAnalysis:
+    from .. import lossless
+
+    known = {f.name for f in dataclasses.fields(lossless.LosslessAnalysis)}
+    return lossless.LosslessAnalysis(**{k: v for k, v in d.items() if k in known})
+
+
+def _child_lossless(spec: dict[str, Any], out_path: Path) -> None:
+    from .. import lossless
+
+    la = lossless.analyze_file(Path(spec["path"]))
+    _atomic_write_json(out_path, {"ok": True, "analysis": la.to_dict()})
 
 
 def _child_stt(spec: dict[str, Any], out_path: Path) -> None:
@@ -479,7 +499,7 @@ def _child_stt(spec: dict[str, Any], out_path: Path) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["pair", "stt"])
+    parser.add_argument("command", choices=["pair", "stt", "lossless"])
     parser.add_argument("--spec", required=True)
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
@@ -490,6 +510,8 @@ def main(argv: list[str] | None = None) -> None:
     try:
         if args.command == "pair":
             _child_pair(spec, out_path)
+        elif args.command == "lossless":
+            _child_lossless(spec, out_path)
         else:
             _child_stt(spec, out_path)
     except Exception as exc:  # noqa: BLE001
@@ -655,6 +677,7 @@ async def analyze_pair(
     v1_sha: str | None,
     cand_sha: str | None,
     run_gate: bool = True,
+    render_images: bool = True,
     cancel_check: CancelCheck | None = None,
 ) -> dict[str, Any]:
     """Run audio-core pair analysis + PNG render in an isolated one-shot process.
@@ -681,6 +704,7 @@ async def analyze_pair(
                 "v1_sha": v1_sha,
                 "cand_sha": cand_sha,
                 "run_gate": run_gate,
+                "render_images": render_images,
             }
             _atomic_write_json(spec_path, spec)
             meta = await _execute_isolated(
@@ -704,6 +728,59 @@ async def analyze_pair(
                 "zoom_path": out_doc.get("zm_path"),
                 "metrics": meta,
             }
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def analyze_lossless(
+    path: Path,
+    *,
+    cache_key_sha: str,
+    cancel_check: CancelCheck | None = None,
+) -> lossless.LosslessAnalysis:
+    """Run lossless.analyze_file in an isolated one-shot subprocess, cached by sha256."""
+    cache_path = Path(settings.replacement_cache_dir) / "lossless" / f"{cache_key_sha}.json"
+    if cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and "verdict" in cached:
+                return _lossless_from_dict(cached)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async with _get_heavy_sem():
+        if cache_path.is_file():
+            try:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and "verdict" in cached:
+                    return _lossless_from_dict(cached)
+            except Exception:  # noqa: BLE001
+                pass
+
+        work_dir = _new_work_dir("lossless")
+        try:
+            spec_path = work_dir / "spec.json"
+            out_path = work_dir / "out.json"
+            _atomic_write_json(spec_path, {"path": str(path)})
+            await _execute_isolated(
+                _self_module_argv("lossless", spec_path, out_path),
+                kind="pair",  # uses light pair memory threshold; RSS capped by limit below
+                work_dir=work_dir,
+                timeout_s=env_float("REPLACEMENT_LOSSLESS_TIMEOUT_S", 120.0),
+                rss_limit_mb=env_float("REPLACEMENT_LOSSLESS_RSS_LIMIT_MB", 900.0),
+                cancel_check=cancel_check,
+                poll_s=0.5,
+            )
+            out_doc = json.loads(out_path.read_text(encoding="utf-8")) if out_path.is_file() else {}
+            if not out_doc.get("ok") or not out_doc.get("analysis"):
+                from .. import lossless as lossless_mod
+
+                return lossless_mod.LosslessAnalysis(
+                    verdict="invalid", decode_ok=False, reason=f"lossless_subproc_error:{out_doc.get('error', 'unknown')}"
+                )
+            la_dict = out_doc["analysis"]
+            _atomic_write_json(cache_path, la_dict)
+            return _lossless_from_dict(la_dict)
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 

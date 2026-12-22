@@ -125,6 +125,12 @@ def title_sim(v1_title: str, cand_title: str) -> float:
     a = norm_tokens(v1_title)
     b = norm_tokens(cand_title)
     if not a or not b:
+        # Symbolic/numeric titles like "<3", "7", "808" lose all tokens to isdigit filter;
+        # fall back to normalized substring match on a word boundary.
+        v1_clean = raw_norm(_RE_BRACKETS.sub(" ", v1_title))
+        c_clean = raw_norm(_RE_BRACKETS.sub(" ", cand_title))
+        if v1_clean and c_clean and f" {v1_clean} " in f" {c_clean} ":
+            return 0.75
         return 0.0
     score = len(a & b) / max(1, min(len(a), len(b)))
     rn1 = raw_norm(v1_title)

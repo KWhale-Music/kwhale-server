@@ -50,10 +50,14 @@ def build_fallback_queries(track: dict[str, Any], kind: str) -> list[str]:
     clean_title = strip_version_words(title).strip(" -|+/,") or title
     primary = build_search_query(track, kind)
     out: list[str] = []
-    for q in (f"{artist} {clean_title}".strip(), clean_title):
+    candidates_q: list[str] = []
+    if len(artists) >= 2:
+        candidates_q.append(f"{' '.join(artists[:2])} {clean_title}".strip())
+    candidates_q.extend([f"{artist} {clean_title}".strip(), clean_title])
+    for q in candidates_q:
         if q and q != primary and q not in out:
             out.append(q)
-    return out[:2]
+    return out[:3]
 
 
 async def fetch_streaming_durations(track_id: int) -> list[float]:

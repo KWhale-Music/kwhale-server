@@ -182,6 +182,11 @@ def test_dedupe_does_not_merge_unsized_unknown_length_files() -> None:
     assert len(out) == 2, "Different paths without size/length must not collapse into one peer group"
 
 
+def test_title_sim_numeric_symbolic_title() -> None:
+    assert selection.title_sim("<3 (Censored Version)", "Lida - <3.flac") >= 0.7
+    assert selection.title_sim("<3 (Censored Version)", "Artist - Completely Different Song.flac") < 0.45
+
+
 def test_wrong_version_clustering() -> None:
     cands = [
         {"source": "soulseek", "external_ref": "a", "title": "Song", "ext": "flac", "bitrate_kbps": 900, "duration_sec": 180.0},
