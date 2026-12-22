@@ -23,6 +23,10 @@ RUN mkdir -p app && touch app/__init__.py \
        "numpy>=2.0" "scipy>=1.14" "matplotlib>=3.9" "soundfile>=0.13" \
        setuptools wheel
 
+# Separate small layer so adding `onnx` (needed only for one-time CPU AVX2 graph
+# prep) never busts the heavy torch/demucs pip cache layer.
+RUN pip install --no-cache-dir ${PIP_PROXY:+--proxy "$PIP_PROXY"} "onnx>=1.16"
+
 COPY app ./app
 RUN pip install --no-cache-dir --no-build-isolation --no-deps .
 

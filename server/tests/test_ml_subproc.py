@@ -217,3 +217,62 @@ async def test_analyze_pair_isolated_does_not_grow_parent_rss(tmp_path: Path) ->
     assert parent_rss_after - parent_rss_before < 15.0, (
         f"parent RSS grew by {parent_rss_after - parent_rss_before:.1f} MiB — work leaked into coordinator"
     )
+
+
+def test_cpu_vnni_detection_and_model_paths(tmp_path: Path, monkeypatch) -> None:
+    ci_vnni = tmp_path / "cpuinfo_vnni"
+    ci_vnni.write_text("processor : 0\nflags : fpu fma avx avx2 avx_vnni\n", encoding="utf-8")
+    ci_no = tmp_path / "cpuinfo_no_vnni"
+    ci_no.write_text("processor : 0\nflags : fpu fma avx avx2\n", encoding="utf-8")
+
+    assert ml_subproc.cpu_has_vnni(ci_vnni) is True
+    assert ml_subproc.cpu_has_vnni(ci_no) is False
+
+    monkeypatch.setattr(ml_subproc, "cpu_has_vnni", lambda path="/proc/cpuinfo": True)
+    src, active = ml_subproc.stt_model_paths(tmp_path / "models")
+    assert src == active and src.name == "parakeet-onnx"
+
+    monkeypatch.setattr(ml_subproc, "cpu_has_vnni", lambda path="/proc/cpuinfo": False)
+    src, active = ml_subproc.stt_model_paths(tmp_path / "models")
+    assert active.name == "parakeet-onnx-safe" and src != active
+
+    arg = ml_subproc._local_model_arg(Path("/data/replacement-cache/models/parakeet-onnx-safe"))
+    assert arg.startswith("./")
+
+
+@pytest.mark.asyncio
+async def test_transcribe_vocals_chunk_default_and_fallback(tmp_path: Path, monkeypatch) -> None:
+    import dataclasses
+
+    monkeypatch.setattr(
+        ml_subproc,
+        "settings",
+        dataclasses.replace(ml_subproc.settings, replacement_cache_dir=tmp_path / "cache"),
+    )
+    monkeypatch.setattr(ml_subproc, "check_host_capacity", lambda kind: (True, "ok"))
+    calls: list[float] = []
+
+    async def fake_ensure(cancel_check=None):
+        return tmp_path / "parakeet-onnx-safe"
+
+    async def fake_once(audio_path, *, model_dir, mode, chunk_s, timeout_s, cancel_check):
+        calls.append(chunk_s)
+        assert mode == "chunk"
+        if len(calls) == 1:
+            raise ml_subproc.MLSubprocessError("rss_limit_exceeded", "simulated")
+        return {"transcript": {"text": "текст", "segments": [{"words": [{"w": "текст", "start": 0, "end": 1}]}]}, "metrics": {"peak_rss_mb": 1400.0}}
+
+    monkeypatch.setattr(ml_subproc, "ensure_stt_model_dir", fake_ensure)
+    monkeypatch.setattr(ml_subproc, "_run_stt_once", fake_once)
+
+    audio = tmp_path / "voc.wav"
+    audio.write_bytes(b"x")
+    tr, meta = await ml_subproc.transcribe_vocals(audio, cache_key_sha="abc123")
+    assert tr["text"] == "текст"
+    assert calls == [30.0, 20.0], f"Expected 30s default then 20s fallback, got {calls}"
+    assert meta["retried_smaller_chunk"] is True
+
+    # Second call hits sha256 disk cache without spawning
+    calls.clear()
+    tr2, meta2 = await ml_subproc.transcribe_vocals(audio, cache_key_sha="abc123")
+    assert tr2["text"] == "текст" and meta2["status"] == "cached" and calls == []

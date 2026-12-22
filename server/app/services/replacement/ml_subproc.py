@@ -45,7 +45,7 @@ CancelCheck = Callable[[], Awaitable[bool]]
 
 # Cache format versions (bump when model/parameters change)
 DEMUCS_CACHE_SUBDIR = "demucs"
-STT_CACHE_VERSION = "parakeet-tdt-v3-int8-ts-v1"
+STT_CACHE_VERSION = "parakeet-tdt-v3-int8-ts-mmfix2"
 
 # Defaults (overridable via env for ops tuning / tests)
 DEFAULT_THREADS = 3
@@ -214,6 +214,7 @@ def _atomic_write_json(path: Path, data: Any) -> None:
             json.dump(data, f, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
+        os.chmod(tmp_name, 0o644)
         os.replace(tmp_name, path)
     except Exception:
         try:
@@ -294,6 +295,37 @@ def guess_script_language(text: str) -> str:
     if lat / len(letters) >= 0.5:
         return "latn_or_other"
     return "other"
+
+
+def cpu_has_vnni(cpuinfo_path: str | Path = "/proc/cpuinfo") -> bool:
+    """Return True if CPU exposes AVX-VNNI or AVX512-VNNI (MLAS int8 path without vpmaddubsw saturation)."""
+    try:
+        with open(cpuinfo_path, encoding="utf-8") as f:
+            for line in f:
+                if line.lower().startswith("flags"):
+                    flags = line.split(":", 1)[1].split()
+                    return ("avx_vnni" in flags) or ("avx512_vnni" in flags)
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def stt_model_paths(models_root: Path | None = None) -> tuple[Path, Path]:
+    """Return (src_model_dir, active_model_dir) for Parakeet on this CPU.
+
+    CPUs with VNNI compute MatMulInteger exactly via vpdpbusd -> use stock model.
+    CPUs without VNNI (e.g. Haswell i7-4790K) hit vpmaddubsw int16 saturation on
+    uint8 MatMulInteger in MLAS -> use MatMul-fixed `parakeet-onnx-safe` directory.
+    """
+    root = Path(models_root) if models_root is not None else (Path(settings.replacement_cache_dir) / "models")
+    src = root / "parakeet-onnx"
+    active = src if cpu_has_vnni() else (root / "parakeet-onnx-safe")
+    return src, active
+
+
+def _local_model_arg(model_dir: Path) -> str:
+    """onnx_asr treats model strings starting with './' as local directories."""
+    return "./" + os.path.relpath(str(model_dir), os.getcwd())
 
 
 def build_chunk_transcript(
@@ -425,7 +457,7 @@ def _child_stt(spec: dict[str, Any], out_path: Path) -> None:
     audio_path = Path(spec["audio_path"])
     model_dir = Path(spec["model_dir"])
     threads = int(spec.get("threads") or DEFAULT_THREADS)
-    mode = str(spec.get("mode") or "whole")
+    mode = str(spec.get("mode") or "chunk")
 
     p = subprocess.run(
         [
@@ -448,8 +480,7 @@ def _child_stt(spec: dict[str, Any], out_path: Path) -> None:
     opts.enable_mem_pattern = False
 
     model = onnx_asr.load_model(
-        "nemo-parakeet-tdt-0.6b-v3",
-        path=str(model_dir),
+        _local_model_arg(model_dir),
         quantization="int8",
         sess_options=opts,
         providers=["CPUExecutionProvider"],
@@ -497,9 +528,160 @@ def _child_stt(spec: dict[str, Any], out_path: Path) -> None:
     _atomic_write_json(out_path, {"ok": True, "transcript": tr})
 
 
+def _patch_matmul_integer_nodes(m: Any) -> int:
+    """Patch MatMulInteger nodes in an ONNX graph so MLAS never overflows int16 in vpmaddubsw.
+
+    Exact identity for uint8 A with zero_point zp_A and int8 B with zp_B == 0:
+        (A - zp_A) @ B = (2*A_hi + A_lo) @ B - zp_A * col_sum(B)
+    where A_hi = A >> 1 in [0..127] and A_lo = A - 2*A_hi in {0, 1}. Both MatMulInteger
+    calls use zp=0, so their internal MLAS dot products cannot saturate int16
+    (max pair sum 127*127*2 = 32258 < 32767). col_sum(B) is a small N-vector constant.
+    """
+    import numpy as np
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    m = onnx.shape_inference.infer_shapes(m)
+    inits = {i.name: i for i in m.graph.initializer}
+    existing_names = (
+        {i.name for i in m.graph.initializer}
+        | {vi.name for vi in m.graph.value_info}
+        | {o.name for o in m.graph.output}
+        | {i.name for i in m.graph.input}
+    )
+    for n in m.graph.node:
+        existing_names.update(n.output)
+
+    def uniq(base: str) -> str:
+        name = base
+        k = 1
+        while name in existing_names:
+            name = f"{base}_{k}"
+            k += 1
+        existing_names.add(name)
+        return name
+
+    new_nodes: list[Any] = []
+    extra_inits: list[Any] = []
+    const_names: dict[str, str] = {}
+
+    def get_const(key: str, arr: Any) -> str:
+        if key not in const_names:
+            cname = uniq(key)
+            extra_inits.append(numpy_helper.from_array(arr, name=cname))
+            const_names[key] = cname
+        return const_names[key]
+
+    c_two = get_const("_mmfix_two_i32", np.array(2, dtype=np.int32))
+    c_zero_i32 = get_const("_mmfix_zero_i32", np.array(0, dtype=np.int32))
+    zp_u8_zero = get_const("_mmfix_zp_u8", np.array(0, dtype=np.uint8))
+    zp_s8_zero = get_const("_mmfix_zp_s8", np.array(0, dtype=np.int8))
+
+    n_patched = 0
+    csum_cache: dict[str, str] = {}
+    for n in m.graph.node:
+        if n.op_type != "MatMulInteger":
+            new_nodes.append(n)
+            continue
+        A, B = n.input[0], n.input[1]
+        zpA = n.input[2] if len(n.input) >= 3 and n.input[2] else None
+        # Skip nodes we already patched (idempotency on pre-patched inputs)
+        if A.startswith("_mmfix_"):
+            new_nodes.append(n)
+            continue
+        n_patched += 1
+        p = f"_mmfix_{n_patched}_"
+        a_i32 = uniq(p + "a_i32")
+        a_hi_i32 = uniq(p + "a_hi_i32")
+        a_hi_x2 = uniq(p + "a_hi_x2")
+        a_lo_i32 = uniq(p + "a_lo_i32")
+        a_hi = uniq(p + "a_hi")
+        a_lo = uniq(p + "a_lo")
+        y_hi = uniq(p + "y_hi")
+        y_lo = uniq(p + "y_lo")
+        y_hi_2 = uniq(p + "y_hi_2")
+        y_raw = uniq(p + "y_raw")
+        out_y = n.output[0]
+
+        sub_nodes = [
+            helper.make_node("Cast", [A], [a_i32], to=TensorProto.INT32),
+            helper.make_node("Div", [a_i32, c_two], [a_hi_i32]),
+            helper.make_node("Mul", [a_hi_i32, c_two], [a_hi_x2]),
+            helper.make_node("Sub", [a_i32, a_hi_x2], [a_lo_i32]),
+            helper.make_node("Cast", [a_hi_i32], [a_hi], to=TensorProto.UINT8),
+            helper.make_node("Cast", [a_lo_i32], [a_lo], to=TensorProto.UINT8),
+            helper.make_node("MatMulInteger", [a_hi, B, zp_u8_zero, zp_s8_zero], [y_hi]),
+            helper.make_node("MatMulInteger", [a_lo, B, zp_u8_zero, zp_s8_zero], [y_lo]),
+            helper.make_node("Mul", [y_hi, c_two], [y_hi_2]),
+            helper.make_node("Add", [y_hi_2, y_lo], [y_raw]),
+        ]
+        if B not in csum_cache:
+            b_init = inits.get(B)
+            if b_init is not None:
+                b_arr = onnx.numpy_helper.to_array(b_init)
+                cs = b_arr.astype(np.int32).sum(axis=0).astype(np.int32)
+                cs_name = uniq(p + "csum_b")
+                extra_inits.append(numpy_helper.from_array(cs, name=cs_name))
+            else:
+                axes_name = uniq(p + "axes0")
+                extra_inits.append(numpy_helper.from_array(np.array([0], dtype=np.int64), name=axes_name))
+                cs_name = uniq(p + "csum_b")
+                new_nodes.append(helper.make_node("ReduceSum", [B, axes_name], [cs_name], keepdims=0))
+            csum_cache[B] = cs_name
+        csum_name = csum_cache[B]
+
+        za_i32 = uniq(p + "za_i32")
+        corr = uniq(p + "corr")
+        if zpA:
+            sub_nodes.append(helper.make_node("Cast", [zpA], [za_i32], to=TensorProto.INT32))
+        else:
+            sub_nodes.append(helper.make_node("Identity", [c_zero_i32], [za_i32]))
+        sub_nodes.append(helper.make_node("Mul", [za_i32, csum_name], [corr]))
+        sub_nodes.append(helper.make_node("Sub", [y_raw, corr], [out_y]))
+        new_nodes.extend(sub_nodes)
+
+    del m.graph.node[:]
+    m.graph.node.extend(new_nodes)
+    for ei in extra_inits:
+        m.graph.initializer.append(ei)
+    del m.graph.value_info[:]
+    m.ir_version = min(int(m.ir_version or 10), 10)
+    return n_patched
+
+
+def _child_parakeet_prep(spec: dict[str, Any], out_path: Path) -> None:
+    """Build MatMul-fixed Parakeet ONNX directory in an isolated subprocess (onnx pkg)."""
+    import shutil
+
+    import onnx
+
+    src_dir = Path(spec["src_dir"])
+    dst_dir = Path(spec["dst_dir"])
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    marker = dst_dir / ".mmfix_safe_ready"
+    marker.unlink(missing_ok=True)
+
+    result: dict[str, Any] = {"ok": True, "patched": {}}
+    for fname in ("encoder-model.int8.onnx", "decoder_joint-model.int8.onnx"):
+        dst_file = dst_dir / fname
+        dst_file.unlink(missing_ok=True)
+        m = onnx.load(str(src_dir / fname))
+        cnt = _patch_matmul_integer_nodes(m)
+        onnx.save_model(m, str(dst_file), save_as_external_data=False)
+        os.chmod(dst_file, 0o644)
+        result["patched"][fname] = cnt
+
+    for small in ("config.json", "vocab.txt", "nemo128.onnx"):
+        shutil.copyfile(src_dir / small, dst_dir / small)
+        os.chmod(dst_dir / small, 0o644)
+
+    marker.write_text("ok\n", encoding="utf-8")
+    _atomic_write_json(out_path, result)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["pair", "stt", "lossless"])
+    parser.add_argument("command", choices=["pair", "stt", "lossless", "parakeet_prep"])
     parser.add_argument("--spec", required=True)
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
@@ -512,6 +694,8 @@ def main(argv: list[str] | None = None) -> None:
             _child_pair(spec, out_path)
         elif args.command == "lossless":
             _child_lossless(spec, out_path)
+        elif args.command == "parakeet_prep":
+            _child_parakeet_prep(spec, out_path)
         else:
             _child_stt(spec, out_path)
     except Exception as exc:  # noqa: BLE001
@@ -849,25 +1033,69 @@ async def separate_vocals(
             shutil.rmtree(work_dir, ignore_errors=True)
 
 
-async def _run_stt_once(
-    audio_path: Path,
-    *,
-    mode: str,
-    timeout_s: float,
-    cancel_check: CancelCheck | None,
-) -> dict[str, Any]:
-    work_dir = _new_work_dir(f"stt_{mode}")
+async def ensure_stt_model_dir(cancel_check: CancelCheck | None = None) -> Path:
+    """Return ready Parakeet model dir for this CPU (build safe dir via subprocess if needed).
+
+    Must be called while holding `_get_heavy_sem()` (it spawns a subprocess).
+    """
+    src, active = stt_model_paths()
+    if active == src:
+        return src
+
+    marker = active / ".mmfix_safe_ready"
+    enc = active / "encoder-model.int8.onnx"
+    dec = active / "decoder_joint-model.int8.onnx"
+    if (
+        marker.is_file()
+        and enc.is_file() and enc.stat().st_size > 100_000_000
+        and dec.is_file() and dec.stat().st_size > 10_000_000
+    ):
+        return active
+
+    log.info("building MatMul-fixed Parakeet model dir at %s (one-time ~6s subprocess)", active)
+    work_dir = _new_work_dir("parakeet_prep")
     try:
         spec_path = work_dir / "spec.json"
         out_path = work_dir / "out.json"
-        model_dir = Path(settings.replacement_cache_dir) / "models" / "parakeet-onnx"
+        _atomic_write_json(spec_path, {"src_dir": str(src), "dst_dir": str(active)})
+        await _execute_isolated(
+            _self_module_argv("parakeet_prep", spec_path, out_path),
+            kind="pair",
+            work_dir=work_dir,
+            timeout_s=env_float("REPLACEMENT_PARAKEET_PREP_TIMEOUT_S", 180.0),
+            rss_limit_mb=env_float("REPLACEMENT_PARAKEET_PREP_RSS_LIMIT_MB", 1800.0),
+            cancel_check=cancel_check,
+            poll_s=1.0,
+        )
+        out_doc = json.loads(out_path.read_text(encoding="utf-8")) if out_path.is_file() else {}
+        if not out_doc.get("ok") or not marker.is_file():
+            raise MLSubprocessError("parakeet_prep_failed", str(out_doc.get("error") or "marker missing"))
+        log.info("Parakeet safe model ready: %s", out_doc.get("patched"))
+        return active
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def _run_stt_once(
+    audio_path: Path,
+    *,
+    model_dir: Path,
+    mode: str,
+    chunk_s: float,
+    timeout_s: float,
+    cancel_check: CancelCheck | None,
+) -> dict[str, Any]:
+    work_dir = _new_work_dir(f"stt_{mode}_{int(chunk_s)}")
+    try:
+        spec_path = work_dir / "spec.json"
+        out_path = work_dir / "out.json"
         spec = {
             "audio_path": str(audio_path),
             "model_dir": str(model_dir),
             "mode": mode,
             "threads": int(os.environ.get("REPLACEMENT_ML_THREADS", str(DEFAULT_THREADS))),
             "max_whole_sec": STT_WHOLE_MAX_SEC,
-            "chunk_s": STT_CHUNK_S,
+            "chunk_s": chunk_s,
             "overlap_s": STT_CHUNK_OVERLAP_S,
         }
         _atomic_write_json(spec_path, spec)
@@ -897,9 +1125,10 @@ async def transcribe_vocals(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Transcribe vocals with Parakeet int8, cached by source sha256.
 
-    Tries full-utterance recognition first (best Russian quality in spec-test cache),
-    then automatically falls back to 30s overlap chunks if full-utterance exceeds
-    the RSS budget or times out. Never kills host stability.
+    Uses bounded overlap chunks directly (30s default, 20s retry on RSS/timeout)
+    instead of full-utterance passes that spike to 2.5+ GiB on long songs.
+    On CPUs without VNNI it uses a MatMul-fixed ONNX model dir (avoids MLAS
+    vpmaddubsw int16 saturation bug) prepared automatically in a subprocess.
     """
     cache_path = (
         Path(settings.replacement_cache_dir) / "stt" / f"{cache_key_sha}.{STT_CACHE_VERSION}.json"
@@ -921,54 +1150,58 @@ async def transcribe_vocals(
             except Exception:  # noqa: BLE001
                 pass
 
-        # Capacity check + retry semantics: MLCapacityDeferred propagates up.
         ok, why = check_host_capacity("stt")
         if not ok:
             raise MLCapacityDeferred("capacity_deferred", why)
 
+        model_dir = await ensure_stt_model_dir(cancel_check=cancel_check)
+
         try:
-            whole = await _run_stt_once(
+            chunked = await _run_stt_once(
                 audio_path,
-                mode="whole",
-                timeout_s=env_float("REPLACEMENT_STT_WHOLE_TIMEOUT_S", STT_WHOLE_TIMEOUT_S),
+                model_dir=model_dir,
+                mode="chunk",
+                chunk_s=env_float("REPLACEMENT_STT_CHUNK_S", STT_CHUNK_S),
+                timeout_s=env_float("REPLACEMENT_STT_CHUNK_TIMEOUT_S", STT_CHUNK_TIMEOUT_S),
                 cancel_check=cancel_check,
             )
-            tr = whole["transcript"]
-            # Full pass done; note actual mode (long tracks > max_whole_sec auto-chunk inside).
+            tr = chunked["transcript"]
             _atomic_write_json(cache_path, tr)
             return tr, {
                 "status": "ok",
-                "mode": tr.get("mode", "whole"),
-                "retried_chunk": False,
-                **whole["metrics"],
+                "mode": tr.get("mode", "chunk"),
+                "chunk_s": env_float("REPLACEMENT_STT_CHUNK_S", STT_CHUNK_S),
+                "retried_smaller_chunk": False,
+                **chunked["metrics"],
             }
         except MLSubprocessError as exc:
             if exc.reason not in ("rss_limit_exceeded", "timeout", "killed_by_signal"):
                 raise
             log.warning(
-                "Parakeet whole-file pass failed (%s: %s); retrying with %ss chunks",
+                "Parakeet 30s chunk pass failed (%s: %s); retrying with 20s chunks",
                 exc.reason,
                 exc.detail[:200],
-                STT_CHUNK_S,
             )
 
-        # Capacity check before retry too
         ok, why = check_host_capacity("stt")
         if not ok:
             raise MLCapacityDeferred("capacity_deferred", why)
-        chunked = await _run_stt_once(
+        smaller = await _run_stt_once(
             audio_path,
+            model_dir=model_dir,
             mode="chunk",
+            chunk_s=20.0,
             timeout_s=env_float("REPLACEMENT_STT_CHUNK_TIMEOUT_S", STT_CHUNK_TIMEOUT_S),
             cancel_check=cancel_check,
         )
-        tr = chunked["transcript"]
+        tr = smaller["transcript"]
         _atomic_write_json(cache_path, tr)
         return tr, {
             "status": "ok",
             "mode": tr.get("mode", "chunk"),
-            "retried_chunk": True,
-            **chunked["metrics"],
+            "chunk_s": 20.0,
+            "retried_smaller_chunk": True,
+            **smaller["metrics"],
         }
 
 
