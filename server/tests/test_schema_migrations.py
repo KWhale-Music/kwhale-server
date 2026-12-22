@@ -66,6 +66,32 @@ async def test_apply_schema_is_idempotent():
 
 
 @pytest.mark.asyncio
+async def test_apply_schema_concurrent_serializes_and_releases_lock():
+    """Parallel apply_schema() calls must not race on DDL and must release locks/timeouts."""
+    import asyncio
+
+    await asyncio.gather(db.apply_schema(), db.apply_schema(), db.apply_schema())
+
+    engine = await db.get_engine()
+    # Fresh connection from the pool: lock must be free cluster-wide and timeout restored.
+    async with engine.connect() as conn:
+        locked = (
+            await conn.execute(
+                text("SELECT pg_try_advisory_lock(:k)"),
+                {"k": db._SCHEMA_ADVISORY_LOCK_KEY},
+            )
+        ).scalar()
+        assert locked is True
+        await conn.execute(
+            text("SELECT pg_advisory_unlock(:k)"),
+            {"k": db._SCHEMA_ADVISORY_LOCK_KEY},
+        )
+        timeout_ms = (await conn.execute(text("SHOW statement_timeout"))).scalar()
+        # Expect pool default (e.g. '15s' or '15000ms'), never our temporary '180s' lock timeout.
+        assert "180s" not in str(timeout_ms) and str(timeout_ms) not in ("180000", "3min")
+
+
+@pytest.mark.asyncio
 async def test_apply_schema_evolves_existing_tracks_table_with_genres_norm():
     """The 2026-11-19 startup crash: genres_norm index lived in schema.sql.
 

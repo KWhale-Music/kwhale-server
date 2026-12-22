@@ -53,9 +53,55 @@ async def close_engine() -> None:
         _engine = None
 
 
+_SCHEMA_ADVISORY_LOCK_KEY = 748210033
+
+
 async def apply_schema() -> None:
-    """Apply schema.sql (idempotent) once per process."""
+    """Apply schema.sql (idempotent) once per process, serialized across processes.
+
+    Multiple services (api, indexer, downloader, replacement) run apply_schema()
+    concurrently at container start. Parallel CREATE OR REPLACE FUNCTION /
+    ALTER TABLE collide on pg_proc tuples (`tuple concurrently updated`). A
+    session-level Postgres advisory lock serializes them safely.
+    """
     engine = await get_engine()
+    async with engine.connect() as lock_conn:
+        # Raise statement_timeout only on the lock-waiting session (pool default
+        # is 15s, which can abort a legitimate wait for another process's DDL).
+        await lock_conn.execute(sqlalchemy.text("SET statement_timeout = 180000"))
+        await lock_conn.commit()
+        locked = False
+        try:
+            await lock_conn.execute(
+                sqlalchemy.text("SELECT pg_advisory_lock(:k)"),
+                {"k": _SCHEMA_ADVISORY_LOCK_KEY},
+            )
+            locked = True
+            # Commit immediately so we never hold an open pre-lock transaction
+            # snapshot (session advisory locks survive COMMIT).
+            await lock_conn.commit()
+            await _apply_schema_ddl(engine)
+        finally:
+            try:
+                await lock_conn.rollback()
+                if locked:
+                    await lock_conn.execute(
+                        sqlalchemy.text("SELECT pg_advisory_unlock(:k)"),
+                        {"k": _SCHEMA_ADVISORY_LOCK_KEY},
+                    )
+                await lock_conn.execute(
+                    sqlalchemy.text(f"SET statement_timeout = {int(settings.db_statement_timeout_ms)}")
+                )
+                await lock_conn.commit()
+            except Exception:  # noqa: BLE001
+                try:
+                    await lock_conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+async def _apply_schema_ddl(engine: AsyncEngine) -> None:
+    """Run idempotent DDL statements while holding the schema advisory lock."""
     # Drop pre-v2 materialized views before schema.sql runs so new view
     # definitions (with `repeats` and artist columns) never collide with old ones.
     async with engine.begin() as conn:

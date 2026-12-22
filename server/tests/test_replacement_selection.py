@@ -130,6 +130,58 @@ def test_strip_version_words() -> None:
     assert selection.strip_version_words("Demo [Sped Up]") == "Demo"
 
 
+def test_soulseek_unknown_duration_kept_but_streaming_dropped() -> None:
+    track = {"title": "Song", "artists": ["Art"], "duration_sec": 180.0}
+    raw = [
+        {
+            "source": "soulseek",
+            "external_ref": "u1::Song.flac",
+            "duration_sec": 0.0,
+            "ext": "flac",
+            "origin": {"username": "u1", "filename": "Art - Song.flac", "size": 28_000_000},
+        },
+        {
+            "source": "soulseek",
+            "external_ref": "u2::SongExact.flac",
+            "duration_sec": 180.1,
+            "ext": "flac",
+            "origin": {"username": "u2", "filename": "Art - SongExact.flac", "size": 28_000_000},
+        },
+        {
+            "source": "vk",
+            "external_ref": "vk_zero",
+            "title": "Song",
+            "artists": ["Art"],
+            "duration_sec": 0.0,
+            "ext": "mp3",
+            "origin": {"external_id": "vk_zero"},
+        },
+    ]
+    out = selection.score_and_filter_candidates(track, raw, kind="censored")
+    by_ref = {c["external_ref"]: c for c in out}
+    assert "u1::Song.flac" in by_ref, "Soulseek FLAC without length_sec must survive pre-download filter"
+    assert "vk_zero" not in by_ref, "Streaming candidate with zero duration is still dropped"
+    assert by_ref["u1::Song.flac"]["duration_unknown"] is True
+    assert by_ref["u1::Song.flac"]["score"] < by_ref["u2::SongExact.flac"]["score"]
+
+
+def test_dedupe_does_not_merge_unsized_unknown_length_files() -> None:
+    base = {
+        "source": "soulseek",
+        "score": 50.0,
+        "title": "Song",
+        "duration_sec": 0.0,
+        "duration_unknown": True,
+        "ext": "flac",
+    }
+    cands = [
+        {**base, "external_ref": "p1::a/Song.flac", "origin": {"username": "p1", "filename": "a/Song.flac", "size": None}},
+        {**base, "external_ref": "p2::b/Song.flac", "origin": {"username": "p2", "filename": "b/Song.flac", "size": 0}},
+    ]
+    out = selection.dedupe_and_group_peers(cands)
+    assert len(out) == 2, "Different paths without size/length must not collapse into one peer group"
+
+
 def test_wrong_version_clustering() -> None:
     cands = [
         {"source": "soulseek", "external_ref": "a", "title": "Song", "ext": "flac", "bitrate_kbps": 900, "duration_sec": 180.0},

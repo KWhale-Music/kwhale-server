@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -250,19 +251,26 @@ async def call_teamorouter(
     *,
     max_tokens: int = 16384,
     reasoning_effort: str = "high",
-    retries: int = 2,
+    retries: int = 1,
+    deadline_s: float = 300.0,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
-    """Call configured TeamoRouter (DeepSeek 1214) endpoint with 1 length retry."""
+    """Call configured TeamoRouter (DeepSeek 1214) endpoint with bounded time budget.
+
+    Reasoning + vision calls legitimately take 50-115s, so read timeout is >=150s
+    (or DEEPSEEK_TIMEOUT when larger), while connect/pool/write timeouts stay short.
+    A hard overall `deadline_s` bounds retries plus the length retry together.
+    """
     api_key = settings.deepseek_api_key
     base_url = settings.deepseek_base_url.rstrip("/")
     model = settings.deepseek_model
-    timeout = max(float(settings.deepseek_timeout), 120.0)
+    read_timeout = max(float(settings.deepseek_timeout), 150.0)
+    timeout_cfg = httpx.Timeout(connect=10.0, read=read_timeout, write=30.0, pool=10.0)
     if not api_key:
         return {"status": "error", "error": "DEEPSEEK_API_KEY is unset", "tokens": {}, "cost_usd": 0.0}
 
     owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=timeout)
+    client = http_client or httpx.AsyncClient(timeout=timeout_cfg)
     t0 = time.monotonic()
 
     async def _once(limit_tokens: int) -> dict[str, Any]:
@@ -277,23 +285,28 @@ async def call_teamorouter(
             "Content-Type": "application/json",
         }
         last_err = ""
-        for attempt in range(retries + 1):
+        for attempt in range(max(0, retries) + 1):
             try:
                 resp = await client.post(
                     f"{base_url}/chat/completions",
                     headers=headers,
                     json=payload,
-                    timeout=timeout,
+                    timeout=timeout_cfg,
                 )
+            except httpx.ReadTimeout:
+                # Model stalled past read timeout; an immediate duplicate waits
+                # just as long. Return promptly within the overall deadline.
+                last_err = "read_timeout"
+                return {"status": "error", "error": last_err, "tokens": {}, "cost_usd": 0.0}
             except Exception as exc:  # noqa: BLE001
-                last_err = f"request_error:{exc}"
+                last_err = f"request_error:{type(exc).__name__}"
                 if attempt < retries:
-                    await _sleep(3.0 * (attempt + 1))
+                    await _sleep(min(3.0 * (attempt + 1), 6.0))
                     continue
                 return {"status": "error", "error": last_err, "tokens": {}, "cost_usd": 0.0}
             if resp.status_code in _RETRY_HTTP and attempt < retries:
                 last_err = f"http_{resp.status_code}"
-                await _sleep(5.0 * (attempt + 1))
+                await _sleep(min(5.0 * (attempt + 1), 10.0))
                 continue
             if resp.status_code >= 400:
                 return {
@@ -323,7 +336,7 @@ async def call_teamorouter(
             }
         return {"status": "error", "error": last_err or "retries_exhausted", "tokens": {}, "cost_usd": 0.0}
 
-    try:
+    async def _run_with_length_retry() -> dict[str, Any]:
         res = await _once(max_tokens)
         if (
             res.get("status") == "ok"
@@ -345,6 +358,20 @@ async def call_teamorouter(
                     retry_res.get("cost_usd") or 0.0
                 )
             res = retry_res
+        return res
+
+    try:
+        try:
+            res = await asyncio.wait_for(_run_with_length_retry(), timeout=max(1.0, float(deadline_s)))
+        except TimeoutError:
+            # Uses CancelledError internally, so the broad except Exception inside
+            # _once cannot swallow cancellation like it would with asyncio.timeout.
+            res = {
+                "status": "error",
+                "error": f"llm_deadline_exceeded:{int(deadline_s)}s",
+                "tokens": {},
+                "cost_usd": 0.0,
+            }
         res["elapsed_s"] = round(time.monotonic() - t0, 2)
         return res
     finally:
@@ -353,8 +380,6 @@ async def call_teamorouter(
 
 
 async def _sleep(seconds: float) -> None:
-    import asyncio
-
     await asyncio.sleep(seconds)
 
 

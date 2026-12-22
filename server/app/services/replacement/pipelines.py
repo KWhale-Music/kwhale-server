@@ -452,6 +452,18 @@ async def _process_censored_job(job: dict[str, Any], slsk_client: SoulseekClient
                 )
                 continue
             la = await asyncio.to_thread(lossless.analyze_file, staged)
+            # Post-download decode & duration checks for Soulseek unknown-length items
+            reject: str | None = None
+            if not la.decode_ok or la.verdict == "invalid":
+                reject = f"lossless_invalid:{la.reason}"
+            elif cand.get("duration_unknown") or float(cand.get("duration_sec") or 0.0) <= 0:
+                # Soulseek peer did not advertise length: verify real duration after download.
+                actual_dur = float(la.duration_sec or 0.0)
+                v1_dur = float(track.get("duration_sec") or 0.0)
+                if actual_dur > 0:
+                    cand["duration_sec"] = round(actual_dur, 2)
+                if actual_dur > 0 and v1_dur > 0 and abs(actual_dur - v1_dur) > max(20.0, 0.20 * v1_dur):
+                    reject = f"duration_mismatch_after_download:{actual_dur:.1f}s_vs_v1_{v1_dur:.1f}s"
             await _update_candidate_result(
                 db_id,
                 staging_path=str(staged),
@@ -460,7 +472,10 @@ async def _process_censored_job(job: dict[str, Any], slsk_client: SoulseekClient
                 probe=la.to_dict(),
                 lossless_info=la,
                 download_status="ok",
+                reject_reason=reject,
             )
+            if reject is not None:
+                continue
             cand["staging_path"] = str(staged)
             cand["sha256"] = sha
             cand["lossless"] = la
@@ -759,6 +774,13 @@ async def _process_wrong_version_job(job: dict[str, Any], slsk_client: SoulseekC
         await _set_job(job_id, state="not_found", error="wrong_version_download_failed", finished=True)
         return
     la = await asyncio.to_thread(lossless.analyze_file, staged)
+    w_reject: str | None = None
+    if not la.decode_ok or la.verdict == "invalid":
+        w_reject = f"lossless_invalid:{la.reason}"
+    else:
+        eff, eff_why = lossless.compare_with_v1(la, None, mode="censored")
+        if eff not in ("verified_clean", "honest_lossy"):
+            w_reject = f"quality_rejected:{eff}:{eff_why}"
     await _update_candidate_result(
         db_id,
         staging_path=str(staged),
@@ -767,7 +789,16 @@ async def _process_wrong_version_job(job: dict[str, Any], slsk_client: SoulseekC
         probe=la.to_dict(),
         lossless_info=la,
         download_status="ok",
+        reject_reason=w_reject,
     )
+    if w_reject is not None:
+        await _set_job(
+            job_id,
+            state="not_found",
+            error=f"wrong_version_candidate_rejected:{w_reject}",
+            finished=True,
+        )
+        return
     has_prior = await _has_prior_version(track_id)
     if shadow or has_prior:
         await _set_job(

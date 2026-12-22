@@ -200,7 +200,10 @@ def score_and_filter_candidates(
         source = str(item.get("source") or "")
         origin = dict(item.get("origin") or {})
         dur = float(item.get("duration_sec") or 0.0)
-        if dur <= 0:
+        dur_unknown = dur <= 0
+        # Soulseek peers frequently omit length tags for FLAC; keep them for
+        # post-download duration verification instead of dropping pre-download.
+        if dur_unknown and source != "soulseek":
             continue
 
         filename = str(origin.get("filename") or "")
@@ -223,15 +226,16 @@ def score_and_filter_candidates(
         sim = title_sim(v1_title, f"{title} {filename}")
         if sim < 0.45:
             continue
-        ddiff = abs(dur - v1_dur) if v1_dur > 0 else 0.0
-        if v1_dur > 0 and ddiff > dur_tol:
+        ddiff = abs(dur - v1_dur) if (v1_dur > 0 and not dur_unknown) else 0.0
+        if v1_dur > 0 and not dur_unknown and ddiff > dur_tol:
             continue
 
         asim = artist_sim(v1_artists, artists, filename)
+        dur_score = 12.5 if dur_unknown else 25.0 * max(0.0, 1.0 - ddiff / max(dur_tol, 1.0))
         score = (
             35.0 * sim
             + 20.0 * asim
-            + 25.0 * max(0.0, 1.0 - ddiff / max(dur_tol, 1.0))
+            + dur_score
             + quality_points_for(ext, bitrate, tier)
         )
         vw = has_version_word(f"{title} {filename}")
@@ -276,6 +280,7 @@ def score_and_filter_candidates(
                 "artist_sim": round(asim, 3),
                 "version_words": extra_vw,
                 "duration_diff_sec": round(ddiff, 2),
+                "duration_unknown": dur_unknown,
             }
         )
     return out
@@ -296,18 +301,26 @@ def dedupe_and_group_peers(candidates: list[dict[str, Any]]) -> list[dict[str, A
         stage1.append(dict(c))
 
     # Stage 2: collapse identical Soulseek files across peers, keeping backups
-    slsk_by_sig: dict[tuple[str, int, Any], dict[str, Any]] = {}
+    slsk_by_sig: dict[tuple[Any, ...], dict[str, Any]] = {}
     out: list[dict[str, Any]] = []
     for c in stage1:
         if c.get("source") != "soulseek":
             out.append(c)
             continue
         origin = dict(c.get("origin") or {})
-        sig = (
-            raw_norm(c.get("title")),
-            round(float(c.get("duration_sec") or 0.0)),
-            origin.get("size"),
-        )
+        dur_val = float(c.get("duration_sec") or 0.0)
+        size_val = origin.get("size")
+        sig: tuple[Any, ...]
+        if dur_val <= 0 and not size_val:
+            # Without size or duration only the exact file path identifies the item.
+            sig = ("fname", str(origin.get("filename") or c.get("external_ref") or ""))
+        else:
+            sig = (
+                "meta",
+                raw_norm(c.get("title")),
+                round(dur_val),
+                size_val,
+            )
         winner = slsk_by_sig.get(sig)
         if winner is None:
             c.setdefault("fallback_peers", [])

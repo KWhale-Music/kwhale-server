@@ -441,6 +441,8 @@ class SoulseekClient:
         except Exception as exc:
             if not fut.done():
                 fut.set_exception(exc)
+                # Mark exception retrieved so asyncio does not warn when no waiter joined
+                fut.exception()
             raise
         finally:
             self._inflight.pop(key, None)
