@@ -1233,14 +1233,15 @@ async def _process_wrong_version_job(job: dict[str, Any], slsk_client: SoulseekC
     ordered_cl = list(adj.get("original_candidates") or [])
     if not ordered_cl and adj.get("original_candidate"):
         ordered_cl = [adj["original_candidate"]]
-    cands = ordered_cl[:5]
-
     cluster_durs = [
         float(x["duration_sec"])
-        for x in (adj.get("original_cluster") or cands)
+        for x in (adj.get("original_cluster") or ordered_cl)
         if float(x.get("duration_sec") or 0.0) > 0
     ]
     target_dur = float(statistics.median(cluster_durs)) if cluster_durs else 0.0
+    cands = selection.pick_diverse_wrong_version_candidates(
+        ordered_cl, pool, target_dur, limit=6
+    )
 
     await _set_job(
         job_id,

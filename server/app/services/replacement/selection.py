@@ -423,6 +423,72 @@ def _qscore_for_version(cand: dict[str, Any]) -> float:
     return fmt_pts + br + src_pts
 
 
+def pick_diverse_wrong_version_candidates(
+    ordered_cluster: list[dict[str, Any]],
+    pool: list[dict[str, Any]],
+    target_dur: float,
+    *,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    """Interleave top candidates across Soulseek, VK and SoundCloud.
+
+    Pure quality sorting tends to put 5+ Soulseek FLAC first; if those peers are
+    unreachable over P2P (5s connect timeout inside slskd), all slots would be wasted
+    without ever trying VK/SoundCloud originals. Round-robin across source buckets
+    keeps quality priority inside each source while guaranteeing source diversity.
+    """
+    seen_refs = {
+        str(c.get("external_ref") or "")
+        for c in ordered_cluster
+        if c.get("external_ref")
+    }
+    combined = list(ordered_cluster)
+    extra = [
+        c for c in pool
+        if str(c.get("external_ref") or "") not in seen_refs
+        and target_dur > 0
+        and float(c.get("duration_sec") or 0.0) > 0
+        and abs(float(c["duration_sec"]) / target_dur - 1.0) <= 0.03
+    ]
+    extra.sort(key=_qscore_for_version, reverse=True)
+    for c in extra:
+        if len(combined) >= max(limit * 3, 18):
+            break
+        combined.append(c)
+        if c.get("external_ref"):
+            seen_refs.add(str(c["external_ref"]))
+
+    buckets: dict[str, list[dict[str, Any]]] = {"soulseek": [], "vk": [], "soundcloud": []}
+    other: list[dict[str, Any]] = []
+    for c in combined:
+        src = str(c.get("source") or "")
+        if src in buckets:
+            buckets[src].append(c)
+        else:
+            other.append(c)
+    for b in buckets.values():
+        b.sort(key=_qscore_for_version, reverse=True)
+    other.sort(key=_qscore_for_version, reverse=True)
+
+    ordered_sources = [b for b in (buckets["soulseek"], buckets["vk"], buckets["soundcloud"]) if b]
+    out: list[dict[str, Any]] = []
+    round_idx = 0
+    while len(out) < limit:
+        added_any = False
+        for b in ordered_sources:
+            if round_idx < len(b) and len(out) < limit:
+                out.append(b[round_idx])
+                added_any = True
+        if not added_any:
+            break
+        round_idx += 1
+    for c in other:
+        if len(out) >= limit:
+            break
+        out.append(c)
+    return out
+
+
 def cluster_wrong_version_candidates(
     candidates: list[dict[str, Any]],
     v1_dur_sec: float,

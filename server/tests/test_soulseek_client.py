@@ -98,12 +98,62 @@ async def test_circuit_breaker_and_watchdog(monkeypatch: pytest.MonkeyPatch) -> 
             watchdog_grace_s=0.0,
             http_client=http,
         )
+        # Daemon/search-level HTTP 5xx trips the shared circuit breaker
         with pytest.raises(SoulseekError):
-            await client.enqueue_download("u", "f.flac", 10)
+            await client._request("POST", "/searches", json_body={"searchText": "x"})
         with pytest.raises(SoulseekError):
-            await client.enqueue_download("u", "f.flac", 10)
+            await client._request("POST", "/searches", json_body={"searchText": "x"})
+        # Once circuit is open, both search and download enqueue respect it
+        with pytest.raises(SoulseekError, match="circuit breaker open"):
+            await client.search("x", timeout_s=0.1, poll_s=0.01, use_cache=False)
         with pytest.raises(SoulseekError, match="circuit breaker open"):
             await client.enqueue_download("u", "f.flac", 10)
 
         wd = await client.watchdog_tick(write_status=False)
         assert wd["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_peer_enqueue_500_does_not_block_soulseek_search() -> None:
+    """Live prod lesson: 5 peer P2P connect timeouts (slskd HTTP 500 on enqueue) opened
+    the shared circuit breaker and blocked Soulseek searches for subsequent jobs."""
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "/transfers/downloads/" in request.url.path:
+            return httpx.Response(500, json={"error": "The wait timed out after 5000 milliseconds"})
+        if request.method == "POST" and request.url.path.endswith("/searches"):
+            return httpx.Response(200, json={"id": "s1"})
+        if request.method == "GET" and request.url.path.endswith("/searches/s1"):
+            return httpx.Response(200, json={"id": "s1", "isComplete": True})
+        if request.method == "GET" and request.url.path.endswith("/searches/s1/responses"):
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "username": "peer1",
+                        "hasFreeUploadSlot": True,
+                        "queueLength": 0,
+                        "files": [
+                            {"filename": "Artist\\Song.flac", "size": 5000, "length": 180, "bitRate": 900, "isLocked": False},
+                        ],
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = SoulseekClient(
+            "http://slskd:5030/api/v0",
+            "k",
+            min_search_interval_s=0.0,
+            circuit_fail_threshold=2,
+            circuit_open_s=30.0,
+            http_client=http,
+        )
+        for i in range(5):
+            with pytest.raises(SoulseekError, match="HTTP 500"):
+                await client.enqueue_download(f"peer{i}", "f.flac", 5000)
+        assert client._circuit_open_until == 0.0, "peer-level download 500 must not open search circuit"
+        res = await client.search("Artist Song", timeout_s=1.0, poll_s=0.01, use_cache=False)
+        assert len(res) == 1 and res[0]["username"] == "peer1"

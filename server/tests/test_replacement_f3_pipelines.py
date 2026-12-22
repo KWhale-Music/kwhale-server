@@ -51,6 +51,31 @@ def test_check_version_pair_thresholds() -> None:
     assert not ok4 and why4 == "lag_too_large"
 
 
+def test_pick_diverse_wrong_version_interleaves_sources_and_supplements_pool() -> None:
+    from app.services.replacement.selection import pick_diverse_wrong_version_candidates
+
+    slsk = [
+        {"source": "soulseek", "external_ref": f"sl{i}", "ext": "flac", "bitrate_kbps": 1000, "duration_sec": 215.0, "title": "Beggin"}
+        for i in range(8)
+    ]
+    vk = [
+        {"source": "vk", "external_ref": f"vk{i}", "ext": "mp3", "bitrate_kbps": 320, "duration_sec": 214.5, "title": "Beggin", "origin": {"isrc": "x"}}
+        for i in range(3)
+    ]
+    sc = [{"source": "soundcloud", "external_ref": "sc0", "ext": "mp3", "bitrate_kbps": 128, "duration_sec": 216.0, "title": "Beggin"}]
+    pool = slsk + vk + sc
+    # Pure quality order puts all Soulseek first
+    pure_order = sorted(pool, key=lambda c: (100 if c["ext"] == "flac" else 60), reverse=True)
+    picked = pick_diverse_wrong_version_candidates(pure_order, pool, target_dur=215.0, limit=6)
+    assert len(picked) == 6
+    assert [c["source"] for c in picked[:3]] == ["soulseek", "vk", "soundcloud"]
+    assert {c["source"] for c in picked} == {"soulseek", "vk", "soundcloud"}
+
+    # Supplement from pool when cluster itself only had Soulseek items
+    picked2 = pick_diverse_wrong_version_candidates(slsk[:2], pool, target_dur=215.0, limit=4)
+    assert any(c["source"] in ("vk", "soundcloud") for c in picked2)
+
+
 def test_resample_time_stretch_matches_tempo_shift() -> None:
     import numpy as np
 

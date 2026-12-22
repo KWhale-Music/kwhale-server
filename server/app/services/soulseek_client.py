@@ -237,6 +237,7 @@ class SoulseekClient:
         json_body: Any = None,
         timeout: float = 30.0,
         respect_circuit: bool = True,
+        count_http_5xx_circuit: bool = True,
     ) -> Any:
         if not self.base_url:
             raise SoulseekError("SLSKD_URL is not configured")
@@ -260,7 +261,7 @@ class SoulseekClient:
         if resp.status_code == 429:
             raise httpx.HTTPStatusError("rate limited", request=resp.request, response=resp)
         if resp.status_code >= 400:
-            if respect_circuit and resp.status_code >= 500:
+            if respect_circuit and count_http_5xx_circuit and resp.status_code >= 500:
                 self._record_failure()
             raise SoulseekError(f"slskd HTTP {resp.status_code} on {method} {path}")
         if respect_circuit:
@@ -449,11 +450,17 @@ class SoulseekClient:
 
     async def enqueue_download(self, username: str, filename: str, size: int) -> Any:
         enc_user = urllib.parse.quote(username, safe="")
+        # HTTP 500 here is almost always a peer-level P2P connect timeout inside slskd
+        # (daemon itself is alive); never trip the shared circuit breaker and starve
+        # Soulseek searches. Transport errors to a dead daemon still count, and an
+        # already-open circuit is still respected.
         return await self._request(
             "POST",
             f"/transfers/downloads/{enc_user}",
             json_body=[{"filename": filename, "size": int(size)}],
             timeout=30.0,
+            respect_circuit=True,
+            count_http_5xx_circuit=False,
         )
 
     async def cancel_download(self, username: str, transfer_id: str) -> None:
