@@ -372,42 +372,88 @@ async def report_censorship(
 
         debounce = int(settings.replacement_debounce_sec)
         shadow = settings.replacement_mode != "prod"
+        rid = int(row["id"])
         active = await db.fetch_one(
             """
             SELECT id, state
             FROM replacement_jobs
             WHERE track_id = :t AND kind = :k
               AND state IN ('queued','collecting','downloading','gating','ml_processing','deciding','quality_check','applying','review')
+            ORDER BY id DESC
             LIMIT 1
             """,
             {"t": tid, "k": job_kind},
         )
+        # run_after = max(now + debounce, last not_found + 7d) — per spec 7-day retry cooldown
+        run_after_sql = (
+            "GREATEST("
+            "NOW() + make_interval(secs => :deb), "
+            "COALESCE("
+            "(SELECT MAX(COALESCE(finished_at, created_at)) + INTERVAL '7 days' "
+            "FROM replacement_jobs WHERE track_id = :t AND kind = :k AND state = 'not_found'), "
+            "NOW() + make_interval(secs => :deb)"
+            "))"
+        )
+        params = {"rid": rid, "deb": debounce, "shadow": shadow, "t": tid, "k": job_kind}
         job_id: int | None = None
         if active:
             job_id = int(active["id"])
             if active["state"] == "queued":
                 await db.execute(
-                    """
+                    f"""
                     UPDATE replacement_jobs
-                    SET report_id = :rid,
-                        run_after = NOW() + make_interval(secs => :deb),
-                        shadow = :shadow,
-                        updated_at = NOW()
+                    SET report_id = :rid, priority = 10,
+                        run_after = {run_after_sql},
+                        shadow = :shadow, error = NULL, finished_at = NULL, updated_at = NOW()
                     WHERE id = :jid
                     """,
-                    {"rid": int(row["id"]), "deb": debounce, "shadow": shadow, "jid": job_id},
+                    {**params, "jid": job_id},
                 )
-        else:
-            jrows = await db.execute_returning(
+            # Chip switched or report updated: cancel any other stale debounced jobs of this report
+            await db.execute(
                 """
-                INSERT INTO replacement_jobs (track_id, report_id, kind, priority, run_after, shadow)
-                VALUES (:t, :rid, :k, 10, NOW() + make_interval(secs => :deb), :shadow)
-                RETURNING id
+                UPDATE replacement_jobs
+                SET state = 'cancelled', finished_at = NOW(), updated_at = NOW()
+                WHERE report_id = :rid AND state = 'queued' AND id <> :jid
                 """,
-                {"t": tid, "rid": int(row["id"]), "k": job_kind, "deb": debounce, "shadow": shadow},
+                {"rid": rid, "jid": job_id},
             )
-            if jrows:
-                job_id = int(jrows[0]["id"])
+        else:
+            reuse = await db.fetch_one(
+                "SELECT id FROM replacement_jobs WHERE report_id = :rid AND state = 'queued' ORDER BY id LIMIT 1",
+                {"rid": rid},
+            )
+            if reuse:
+                job_id = int(reuse["id"])
+                await db.execute(
+                    f"""
+                    UPDATE replacement_jobs
+                    SET kind = :k, report_id = :rid, priority = 10,
+                        run_after = {run_after_sql},
+                        shadow = :shadow, error = NULL, finished_at = NULL, updated_at = NOW()
+                    WHERE id = :jid AND state = 'queued'
+                    """,
+                    {**params, "jid": job_id},
+                )
+                await db.execute(
+                    """
+                    UPDATE replacement_jobs
+                    SET state = 'cancelled', finished_at = NOW(), updated_at = NOW()
+                    WHERE report_id = :rid AND state = 'queued' AND id <> :jid
+                    """,
+                    {"rid": rid, "jid": job_id},
+                )
+            else:
+                jrows = await db.execute_returning(
+                    f"""
+                    INSERT INTO replacement_jobs (track_id, report_id, kind, priority, run_after, shadow)
+                    VALUES (:t, :rid, :k, 10, {run_after_sql}, :shadow)
+                    RETURNING id
+                    """,
+                    params,
+                )
+                if jrows:
+                    job_id = int(jrows[0]["id"])
         if job_id is not None:
             await db.execute(
                 "UPDATE censorship_reports SET last_job_id = :jid WHERE id = :rid",

@@ -67,18 +67,26 @@ def build_fallback_queries(track: dict[str, Any], kind: str) -> list[str]:
 
 
 async def fetch_streaming_durations(track_id: int) -> list[float]:
+    """Canonical duration hints from streaming metadata of this track and its ISRC."""
     rows = await db.fetch_all(
         """
-        SELECT duration_sec
-        FROM track_source_metadata
-        WHERE track_id = :t
-          AND connector IN ('yandex', 'icm', 'deezer', 'ytmusic', 'vk', 'soundcloud')
-          AND duration_sec IS NOT NULL
-          AND duration_sec > 0
+        SELECT DISTINCT m.duration_sec
+        FROM track_source_metadata m
+        JOIN tracks t ON t.id = :t
+        WHERE m.duration_sec IS NOT NULL
+          AND m.duration_sec > 0
+          AND (
+              (m.track_id = t.id AND m.connector IN ('yandex', 'icm', 'deezer', 'ytmusic'))
+              OR (
+                  t.isrc IS NOT NULL AND t.isrc <> ''
+                  AND upper(m.isrc) = upper(t.isrc)
+                  AND m.connector IN ('yandex', 'icm', 'deezer', 'ytmusic', 'qobuz', 'tidal', 'zvuk')
+              )
+          )
         """,
         {"t": track_id},
     )
-    return [float(r["duration_sec"]) for r in rows]
+    return [float(r["duration_sec"]) for r in rows if r.get("duration_sec")]
 
 
 async def _search_soulseek(

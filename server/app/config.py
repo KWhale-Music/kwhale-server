@@ -268,6 +268,9 @@ class Settings:
     replacement_night_end_hour: int = field(
         default_factory=lambda: _env_int("REPLACEMENT_NIGHT_END_HOUR", 7)
     )
+    replacement_night_utc_offset_hours: float = field(
+        default_factory=lambda: float(_env("REPLACEMENT_NIGHT_UTC_OFFSET_HOURS", "3") or 3.0)
+    )
     replacement_quality_night_limit: int = field(
         default_factory=lambda: max(1, _env_int("REPLACEMENT_QUALITY_NIGHT_LIMIT", 40))
     )

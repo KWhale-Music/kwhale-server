@@ -2,6 +2,8 @@
 
 Handles:
   * censorship/quality/wrong_version job polling from replacement_jobs
+  * startup recovery of jobs interrupted by container restarts/deploys
+  * nightly quality_scan scheduling (night window, idle user queue, nightly limit)
   * slskd watchdog & startup transfer reconciliation
   * service_status heartbeats
   * graceful SIGTERM/SIGINT shutdown (closes httpx & DB pools)
@@ -12,14 +14,20 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+import time
+from datetime import UTC, datetime
 from typing import Any
 
 from . import db, httpcore
 from .config import settings
-from .services.replacement import pipelines
+from .services.replacement import night, pipelines
 from .services.soulseek_client import SoulseekClient
 
 log = logging.getLogger("kwhale.replacement_worker")
+
+_INTERRUPTIBLE_STATES_SQL = (
+    "'collecting','downloading','gating','ml_processing','deciding','quality_check'"
+)
 
 
 async def _set_status(name: str, status: str, message: str = "") -> None:
@@ -37,7 +45,39 @@ async def _set_status(name: str, status: str, message: str = "") -> None:
         log.warning("service_status update failed (%s): %s", name, exc)
 
 
-async def _claim_next_job() -> dict[str, Any] | None:
+async def _recover_interrupted_jobs(*, max_idle_minutes: int | None = None) -> int:
+    """Return interrupted non-applying jobs back to `queued` (safe: single worker process)."""
+    extra = ""
+    params: dict[str, Any] = {}
+    if max_idle_minutes is not None:
+        extra = " AND updated_at < NOW() - make_interval(mins => :idle_mins)"
+        params["idle_mins"] = int(max_idle_minutes)
+    rows = await db.execute_returning(
+        f"""
+        UPDATE replacement_jobs
+        SET state = 'queued', run_after = NOW(), started_at = NULL, updated_at = NOW(),
+            error = NULL,
+            metrics = jsonb_set(
+                COALESCE(metrics, '{{}}'::jsonb),
+                '{{recovery}}',
+                jsonb_build_object('prev_state', state, 'recovered_at', NOW()::text),
+                true
+            )
+        WHERE state IN ({_INTERRUPTIBLE_STATES_SQL}){extra}
+        RETURNING id
+        """,
+        params,
+    )
+    if rows:
+        log.warning(
+            "recovered %s interrupted replacement jobs to queued: %s",
+            len(rows),
+            [r["id"] for r in rows[:15]],
+        )
+    return len(rows)
+
+
+async def _claim_next_job(allow_quality_scan: bool = True) -> dict[str, Any] | None:
     # Approved / applying jobs take precedence over queued discovery jobs
     row = await db.fetch_one(
         """
@@ -53,9 +93,11 @@ async def _claim_next_job() -> dict[str, Any] | None:
         """
         SELECT * FROM replacement_jobs
         WHERE state = 'queued' AND run_after <= NOW()
+          AND (:allow_qs OR kind <> 'quality_scan')
         ORDER BY priority ASC, run_after ASC, id ASC
         LIMIT 1
-        """
+        """,
+        {"allow_qs": bool(allow_quality_scan)},
     )
 
 
@@ -66,7 +108,8 @@ async def _watchdog_loop(slsk_client: SoulseekClient, stop_event: asyncio.Event)
             await _set_status(
                 "replacement_worker",
                 "ok",
-                f"mode={settings.replacement_mode} ml={settings.replacement_ml_enabled}",
+                f"mode={settings.replacement_mode} ml={settings.replacement_ml_enabled} "
+                f"night={settings.replacement_night_enabled}",
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("watchdog tick error: %s", exc)
@@ -74,6 +117,19 @@ async def _watchdog_loop(slsk_client: SoulseekClient, stop_event: asyncio.Event)
             await asyncio.wait_for(stop_event.wait(), timeout=30.0)
         except TimeoutError:
             pass
+
+
+async def _night_tick() -> None:
+    try:
+        res = await night.enqueue_nightly_quality_jobs(now=datetime.now(UTC))
+        msg = (
+            f"reason={res.get('reason')} enqueued={res.get('enqueued', 0)} "
+            f"tonight={res.get('created_tonight', 0)}/{res.get('limit', settings.replacement_quality_night_limit)}"
+        )
+        await _set_status("quality_scan", "ok", msg)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("night quality_scan tick failed: %s", exc)
+        await _set_status("quality_scan", "error", f"{type(exc).__name__}: {exc}")
 
 
 async def run() -> None:
@@ -104,20 +160,36 @@ async def run() -> None:
     await db.apply_schema()
     await httpcore.load_proxy_settings()
 
+    # Recover jobs left in intermediate states by a previous container restart/deploy
+    await _recover_interrupted_jobs()
+
     slsk_client = SoulseekClient()
     if slsk_client.configured():
         await slsk_client.reconcile_transfers()
     await _set_status(
         "replacement_worker",
         "ok",
-        f"started mode={settings.replacement_mode}",
+        f"started mode={settings.replacement_mode} ml={settings.replacement_ml_enabled}",
     )
 
     wd_task = asyncio.create_task(_watchdog_loop(slsk_client, stop_event))
+    last_night_check = 0.0
+    last_reap_check = time.monotonic()
     try:
         while not stop_event.is_set():
             try:
-                job = await _claim_next_job()
+                now_mono = time.monotonic()
+                if now_mono - last_night_check >= 60.0:
+                    last_night_check = now_mono
+                    await _night_tick()
+                if now_mono - last_reap_check >= 600.0:
+                    last_reap_check = now_mono
+                    await _recover_interrupted_jobs(max_idle_minutes=90)
+
+                allow_qs = bool(settings.replacement_night_enabled) and night.is_night_window(
+                    datetime.now(UTC)
+                )
+                job = await _claim_next_job(allow_quality_scan=allow_qs)
                 if job is not None:
                     log.info(
                         "processing job id=%s track=%s kind=%s state=%s shadow=%s",

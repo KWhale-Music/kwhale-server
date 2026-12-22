@@ -467,6 +467,7 @@ def cluster_wrong_version_candidates(
             "decision": "no_original_found",
             "original_candidate": None,
             "original_cluster": [],
+            "original_candidates": [],
             "same_version_candidates": same_ver,
             "streaming_durations": hints,
             "duration_ratio_v1_over_original": None,
@@ -482,7 +483,8 @@ def cluster_wrong_version_candidates(
         return len(cl) * 10.0 + hint_bonus
 
     best_cl = max(clusters, key=_cl_score)
-    best_cand = max(best_cl, key=_qscore_for_version)
+    ordered_cl = sorted(best_cl, key=_qscore_for_version, reverse=True)
+    best_cand = ordered_cl[0]
     ratio = round(v1_dur_sec / float(best_cand["duration_sec"]), 3) if v1_dur_sec > 0 else None
     t_low = str(best_cand.get("title") or "").lower()
     if ratio is None:
@@ -500,6 +502,7 @@ def cluster_wrong_version_candidates(
         "decision": "original_candidate_found",
         "original_candidate": best_cand,
         "original_cluster": best_cl,
+        "original_candidates": ordered_cl,
         "same_version_candidates": same_ver,
         "streaming_durations": hints,
         "duration_ratio_v1_over_original": ratio,

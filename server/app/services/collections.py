@@ -202,6 +202,21 @@ async def library_revision(user_id: int) -> dict[str, Any]:
     al_rev = str(al_row["rev"]) if al_row and al_row.get("rev") else "empty"
     collections_rev = hashlib.sha256(f"{pl_rev}:{al_rev}".encode()).hexdigest()[:24]
     combined = hashlib.sha256(f"{tracks_rev}:{collections_rev}".encode()).hexdigest()[:24]
+    rep_rows = await db.fetch_all(
+        """
+        SELECT track_id, replaced_at_iso FROM (
+            SELECT DISTINCT ON (track_id)
+                   track_id::text AS track_id,
+                   to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS replaced_at_iso,
+                   created_at AS ca
+            FROM track_versions
+            WHERE rolled_back_at IS NULL AND created_at >= NOW() - INTERVAL '30 days'
+            ORDER BY track_id, created_at DESC
+        ) sub
+        ORDER BY ca DESC, track_id DESC
+        LIMIT 200
+        """
+    )
     return {
         "revision": combined,
         "tracks_revision": tracks_rev,
@@ -209,4 +224,8 @@ async def library_revision(user_id: int) -> dict[str, Any]:
         "total_tracks": int(fav_row["cnt"]) if fav_row else 0,
         "playlist_count": int(pl_row["cnt"]) if pl_row else 0,
         "album_count": int(al_row["cnt"]) if al_row else 0,
+        "replaced_tracks": [
+            {"track_id": str(r["track_id"]), "replaced_at": str(r["replaced_at_iso"])}
+            for r in rep_rows
+        ],
     }

@@ -135,6 +135,11 @@ def _setup_harness(tmp_path: Path, monkeypatch, *, ml_enabled: bool):
         f.write_bytes(b"audio-bytes")
         return f, f"sha_cand_{idx}", {"bytes": 2048, "download_status": "ok"}
 
+    async def fake_dl_or_reuse(job_id, cand, dest_dir, slsk_client):
+        staged, sha, meta = await fake_download(cand, dest_dir, slsk_client)
+        return staged, sha, meta, False
+
+    monkeypatch.setattr(pipelines, "_download_or_reuse_cand", fake_dl_or_reuse)
     monkeypatch.setattr(pipelines.providers, "collect_candidates", fake_collect)
     monkeypatch.setattr(pipelines.providers, "download_candidate", fake_download)
     monkeypatch.setattr(pipelines.providers, "sha256_file", lambda p: "sha_v1_123")

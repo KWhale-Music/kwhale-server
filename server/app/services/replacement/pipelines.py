@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import mimetypes
+import statistics
 import time
 from pathlib import Path
 from typing import Any
@@ -138,6 +139,35 @@ async def _upsert_candidate(job_id: int, batch_no: int, cand: dict[str, Any]) ->
         },
     )
     return int(rows[0]["id"])
+
+
+async def _download_or_reuse_cand(
+    job_id: int,
+    cand: dict[str, Any],
+    staging_root: Path,
+    slsk_client: SoulseekClient,
+) -> tuple[Path | None, str | None, dict[str, Any], bool]:
+    """Reuse an already-downloaded candidate of this job (restart recovery), else download."""
+    row = await db.fetch_one(
+        """
+        SELECT staging_path, sha256, bytes
+        FROM replacement_candidates
+        WHERE job_id = :j AND source = :s AND external_ref = :r
+          AND download_status = 'ok' AND staging_path IS NOT NULL
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        {"j": job_id, "s": str(cand.get("source") or ""), "r": str(cand.get("external_ref") or "")},
+    )
+    if row and row.get("staging_path"):
+        p = Path(str(row["staging_path"]))
+        if p.is_file():
+            sha = row.get("sha256")
+            if not sha:
+                sha = await asyncio.to_thread(providers.sha256_file, p)
+            return p, str(sha), {"bytes": int(row.get("bytes") or p.stat().st_size)}, True
+    staged, sha, meta = await providers.download_candidate(cand, staging_root, slsk_client)
+    return staged, sha, meta, False
 
 
 async def _update_candidate_result(
@@ -721,7 +751,9 @@ async def _process_censored_job(job: dict[str, Any], slsk_client: SoulseekClient
     v1_cache: dict[str, Any] = {}
     ml_enabled = bool(settings.replacement_ml_enabled)
 
-    for b_no, batch in enumerate(batches, 1):
+    start_b_no = max(1, min(int(job.get("batch_no") or 1), len(batches)))
+    for b_no in range(start_b_no, len(batches) + 1):
+        batch = batches[b_no - 1]
         if await _is_job_cancelled(job_id):
             return
         await _set_job(job_id, state="downloading", batch_no=b_no)
@@ -730,7 +762,9 @@ async def _process_censored_job(job: dict[str, Any], slsk_client: SoulseekClient
         for cand in batch:
             db_id = await _upsert_candidate(job_id, b_no, cand)
             cand["db_id"] = db_id
-            staged, sha, meta = await providers.download_candidate(cand, staging_root, slsk_client)
+            staged, sha, meta, _reused_dl = await _download_or_reuse_cand(
+                job_id, cand, staging_root, slsk_client
+            )
             if staged is None or sha is None:
                 await _update_candidate_result(
                     db_id,
@@ -1013,6 +1047,7 @@ async def _process_quality_job(job: dict[str, Any], slsk_client: SoulseekClient)
     """Soulseek-only lossless upgrade pipeline (bad_quality / quality_scan, 0 LLM tokens)."""
     job_id = int(job["id"])
     track_id = int(job["track_id"])
+    kind = str(job["kind"])
     shadow = bool(job.get("shadow", True))
     track = await _load_track_with_local(track_id)
     if not track or not track.get("file_path"):
@@ -1023,22 +1058,40 @@ async def _process_quality_job(job: dict[str, Any], slsk_client: SoulseekClient)
         await _set_job(job_id, state="failed", error=f"v1_file_missing:{v1_path}", finished=True)
         return
 
+    t_q0 = time.monotonic()
     await _set_job(job_id, state="collecting", started=True)
-    pool = await providers.collect_candidates(track, str(job["kind"]), slsk_client)
+    pool = await providers.collect_candidates(track, kind, slsk_client)
+    await _set_job(
+        job_id,
+        stage_metric={
+            "stage": "collecting",
+            "elapsed_ms": int((time.monotonic() - t_q0) * 1000),
+            "pool_size": len(pool),
+        },
+    )
     if not pool:
         await _set_job(job_id, state="not_found", error="no_lossless_on_soulseek", finished=True)
         return
 
     v1_sha = await asyncio.to_thread(providers.sha256_file, v1_path)
     q_cancel = _job_cancel_checker(job_id)
-    v1_lossless = await ml_subproc.analyze_lossless(v1_path, cache_key_sha=v1_sha, cancel_check=q_cancel)
+    try:
+        v1_lossless: lossless.LosslessAnalysis | None = await ml_subproc.analyze_lossless(
+            v1_path, cache_key_sha=v1_sha, cancel_check=q_cancel
+        )
+    except ml_subproc.MLSubprocessError:
+        v1_lossless = None
     staging_root = settings.uncensored_staging_dir / str(job_id)
+    q_prof_dir = settings.replacement_cache_dir / "profiles" / str(job_id)
 
     for cand in pool[:3]:
         if await _is_job_cancelled(job_id):
             return
         db_id = await _upsert_candidate(job_id, 1, cand)
-        staged, sha, meta = await providers.download_candidate(cand, staging_root, slsk_client)
+        cand["db_id"] = db_id
+        staged, sha, meta, _reused = await _download_or_reuse_cand(
+            job_id, cand, staging_root, slsk_client
+        )
         if staged is None or sha is None:
             await _update_candidate_result(
                 db_id,
@@ -1053,6 +1106,16 @@ async def _process_quality_job(job: dict[str, Any], slsk_client: SoulseekClient)
                 verdict="invalid", decode_ok=False, reason=f"lossless_subproc:{exc.reason}"
             )
         eff, eff_why = lossless.compare_with_v1(la, v1_lossless, mode="quality_scan")
+        dur_bad = False
+        actual_dur = float(la.duration_sec or 0.0)
+        v1_dur = float(track.get("duration_sec") or 0.0)
+        if v1_dur > 0 and actual_dur > 0 and abs(actual_dur - v1_dur) > max(5.0, 0.04 * v1_dur):
+            dur_bad = True
+        reject: str | None = None
+        if eff != "verified_clean":
+            reject = f"lossless:{eff_why}"
+        elif dur_bad:
+            reject = f"q_dur_mismatch:{actual_dur:.1f}_vs_{v1_dur:.1f}"
         await _update_candidate_result(
             db_id,
             staging_path=str(staged),
@@ -1061,51 +1124,94 @@ async def _process_quality_job(job: dict[str, Any], slsk_client: SoulseekClient)
             probe=la.to_dict(),
             lossless_info=la,
             download_status="ok",
-            reject_reason=None if eff == "verified_clean" else f"lossless:{eff_why}",
+            reject_reason=reject,
         )
-        if eff != "verified_clean":
+        if reject is not None:
             continue
-        q_prof_dir = settings.replacement_cache_dir / "profiles" / str(job_id)
-        q_res = await ml_subproc.analyze_pair(
-            v1_path,
-            staged,
-            prof_path=q_prof_dir / f"q_{db_id}.json",
-            ov_path=q_prof_dir / f"q_{db_id}_ov.png",
-            zm_path=q_prof_dir / f"q_{db_id}_zm.png",
-            title="",
-            hint_s=None,
-            v1_sha=v1_sha,
-            cand_sha=str(sha),
-            run_gate=False,
-            render_images=False,
-            cancel_check=q_cancel,
-        )
+
+        await _set_job(job_id, state="quality_check")
+        try:
+            q_res = await ml_subproc.analyze_pair(
+                v1_path,
+                staged,
+                prof_path=q_prof_dir / f"q_{db_id}.json",
+                ov_path=q_prof_dir / f"q_{db_id}_ov.png",
+                zm_path=q_prof_dir / f"q_{db_id}_zm.png",
+                title="",
+                hint_s=None,
+                v1_sha=v1_sha,
+                cand_sha=str(sha),
+                run_gate=False,
+                render_images=False,
+                cancel_check=q_cancel,
+            )
+        except ml_subproc.MLSubprocessError as exc:
+            await _update_candidate_result(db_id, reject_reason=f"q_pair_subproc:{exc.reason}")
+            continue
         ok_q, q_why = audio.check_q_same_song(q_res["profile"])
-        await _save_pair(job_id, db_id, "Q", v1_sha, sha, "ok" if ok_q else q_why, q_res["profile"], None, None)
+        await _save_pair(
+            job_id, db_id, "Q", v1_sha, sha, "ok" if ok_q else q_why, q_res["profile"], None, None
+        )
         if not ok_q:
             await _update_candidate_result(db_id, reject_reason=f"q_gate:{q_why}")
             continue
+
         has_prior = await _has_prior_version(track_id)
-        if shadow or has_prior:
+        # quality_scan is an automatic background improvement (not a user re-report),
+        # so prior versions (e.g. earlier censored->MP3 replacement) do not force review;
+        # user bad_quality re-reports still respect the repeat-report review rule.
+        must_review = shadow or (kind == "bad_quality" and has_prior)
+        evidence = {
+            "quality_scan": "verified_clean_upgrade",
+            "kind": kind,
+            "lossless": eff,
+            "q_gate": q_why,
+            "shadow": shadow,
+            "repeat_report": has_prior,
+        }
+        stage_metric = {
+            "stage": "quality_check",
+            "status": "accepted",
+            "elapsed_ms": int((time.monotonic() - t_q0) * 1000),
+            "q_gate": q_why,
+        }
+        if must_review:
             await _set_job(
                 job_id,
                 state="review",
                 applied_candidate_id=db_id,
-                evidence={"quality_scan": "verified_clean_upgrade", "shadow": shadow, "repeat_report": has_prior},
+                evidence=evidence,
+                stage_metric=stage_metric,
                 finished=True,
             )
             return
-        await _set_job(job_id, state="applying", applied_candidate_id=db_id)
+        await _set_job(
+            job_id,
+            state="applying",
+            applied_candidate_id=db_id,
+            evidence=evidence,
+            stage_metric=stage_metric,
+        )
         fresh = await db.fetch_one("SELECT * FROM replacement_jobs WHERE id = :id", {"id": job_id})
         if fresh:
             await apply_job(fresh)
         return
 
-    await _set_job(job_id, state="not_found", error="no_verified_lossless_upgrade", finished=True)
+    await _set_job(
+        job_id,
+        state="not_found",
+        error="no_verified_lossless_upgrade",
+        stage_metric={
+            "stage": "quality_check",
+            "status": "not_found",
+            "elapsed_ms": int((time.monotonic() - t_q0) * 1000),
+        },
+        finished=True,
+    )
 
 
 async def _process_wrong_version_job(job: dict[str, Any], slsk_client: SoulseekClient) -> None:
-    """Wrong-version pipeline using stripped query + streaming duration hints + clustering."""
+    """Wrong-version pipeline: stripped query, ISRC/streaming duration hints, cluster + quality gates."""
     job_id = int(job["id"])
     track_id = int(job["track_id"])
     shadow = bool(job.get("shadow", True))
@@ -1113,70 +1219,233 @@ async def _process_wrong_version_job(job: dict[str, Any], slsk_client: SoulseekC
     if not track or not track.get("file_path"):
         await _set_job(job_id, state="failed", error="missing_local_v1", finished=True)
         return
+    v1_path = Path(track["file_path"])
+    if not v1_path.is_file():
+        await _set_job(job_id, state="failed", error=f"v1_file_missing:{v1_path}", finished=True)
+        return
+
     v1_dur = float(track.get("duration_sec") or 0.0)
+    t_v0 = time.monotonic()
     await _set_job(job_id, state="collecting", started=True)
     pool = await providers.collect_candidates(track, "wrong_version", slsk_client)
     hints = await providers.fetch_streaming_durations(track_id)
-    adj = selection.cluster_wrong_version_candidates(pool[:15], v1_dur, hints)
-    best = adj.get("original_candidate")
-    if adj.get("decision") != "original_candidate_found" or not best:
+    adj = selection.cluster_wrong_version_candidates(pool[:25], v1_dur, hints)
+    ordered_cl = list(adj.get("original_candidates") or [])
+    if not ordered_cl and adj.get("original_candidate"):
+        ordered_cl = [adj["original_candidate"]]
+    cands = ordered_cl[:5]
+
+    cluster_durs = [
+        float(x["duration_sec"])
+        for x in (adj.get("original_cluster") or cands)
+        if float(x.get("duration_sec") or 0.0) > 0
+    ]
+    target_dur = float(statistics.median(cluster_durs)) if cluster_durs else 0.0
+
+    await _set_job(
+        job_id,
+        stage_metric={
+            "stage": "collecting",
+            "elapsed_ms": int((time.monotonic() - t_v0) * 1000),
+            "pool_size": len(pool),
+            "cluster_size": len(adj.get("original_cluster") or []),
+            "target_candidates": len(cands),
+            "target_duration_sec": round(target_dur, 2),
+            "version_type": adj.get("version_type"),
+        },
+    )
+    if adj.get("decision") != "original_candidate_found" or not cands:
         await _set_job(job_id, state="not_found", error="no_original_cluster_found", finished=True)
         return
 
-    db_id = await _upsert_candidate(job_id, 1, best)
+    v1_sha = await asyncio.to_thread(providers.sha256_file, v1_path)
+    v_cancel = _job_cancel_checker(job_id)
     staging_root = settings.uncensored_staging_dir / str(job_id)
-    staged, sha, meta = await providers.download_candidate(best, staging_root, slsk_client)
-    if staged is None or sha is None:
-        await _update_candidate_result(db_id, download_status="failed", reject_reason=str(meta.get("error")))
-        await _set_job(job_id, state="not_found", error="wrong_version_download_failed", finished=True)
-        return
-    try:
-        la = await ml_subproc.analyze_lossless(
-            staged, cache_key_sha=str(sha), cancel_check=_job_cancel_checker(job_id)
+    prof_dir = settings.replacement_cache_dir / "profiles" / str(job_id)
+    tried = 0
+
+    for idx, cand in enumerate(cands, 1):
+        if await _is_job_cancelled(job_id):
+            return
+        tried += 1
+        cand["candidate_id"] = f"c{idx:02d}"
+        db_id = await _upsert_candidate(job_id, 1, cand)
+        cand["db_id"] = db_id
+        await _set_job(job_id, state="downloading")
+        staged, sha, meta, _reused = await _download_or_reuse_cand(
+            job_id, cand, staging_root, slsk_client
         )
-    except ml_subproc.MLSubprocessError as exc:
-        la = lossless.LosslessAnalysis(
-            verdict="invalid", decode_ok=False, reason=f"lossless_subproc:{exc.reason}"
-        )
-    w_reject: str | None = None
-    if not la.decode_ok or la.verdict == "invalid":
-        w_reject = f"lossless_invalid:{la.reason}"
-    else:
+        if staged is None or sha is None:
+            await _update_candidate_result(
+                db_id,
+                download_status="failed",
+                reject_reason=str(meta.get("error") or "download_failed"),
+            )
+            continue
+
+        try:
+            la = await ml_subproc.analyze_lossless(
+                staged, cache_key_sha=str(sha), cancel_check=v_cancel
+            )
+        except ml_subproc.MLSubprocessError as exc:
+            la = lossless.LosslessAnalysis(
+                verdict="invalid", decode_ok=False, reason=f"lossless_subproc:{exc.reason}"
+            )
         eff, eff_why = lossless.compare_with_v1(la, None, mode="censored")
-        if eff not in ("verified_clean", "honest_lossy"):
+        actual_dur = float(la.duration_sec or cand.get("duration_sec") or 0.0)
+
+        w_reject: str | None = None
+        if not la.decode_ok or la.verdict == "invalid":
+            w_reject = f"lossless_invalid:{la.reason}"
+        elif eff not in ("verified_clean", "honest_lossy"):
             w_reject = f"quality_rejected:{eff}:{eff_why}"
-    await _update_candidate_result(
-        db_id,
-        staging_path=str(staged),
-        sha256=sha,
-        size_bytes=int(meta.get("bytes") or staged.stat().st_size),
-        probe=la.to_dict(),
-        lossless_info=la,
-        download_status="ok",
-        reject_reason=w_reject,
-    )
-    if w_reject is not None:
-        await _set_job(
-            job_id,
-            state="not_found",
-            error=f"wrong_version_candidate_rejected:{w_reject}",
-            finished=True,
+        elif actual_dur <= 0:
+            w_reject = "duration_unknown_after_download"
+        elif v1_dur > 0 and abs(actual_dur / v1_dur - 1.0) <= 0.02:
+            w_reject = f"same_duration_as_v1:{actual_dur:.1f}s"
+        elif target_dur > 0 and abs(actual_dur / target_dur - 1.0) > 0.04:
+            w_reject = f"outside_cluster_duration:{actual_dur:.1f}_vs_{target_dur:.1f}"
+
+        if w_reject is not None:
+            await _update_candidate_result(
+                db_id,
+                staging_path=str(staged),
+                sha256=sha,
+                size_bytes=int(meta.get("bytes") or staged.stat().st_size),
+                probe=la.to_dict(),
+                lossless_info=la,
+                download_status="ok",
+                reject_reason=w_reject,
+            )
+            continue
+
+        await _set_job(job_id, state="quality_check")
+        prof = None
+        ok_v, why_v = False, "pair_not_run"
+        try:
+            q_res = await ml_subproc.analyze_pair(
+                v1_path,
+                staged,
+                prof_path=prof_dir / f"v_{db_id}.json",
+                ov_path=prof_dir / f"v_{db_id}_ov.png",
+                zm_path=prof_dir / f"v_{db_id}_zm.png",
+                title="",
+                hint_s=None,
+                v1_sha=v1_sha,
+                cand_sha=str(sha),
+                run_gate=False,
+                render_images=False,
+                cancel_check=v_cancel,
+            )
+            prof = q_res["profile"]
+            ok_v, why_v = audio.check_version_pair(prof)
+        except ml_subproc.MLSubprocessError as exc:
+            why_v = f"pair_subproc:{exc.reason}"
+
+        # If tempo differs (slowed / sped up), re-check after time-stretch alignment
+        if not ok_v and v1_dur > 0 and abs(actual_dur / v1_dur - 1.0) > 0.03:
+            try:
+                q_res2 = await ml_subproc.analyze_pair(
+                    v1_path,
+                    staged,
+                    prof_path=prof_dir / f"v_{db_id}_ts.json",
+                    ov_path=prof_dir / f"v_{db_id}_ts_ov.png",
+                    zm_path=prof_dir / f"v_{db_id}_ts_zm.png",
+                    title="",
+                    hint_s=None,
+                    v1_sha=v1_sha,
+                    cand_sha=str(sha),
+                    run_gate=False,
+                    render_images=False,
+                    resample_ratio=(v1_dur / actual_dur),
+                    cancel_check=v_cancel,
+                )
+                ok_v2, why_v2 = audio.check_version_pair(q_res2["profile"])
+                if ok_v2:
+                    ok_v, why_v, prof = True, f"tempo_aligned:{why_v2}", q_res2["profile"]
+                else:
+                    why_v = f"{why_v}|ts:{why_v2}"
+            except ml_subproc.MLSubprocessError as exc:
+                why_v = f"{why_v}|ts_err:{exc.reason}"
+
+        if prof is not None:
+            await _save_pair(
+                job_id,
+                db_id,
+                "V",
+                v1_sha,
+                sha,
+                "ok" if ok_v else "mismatch",
+                prof,
+                None,
+                None,
+            )
+        await _update_candidate_result(
+            db_id,
+            staging_path=str(staged),
+            sha256=sha,
+            size_bytes=int(meta.get("bytes") or staged.stat().st_size),
+            probe=la.to_dict(),
+            lossless_info=la,
+            download_status="ok",
+            reject_reason=None if ok_v else f"version_gate:{why_v[:200]}",
         )
-        return
-    has_prior = await _has_prior_version(track_id)
-    if shadow or has_prior:
+        if not ok_v:
+            continue
+
+        has_prior = await _has_prior_version(track_id)
+        evidence = {
+            "wrong_version": adj.get("version_type"),
+            "ratio": adj.get("duration_ratio_v1_over_original"),
+            "version_gate": why_v,
+            "lossless": eff,
+            "measured_duration_sec": round(actual_dur, 2),
+            "target_duration_sec": round(target_dur, 2),
+            "tried_candidates": tried,
+            "shadow": shadow,
+            "repeat_report": has_prior,
+        }
+        stage_metric = {
+            "stage": "quality_check",
+            "status": "accepted",
+            "elapsed_ms": int((time.monotonic() - t_v0) * 1000),
+            "tried_candidates": tried,
+            "version_gate": why_v,
+        }
+        if shadow or has_prior:
+            await _set_job(
+                job_id,
+                state="review",
+                applied_candidate_id=db_id,
+                evidence=evidence,
+                stage_metric=stage_metric,
+                finished=True,
+            )
+            return
         await _set_job(
             job_id,
-            state="review",
+            state="applying",
             applied_candidate_id=db_id,
-            evidence={"wrong_version": adj.get("version_type"), "ratio": adj.get("duration_ratio_v1_over_original")},
-            finished=True,
+            evidence=evidence,
+            stage_metric=stage_metric,
         )
+        fresh = await db.fetch_one("SELECT * FROM replacement_jobs WHERE id = :id", {"id": job_id})
+        if fresh:
+            await apply_job(fresh)
         return
-    await _set_job(job_id, state="applying", applied_candidate_id=db_id)
-    fresh = await db.fetch_one("SELECT * FROM replacement_jobs WHERE id = :id", {"id": job_id})
-    if fresh:
-        await apply_job(fresh)
+
+    await _set_job(
+        job_id,
+        state="not_found",
+        error="no_verified_original_candidate",
+        stage_metric={
+            "stage": "quality_check",
+            "status": "not_found",
+            "tried_candidates": tried,
+            "elapsed_ms": int((time.monotonic() - t_v0) * 1000),
+        },
+        finished=True,
+    )
 
 
 async def process_job(job: dict[str, Any], slsk_client: SoulseekClient) -> None:

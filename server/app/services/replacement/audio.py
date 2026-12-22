@@ -451,6 +451,27 @@ def gate_censored_candidate(
     return "ok", "pass"
 
 
+def check_version_pair(profile: dict[str, Any]) -> tuple[bool, str]:
+    """Same-recording check for wrong_version (after optional tempo normalization).
+
+    Never gates on dur_diff_pct: arrangement differences (e.g. shortened edit missing
+    a verse) legitimately differ in duration even when tempo matches.
+    """
+    g = profile.get("global") or {}
+    if abs(float(g.get("lag_sec") or 0.0)) > 3.0:
+        return False, "lag_too_large"
+
+    abs_corr = abs(float(g.get("global_corr_abs", g.get("global_corr", 0.0)) or 0.0))
+    env_corr = float(g.get("envelope_corr") or 0.0)
+    stft_corr = float(g.get("stft_mag_corr") or 0.0)
+    if abs_corr >= 0.72 or (env_corr >= 0.86 and stft_corr >= 0.80):
+        return True, f"same_recording:corr={abs_corr:.3f},env={env_corr:.3f},stft={stft_corr:.3f}"
+    return (
+        False,
+        f"low_similarity:corr={abs_corr:.3f},env={env_corr:.3f},stft={stft_corr:.3f}",
+    )
+
+
 def check_q_same_song(profile: dict[str, Any]) -> tuple[bool, str]:
     """Same-song + anti-censor guard for quality_scan / bad_quality (calibrated in F0).
 

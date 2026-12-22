@@ -256,6 +256,11 @@ class TracksReorderResult(ApiModel):
     total: int
 
 
+class ReplacedTrackEntry(ApiModel):
+    track_id: str
+    replaced_at: str
+
+
 class LibraryRevision(ApiModel):
     revision: str
     tracks_revision: str
@@ -263,6 +268,7 @@ class LibraryRevision(ApiModel):
     total_tracks: int
     playlist_count: int
     album_count: int
+    replaced_tracks: list[ReplacedTrackEntry] = Field(default_factory=list)
 
 
 class LikeAllResult(ApiModel):

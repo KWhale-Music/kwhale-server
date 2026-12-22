@@ -387,6 +387,19 @@ def build_chunk_transcript(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def resample_time_stretch(y: Any, ratio: float) -> Any:
+    """Linearly resample signal by duration ratio (out_len = len(y) * ratio)."""
+    import numpy as np
+
+    arr = np.asarray(y, dtype=np.float32)
+    if len(arr) < 2 or ratio <= 0:
+        return arr
+    n_out = max(2, int(round(len(arr) * float(ratio))))
+    xp = np.linspace(0.0, float(len(arr) - 1), n_out, dtype=np.float64)
+    xi = np.arange(len(arr), dtype=np.float64)
+    return np.interp(xp, xi, arr.astype(np.float64)).astype(np.float32)
+
+
 def _child_pair(spec: dict[str, Any], out_path: Path) -> None:
     from app.services.replacement import audio, render
 
@@ -397,8 +410,13 @@ def _child_pair(spec: dict[str, Any], out_path: Path) -> None:
     zm_path = Path(spec["zm_path"])
     do_render = bool(spec.get("render_images", True))
 
-    x = audio.preprocess(audio.decode_pcm16k(v1_path))
-    y = audio.preprocess(audio.decode_pcm16k(cand_path))
+    x_raw = audio.decode_pcm16k(v1_path)
+    y_raw = audio.decode_pcm16k(cand_path)
+    ratio = spec.get("resample_ratio")
+    if ratio is not None and float(ratio) > 0:
+        y_raw = resample_time_stretch(y_raw, float(ratio))
+    x = audio.preprocess(x_raw)
+    y = audio.preprocess(y_raw)
     res = audio.track_features(x, y)
     prof = res["profile"]
 
@@ -874,6 +892,7 @@ async def analyze_pair(
     cand_sha: str | None,
     run_gate: bool = True,
     render_images: bool = True,
+    resample_ratio: float | None = None,
     cancel_check: CancelCheck | None = None,
 ) -> dict[str, Any]:
     """Run audio-core pair analysis + PNG render in an isolated one-shot process.
@@ -901,6 +920,7 @@ async def analyze_pair(
                 "cand_sha": cand_sha,
                 "run_gate": run_gate,
                 "render_images": render_images,
+                "resample_ratio": resample_ratio,
             }
             _atomic_write_json(spec_path, spec)
             meta = await _execute_isolated(
