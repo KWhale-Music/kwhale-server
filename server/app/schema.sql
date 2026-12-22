@@ -882,3 +882,137 @@ CREATE TABLE IF NOT EXISTS embed_widget_tracks (
 );
 CREATE INDEX IF NOT EXISTS embed_widget_tracks_pos ON embed_widget_tracks (widget_id, position);
 CREATE INDEX IF NOT EXISTS embed_widget_tracks_track ON embed_widget_tracks (track_id);
+
+-- ── Replacement layer (uncensored, quality_scan, wrong_version) ──
+CREATE TABLE IF NOT EXISTS replacement_jobs (
+    id                   BIGSERIAL PRIMARY KEY,
+    track_id             BIGINT NOT NULL REFERENCES public.tracks(id) ON DELETE CASCADE,
+    report_id            BIGINT REFERENCES public.censorship_reports(id) ON DELETE SET NULL,
+    kind                 TEXT NOT NULL CHECK (kind IN ('censored', 'bad_quality', 'wrong_version', 'quality_scan')),
+    state                TEXT NOT NULL DEFAULT 'queued' CHECK (state IN (
+                             'queued', 'collecting', 'downloading', 'gating',
+                             'ml_processing', 'deciding', 'quality_check', 'applying',
+                             'applied', 'review', 'not_found', 'failed', 'cancelled'
+                         )),
+    priority             INT NOT NULL DEFAULT 100,
+    run_after            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    batch_no             INT NOT NULL DEFAULT 0,
+    attempts             INT NOT NULL DEFAULT 0,
+    shadow               BOOLEAN NOT NULL DEFAULT TRUE,
+    tokens_total         INT NOT NULL DEFAULT 0,
+    cost_usd             NUMERIC(12, 6) NOT NULL DEFAULT 0,
+    metrics              JSONB NOT NULL DEFAULT '{}'::jsonb,
+    applied_candidate_id BIGINT,
+    applied_version_id   BIGINT,
+    evidence             JSONB NOT NULL DEFAULT '{}'::jsonb,
+    error                TEXT,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    started_at           TIMESTAMPTZ,
+    finished_at          TIMESTAMPTZ
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS replacement_jobs_active_uniq
+    ON replacement_jobs (track_id, kind)
+    WHERE state IN ('queued','collecting','downloading','gating','ml_processing','deciding','quality_check','applying','review');
+
+CREATE INDEX IF NOT EXISTS replacement_jobs_poll_idx
+    ON replacement_jobs (state, priority, run_after, id)
+    WHERE state = 'queued';
+
+CREATE INDEX IF NOT EXISTS replacement_jobs_track_idx
+    ON replacement_jobs (track_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS replacement_candidates (
+    id                 BIGSERIAL PRIMARY KEY,
+    job_id             BIGINT NOT NULL REFERENCES public.replacement_jobs(id) ON DELETE CASCADE,
+    batch_no           INT NOT NULL DEFAULT 1,
+    source             TEXT NOT NULL,
+    external_ref       TEXT NOT NULL,
+    title              TEXT,
+    artists            TEXT[] NOT NULL DEFAULT '{}',
+    duration_sec       DOUBLE PRECISION,
+    bitrate_kbps       INT,
+    ext                TEXT,
+    quality_tier       INT,
+    origin             JSONB NOT NULL DEFAULT '{}'::jsonb,
+    fallback_peers     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    staging_path       TEXT,
+    sha256             TEXT,
+    bytes              BIGINT,
+    probe              JSONB,
+    lossless_verdict   TEXT CHECK (lossless_verdict IN ('verified_clean','suspect_lossy_source','invalid','not_lossless')),
+    cutoff_hz          DOUBLE PRECISION,
+    cliff_db_per_khz   DOUBLE PRECISION,
+    hd_energy_ratio    DOUBLE PRECISION,
+    flac_md5_ok        BOOLEAN,
+    download_status    TEXT NOT NULL DEFAULT 'pending',
+    reject_reason      TEXT,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (job_id, source, external_ref)
+);
+
+CREATE TABLE IF NOT EXISTS replacement_pairs (
+    id               BIGSERIAL PRIMARY KEY,
+    job_id           BIGINT NOT NULL REFERENCES public.replacement_jobs(id) ON DELETE CASCADE,
+    candidate_id     BIGINT NOT NULL REFERENCES public.replacement_candidates(id) ON DELETE CASCADE,
+    pass             TEXT NOT NULL CHECK (pass IN ('A', 'B', 'Q', 'V')),
+    v1_sha           TEXT NOT NULL,
+    cand_sha         TEXT NOT NULL,
+    params_version   TEXT NOT NULL DEFAULT 'v1',
+    analysis_status  TEXT NOT NULL,
+    lag_sec          DOUBLE PRECISION,
+    tempo_drift_sec  DOUBLE PRECISION,
+    global_corr      DOUBLE PRECISION,
+    profile          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    overview_path    TEXT,
+    zoom_path        TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (job_id, candidate_id, pass, params_version)
+);
+
+CREATE TABLE IF NOT EXISTS replacement_decisions (
+    id                BIGSERIAL PRIMARY KEY,
+    job_id            BIGINT NOT NULL REFERENCES public.replacement_jobs(id) ON DELETE CASCADE,
+    batch_no          INT NOT NULL DEFAULT 1,
+    stage             TEXT NOT NULL CHECK (stage IN ('A', 'B', 'C1', 'arbitration', 'Q', 'V')),
+    candidate_ids     BIGINT[] NOT NULL DEFAULT '{}',
+    best_candidate_id BIGINT REFERENCES public.replacement_candidates(id) ON DELETE SET NULL,
+    verdict           TEXT NOT NULL,
+    confidence        TEXT,
+    events            JSONB NOT NULL DEFAULT '[]'::jsonb,
+    reason            TEXT,
+    model             TEXT,
+    prompt_version    TEXT,
+    tokens            JSONB NOT NULL DEFAULT '{}'::jsonb,
+    cost_usd          NUMERIC(12, 6) NOT NULL DEFAULT 0,
+    elapsed_s         DOUBLE PRECISION,
+    raw_path          TEXT,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS track_versions (
+    id             BIGSERIAL PRIMARY KEY,
+    track_id       BIGINT NOT NULL REFERENCES public.tracks(id) ON DELETE CASCADE,
+    job_id         BIGINT REFERENCES public.replacement_jobs(id) ON DELETE SET NULL,
+    old_source_id  BIGINT,
+    file_path      TEXT NOT NULL,
+    sha256         TEXT,
+    bytes          BIGINT,
+    codec          TEXT,
+    bitrate_kbps   INT,
+    duration_sec   DOUBLE PRECISION,
+    reason         TEXT NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    rolled_back_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS track_versions_recent_idx
+    ON track_versions (created_at DESC)
+    WHERE rolled_back_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS track_versions_track_idx
+    ON track_versions (track_id, created_at DESC);
+
+ALTER TABLE censorship_reports
+    ADD COLUMN IF NOT EXISTS last_job_id BIGINT REFERENCES public.replacement_jobs(id) ON DELETE SET NULL;

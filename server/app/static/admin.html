@@ -227,6 +227,47 @@
     </div>
   </section>
   <section id="tab-censorship" class="hidden">
+    <div class="card" style="margin-bottom:16px">
+      <div class="row" style="justify-content:space-between">
+        <h2>Replacement-слой (автопоиск замен &amp; Soulseek)</h2>
+        <div class="row">
+          <select id="rState">
+            <option value="">Все статусы</option>
+            <option value="review" selected>review</option>
+            <option value="queued">queued</option>
+            <option value="collecting">collecting</option>
+            <option value="downloading">downloading</option>
+            <option value="gating">gating</option>
+            <option value="deciding">deciding</option>
+            <option value="applying">applying</option>
+            <option value="applied">applied</option>
+            <option value="not_found">not_found</option>
+            <option value="failed">failed</option>
+            <option value="cancelled">cancelled</option>
+          </select>
+          <select id="rKind">
+            <option value="">Все типы</option>
+            <option value="censored">censored</option>
+            <option value="bad_quality">bad_quality</option>
+            <option value="quality_scan">quality_scan</option>
+            <option value="wrong_version">wrong_version</option>
+          </select>
+          <button id="rRefresh" class="ghost">Обновить</button>
+        </div>
+      </div>
+      <div id="rMetrics" class="row" style="margin:8px 0;flex-wrap:wrap;gap:8px"><span class="help">метрики…</span></div>
+      <div id="rMsg" class="msg"></div>
+      <div id="rJobsList"><p class="help">загрузка…</p></div>
+      <div id="rJobDetail" class="hidden" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line)"></div>
+    </div>
+    <div class="card" style="margin-bottom:16px">
+      <h3>Диагностический поиск Soulseek</h3>
+      <div class="row">
+        <input id="slskQuery" type="text" placeholder="Артист Название трека" style="flex:1;min-width:240px">
+        <button id="slskSearchBtn" class="ghost" type="button">Искать в Soulseek</button>
+      </div>
+      <div id="slskResults" style="margin-top:8px"></div>
+    </div>
     <div class="card">
       <div class="row" style="justify-content:space-between">
         <h2>Треки, отправленные на цензуру</h2>
@@ -240,7 +281,7 @@
           <button id="cRefresh" class="ghost">Обновить</button>
         </div>
       </div>
-      <p class="help">Загрузка замены проверяет аудио, переносит старые локальные копии (включая ранее загруженные вручную) в карантин <code>_orphaned/censorship/</code> и автоматически снимает все открытые жалобы для этого трека.</p>
+      <p class="help">Загрузка замены проверяет аудио, переносит старые локальные копии (включая ранее загруженные вручную) в карантин <code>_orphaned/versions/</code> и автоматически снимает все открытые жалобы для этого трека.</p>
       <div id="censorshipMsg" class="msg"></div>
       <div id="censorshipList"><p class="help">загрузка…</p></div>
     </div>
@@ -518,10 +559,226 @@ function fmtPosMs(ms) {
   return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
 }
 
+async function loadReplacementMetrics() {
+  const box = document.getElementById("rMetrics");
+  if (!box) return;
+  try {
+    const m = await api("/admin/api/replacements/metrics");
+    const slsk = m.services && m.services.slskd ? m.services.slskd.status : "n/a";
+    const rw = m.services && m.services.replacement_worker ? m.services.replacement_worker.status : "n/a";
+    const byState = m.byState || {};
+    box.innerHTML = [
+      `<span class="badge ${slsk === "ok" ? "active" : "revoked"}">slskd: ${esc(slsk)}</span>`,
+      `<span class="badge ${rw === "ok" ? "active" : "revoked"}">worker: ${esc(rw)}</span>`,
+      `<span class="badge">mode: ${esc(m.mode || "shadow")}</span>`,
+      `<span class="badge">queued: ${esc(byState.queued || 0)}</span>`,
+      `<span class="badge pending">review: ${esc(byState.review || 0)}</span>`,
+      `<span class="badge active">applied: ${esc(byState.applied || 0)}</span>`,
+      `<span class="badge">not_found: ${esc(byState.not_found || 0)}</span>`,
+      `<span class="badge">cost: $${Number(m.totalCostUsd || 0).toFixed(4)}</span>`,
+      `<span class="badge">rollbacks: ${esc(m.rollbacks || 0)}</span>`,
+    ].join(" ");
+  } catch (e) {
+    box.innerHTML = `<span class="msg err">${esc(e.message)}</span>`;
+  }
+}
+
+async function fetchAuthImageUrl(path) {
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  const r = await fetch(path, { headers });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const blob = await r.blob();
+  return URL.createObjectURL(blob);
+}
+
+async function loadReplacementJobDetail(jobId) {
+  const box = document.getElementById("rJobDetail");
+  const msgEl = document.getElementById("rMsg");
+  if (!box) return;
+  box.classList.remove("hidden");
+  box.innerHTML = `<p class="help">загрузка джоба #${esc(jobId)}…</p>`;
+  try {
+    const d = await api(`/admin/api/replacements/jobs/${jobId}`);
+    const j = d.job;
+    const cands = d.candidates || [];
+    const pairs = d.pairs || [];
+    const decs = d.decisions || [];
+    const vers = d.versions || [];
+    const pairByCand = {};
+    for (const p of pairs) { pairByCand[p.candidateId] = p; }
+    const candRows = cands.map(c => {
+      const p = pairByCand[c.id];
+      const imgs = p && p.hasOverview
+        ? `<button type="button" class="ghost" data-rimg="/admin/api/replacements/jobs/${j.id}/image/${p.id}/overview">overview</button>` +
+          (p.hasZoom ? ` <button type="button" class="ghost" data-rimg="/admin/api/replacements/jobs/${j.id}/image/${p.id}/zoom">zoom</button>` : "")
+        : "—";
+      const fpCnt = (c.fallbackPeers || []).length;
+      return `<tr>
+        <td>#${c.id} (b${c.batchNo}) ${c.id === j.appliedCandidateId ? '<span class="badge active">выбран</span>' : ""}</td>
+        <td>${esc(c.source)}</td>
+        <td>${esc(c.ext || "?")} / ${esc(c.bitrateKbps || "?")}k<div class="dim">${esc(c.losslessVerdict || "—")} cut=${esc(c.cutoffHz ?? "—")}</div></td>
+        <td>${esc(c.downloadStatus)}${fpCnt ? ` (+${fpCnt} пир.)` : ""}<div class="dim">${esc(c.rejectReason || "")}</div></td>
+        <td>${imgs}</td>
+        <td><button type="button" class="ghost" data-rapprove="${j.id}" data-rcid="${c.id}">Approve</button></td>
+      </tr>`;
+    }).join("");
+    const decRows = decs.map(dc => `<tr>
+      <td>${esc(dc.stage)} (b${dc.batchNo})</td>
+      <td>${esc(dc.verdict)} ${dc.confidence ? `(${esc(dc.confidence)})` : ""}</td>
+      <td>${esc(dc.reason || "")}</td>
+      <td class="dim">${esc((dc.tokens && dc.tokens.total) || 0)} tok / $${Number(dc.costUsd || 0).toFixed(5)}</td>
+    </tr>`).join("");
+    const verRows = vers.map(v => `<tr>
+      <td>#${v.id}</td>
+      <td>${esc(v.codec || "?")} ${esc(v.bitrateKbps || "?")}k · ${esc(v.reason)}</td>
+      <td>${v.rolledBackAt ? `откачен ${esc(fmtDate(v.rolledBackAt))}` : `<button type="button" class="ghost" data-rrollback="${v.id}">Rollback</button>`}</td>
+    </tr>`).join("");
+    box.innerHTML = `
+      <div class="row" style="justify-content:space-between">
+        <h3>Джоб #${esc(j.id)}: ${esc(j.title)} (${esc(j.kind)} · ${esc(j.state)})</h3>
+        <div class="row">
+          <button type="button" data-rapprove="${j.id}" data-rcid="${j.appliedCandidateId || ""}">Approve выбранного</button>
+          <button type="button" class="ghost" data-rreject="${j.id}">Reject</button>
+          <button type="button" class="ghost" data-rretry="${j.id}">Retry</button>
+          <button type="button" class="ghost" id="rCloseDetail">Закрыть</button>
+        </div>
+      </div>
+      <div class="dim">Токены: ${esc(j.tokensTotal || 0)} · Стоимость: $${Number(j.costUsd || 0).toFixed(5)} · shadow=${esc(j.shadow)} ${j.error ? `· err=${esc(j.error)}` : ""}</div>
+      <h4>Кандидаты (${cands.length})</h4>
+      <table><thead><tr><th>ID</th><th>Источник</th><th>Качество</th><th>Статус</th><th>PNG</th><th></th></tr></thead><tbody>${candRows || '<tr><td colspan="6" class="dim">нет</td></tr>'}</tbody></table>
+      <div id="rImgPreview" style="margin:10px 0"></div>
+      <h4>Решения (A / B / C1 / arbitration)</h4>
+      <table><thead><tr><th>Стадия</th><th>Вердикт</th><th>Причина</th><th>Токены/$</th></tr></thead><tbody>${decRows || '<tr><td colspan="4" class="dim">нет</td></tr>'}</tbody></table>
+      ${vers.length ? `<h4>Архивные версии</h4><table><thead><tr><th>ID</th><th>Мета</th><th></th></tr></thead><tbody>${verRows}</tbody></table>` : ""}
+    `;
+    box.querySelector("#rCloseDetail")?.addEventListener("click", () => box.classList.add("hidden"));
+    box.querySelectorAll("[data-rimg]").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const preview = box.querySelector("#rImgPreview");
+        try {
+          const url = await fetchAuthImageUrl(btn.dataset.rimg);
+          preview.innerHTML = `<img src="${url}" style="max-width:100%;border:1px solid var(--line);border-radius:6px">`;
+        } catch (e) {
+          preview.innerHTML = `<span class="msg err">${esc(e.message)}</span>`;
+        }
+      });
+    });
+    box.querySelectorAll("[data-rapprove]").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        try {
+          const cid = btn.dataset.rcid ? Number(btn.dataset.rcid) : null;
+          await api(`/admin/api/replacements/jobs/${btn.dataset.rapprove}/approve`, {
+            method: "POST",
+            body: JSON.stringify(cid ? { candidateId: cid } : {}),
+          });
+          msgEl.className = "msg ok";
+          msgEl.textContent = "Джоб отправлен в applying.";
+          await loadReplacementJobs();
+          await loadReplacementJobDetail(jobId);
+        } catch (e) { msgEl.className = "msg err"; msgEl.textContent = e.message; }
+      });
+    });
+    box.querySelectorAll("[data-rreject]").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        try {
+          await api(`/admin/api/replacements/jobs/${btn.dataset.rreject}/reject`, { method: "POST" });
+          msgEl.className = "msg ok";
+          msgEl.textContent = "Джоб отклонён (not_found).";
+          await loadReplacementJobs();
+          await loadReplacementJobDetail(jobId);
+        } catch (e) { msgEl.className = "msg err"; msgEl.textContent = e.message; }
+      });
+    });
+    box.querySelectorAll("[data-rretry]").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        try {
+          await api(`/admin/api/replacements/jobs/${btn.dataset.rretry}/retry`, { method: "POST" });
+          msgEl.className = "msg ok";
+          msgEl.textContent = "Джоб возвращён в queued.";
+          await loadReplacementJobs();
+          await loadReplacementJobDetail(jobId);
+        } catch (e) { msgEl.className = "msg err"; msgEl.textContent = e.message; }
+      });
+    });
+    box.querySelectorAll("[data-rrollback]").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        try {
+          await api(`/admin/api/replacements/versions/${btn.dataset.rrollback}/rollback`, { method: "POST" });
+          msgEl.className = "msg ok";
+          msgEl.textContent = "Версия восстановлена.";
+          await loadReplacementJobDetail(jobId);
+        } catch (e) { msgEl.className = "msg err"; msgEl.textContent = e.message; }
+      });
+    });
+  } catch (e) {
+    box.innerHTML = `<p class="msg err">${esc(e.message)}</p>`;
+  }
+}
+
+async function loadReplacementJobs() {
+  const root = document.getElementById("rJobsList");
+  if (!root) return;
+  const st = document.getElementById("rState")?.value || "";
+  const kind = document.getElementById("rKind")?.value || "";
+  await loadReplacementMetrics();
+  try {
+    const qs = new URLSearchParams();
+    if (st) qs.set("state", st);
+    if (kind) qs.set("kind", kind);
+    const data = await api(`/admin/api/replacements/jobs?${qs.toString()}`);
+    const items = data.items || [];
+    if (!items.length) {
+      root.innerHTML = `<p class="help">Джобов по выбранному фильтру нет.</p>`;
+      return;
+    }
+    const rows = items.map(j => `<tr>
+      <td>#${esc(j.id)}</td>
+      <td><b>${esc(j.title)}</b><div class="dim">${esc((j.artists || []).join(", "))} · track ${esc(j.trackId)}</div></td>
+      <td>${esc(j.kind)}</td>
+      <td><span class="badge ${j.state === "applied" ? "active" : (j.state === "review" ? "pending" : "")}">${esc(j.state)}</span>${j.shadow ? ' <span class="badge">shadow</span>' : ""}</td>
+      <td class="dim">${esc(j.tokensTotal || 0)} tok / $${Number(j.costUsd || 0).toFixed(5)}</td>
+      <td class="dim">${fmtDate(j.updatedAt)}</td>
+      <td><button type="button" class="ghost" data-ropen="${esc(j.id)}">Разбор</button></td>
+    </tr>`).join("");
+    root.innerHTML = `<table><thead><tr><th>ID</th><th>Трек</th><th>Тип</th><th>Статус</th><th>Расход</th><th>Обновлён</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+    root.querySelectorAll("[data-ropen]").forEach(btn => {
+      btn.addEventListener("click", () => loadReplacementJobDetail(Number(btn.dataset.ropen)));
+    });
+  } catch (e) {
+    root.innerHTML = `<p class="msg err">${esc(e.message)}</p>`;
+  }
+}
+
+async function runSoulseekDiagSearch() {
+  const q = (document.getElementById("slskQuery")?.value || "").trim();
+  const box = document.getElementById("slskResults");
+  if (!q || !box) return;
+  box.innerHTML = `<p class="help">поиск…</p>`;
+  try {
+    const d = await api("/admin/api/soulseek/search", { method: "POST", body: JSON.stringify({ query: q }) });
+    const items = d.items || [];
+    if (!items.length) {
+      box.innerHTML = `<p class="help">Ничего не найдено (или slskd не готов).</p>`;
+      return;
+    }
+    const rows = items.slice(0, 20).map(it => `<tr>
+      <td>${esc(it.username)}</td>
+      <td>${esc(it.filename)}</td>
+      <td>${esc(it.ext)} / ${esc(it.bitrate_kbps || "?")}k</td>
+      <td>${esc(it.length_sec || "?")}s</td>
+      <td>${it.has_free_upload_slot ? "free" : `q=${esc(it.queue_length)}`}</td>
+    </tr>`).join("");
+    box.innerHTML = `<div class="dim">Найдено: ${items.length} (показаны первые 20)</div><table><thead><tr><th>Пир</th><th>Файл</th><th>Формат</th><th>Длит.</th><th>Слот</th></tr></thead><tbody>${rows}</tbody></table>`;
+  } catch (e) {
+    box.innerHTML = `<p class="msg err">${esc(e.message)}</p>`;
+  }
+}
+
 async function loadCensorship() {
   const root = document.getElementById("censorshipList");
   const msgEl = document.getElementById("censorshipMsg");
   const status = document.getElementById("cStatus")?.value || "pending";
+  loadReplacementJobs();
   root.innerHTML = `<p class="help">загрузка…</p>`;
   try {
     const data = await api(`/admin/api/censorship?status=${encodeURIComponent(status)}`);
@@ -1475,6 +1732,10 @@ function qReplaceOne(id) {
 
 document.getElementById("cStatus")?.addEventListener("change", loadCensorship);
 document.getElementById("cRefresh")?.addEventListener("click", loadCensorship);
+document.getElementById("rState")?.addEventListener("change", loadReplacementJobs);
+document.getElementById("rKind")?.addEventListener("change", loadReplacementJobs);
+document.getElementById("rRefresh")?.addEventListener("click", loadReplacementJobs);
+document.getElementById("slskSearchBtn")?.addEventListener("click", runSoulseekDiagSearch);
 
 document.getElementById("qChips")?.addEventListener("click", ev => {
   const btn = ev.target.closest(".qchip");

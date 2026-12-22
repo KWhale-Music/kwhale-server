@@ -68,9 +68,15 @@ services:
       STREAM_CACHE_MAX_MB: ${STREAM_CACHE_MAX_MB:-200}
       STREAM_CACHE_TTL_HOURS: ${STREAM_CACHE_TTL_HOURS:-2.0}
       EVENTS_RETENTION_DAYS: ${EVENTS_RETENTION_DAYS:-180}
+      SLSKD_URL: ${SLSKD_URL:-http://slskd:5030/api/v0}
+      SLSKD_API_KEY: ${SLSKD_API_KEY:-}
+      REPLACEMENT_CACHE_DIR: /data/replacement-cache
+      UNCENSORED_STAGING_DIR: /data/uncensored
+      REPLACEMENT_MODE: ${REPLACEMENT_MODE:-shadow}
     volumes:
       - ./data/music:/data/music
       - ./data/app-releases:/data/app-releases
+      - ./data/replacement-cache:/data/replacement-cache:ro
     networks:
       - default
     healthcheck:
@@ -131,6 +137,81 @@ services:
       - default
     mem_limit: 1g
     pids_limit: 256
+    restart: unless-stopped
+
+  slskd:
+    profiles: ["replacement"]
+    image: slskd/slskd:0.22.2
+    user: "1000:1000"
+    ports:
+      - "2234:2234"
+      - "127.0.0.1:5030:5030"
+    environment:
+      SLSKD_REMOTE_CONFIGURATION: "false"
+      SLSKD_APP_DIR: /app/data
+      SLSKD_SLSK_LISTEN_PORT: "2234"
+      SLSKD_HTTP_PORT: "5030"
+    volumes:
+      - ./data/slskd/config/slskd.yml:/app/data/slskd.yml:ro
+      - ./data/slskd/data:/app/data
+      - ./data/slskd/downloads:/app/downloads
+      - ./data/slskd/incomplete:/app/incomplete
+      - ./data/slskd-share:/app/share:ro
+    networks:
+      - default
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- --header=\"X-API-Key: ${SLSKD_API_KEY}\" http://127.0.0.1:5030/api/v0/application | grep -q '\"isLoggedIn\":true' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 512m
+    pids_limit: 256
+    restart: unless-stopped
+
+  replacement:
+    profiles: ["replacement"]
+    image: kwhale-replacement:latest
+    build:
+      context: ./server
+      dockerfile: Dockerfile.replacement
+      args:
+        PIP_PROXY: ${PIP_PROXY:-}
+        BUN_ALL_PROXY: ${BUN_ALL_PROXY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://kwhale:${POSTGRES_PASSWORD:-kwhale}@postgres:5432/kwhale
+      MUSIC_DIR: /data/music
+      UNCENSORED_STAGING_DIR: /data/uncensored
+      REPLACEMENT_CACHE_DIR: /data/replacement-cache
+      SLSKD_URL: http://slskd:5030/api/v0
+      SLSKD_DOWNLOADS_DIR: /data/slskd/downloads
+      SLSKD_API_KEY: ${SLSKD_API_KEY:-}
+      REPLACEMENT_MODE: ${REPLACEMENT_MODE:-shadow}
+      REPLACEMENT_ML_ENABLED: ${REPLACEMENT_ML_ENABLED:-false}
+      REPLACEMENT_NIGHT_ENABLED: ${REPLACEMENT_NIGHT_ENABLED:-false}
+      REPLACEMENT_NIGHT_START_HOUR: ${REPLACEMENT_NIGHT_START_HOUR:-2}
+      REPLACEMENT_NIGHT_END_HOUR: ${REPLACEMENT_NIGHT_END_HOUR:-7}
+      REPLACEMENT_QUALITY_NIGHT_LIMIT: ${REPLACEMENT_QUALITY_NIGHT_LIMIT:-40}
+      TORCH_HOME: /data/replacement-cache/models/torch
+      HF_HOME: /data/replacement-cache/models/hf
+      DB_POOL_SIZE: 3
+      DB_MAX_OVERFLOW: 3
+    volumes:
+      - ./data/music:/data/music
+      - ./data/uncensored:/data/uncensored
+      - ./data/replacement-cache:/data/replacement-cache
+      - ./data/slskd/downloads:/data/slskd/downloads:ro
+    networks:
+      - default
+    mem_limit: 2500m
+    memswap_limit: 4g
+    cpus: "3.0"
+    pids_limit: 512
     restart: unless-stopped
 
 volumes:

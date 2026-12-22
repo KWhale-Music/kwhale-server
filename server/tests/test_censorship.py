@@ -178,3 +178,34 @@ async def test_admin_lists_and_resolves_reports(client):
 
     await db.execute("DELETE FROM censorship_reports WHERE track_id = :t", {"t": tid})
     await db.execute("DELETE FROM tracks WHERE id = :t", {"t": tid})
+
+
+@pytest.mark.asyncio
+async def test_censorship_enqueues_and_cancels_replacement_job(client):
+    tid = await _mk_track()
+    headers = await _user_headers(client)
+    r = await client.post(
+        f"/v1/tracks/{tid}/censorship",
+        json={"reason": "censored", "comment": "bleeped"},
+        headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+    )
+    assert r.status_code == 200
+    job = await db.fetch_one(
+        "SELECT id, kind, state, run_after > NOW() + INTERVAL '1 minute' AS debounced "
+        "FROM replacement_jobs WHERE track_id = :t",
+        {"t": tid},
+    )
+    assert job is not None
+    assert job["kind"] == "censored"
+    assert job["state"] == "queued"
+    assert job["debounced"] is True
+
+    d = await client.delete(f"/v1/tracks/{tid}/censorship", headers=headers)
+    assert d.status_code == 204
+    job_after = await db.fetch_one(
+        "SELECT state FROM replacement_jobs WHERE id = :id",
+        {"id": job["id"]},
+    )
+    assert job_after is not None and job_after["state"] == "cancelled"
+
+    await db.execute("DELETE FROM tracks WHERE id = :t", {"t": tid})

@@ -243,3 +243,29 @@ async def test_apply_schema_creates_fk_cascade_indexes():
         {"names": sorted(expected)},
     )
     assert {r["indexname"] for r in rows} == expected
+
+
+@pytest.mark.asyncio
+async def test_apply_schema_creates_replacement_tables_and_last_job_id():
+    await db.apply_schema()
+    await db.apply_schema()  # idempotency
+    expected_tables = {
+        "replacement_jobs",
+        "replacement_candidates",
+        "replacement_pairs",
+        "replacement_decisions",
+        "track_versions",
+    }
+    rows = await db.fetch_all(
+        "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename = ANY(:t)",
+        {"t": sorted(expected_tables)},
+    )
+    assert {r["tablename"] for r in rows} == expected_tables
+    col = await db.fetch_one(
+        """
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'censorship_reports' AND column_name = 'last_job_id'
+        """
+    )
+    assert col is not None

@@ -814,3 +814,423 @@ async def delete_embed(
     if not await embed_service.delete_widget(widget_id):
         raise ProblemError(404, "not_found", "Интеграция не найдена")
     return Response(status_code=204)
+
+
+# ── Replacement layer (uncensored, quality_scan, wrong_version, Soulseek) ────
+
+
+class ReplacementApproveRequest(BaseModel):
+    candidateId: int | None = None
+
+
+class SoulseekDiagSearchRequest(BaseModel):
+    query: str
+
+
+def _iso_opt(val: Any) -> str | None:
+    return val.isoformat() if val is not None and hasattr(val, "isoformat") else None
+
+
+@router.get("/replacements/jobs")
+async def list_replacement_jobs(
+    state: str | None = None,
+    kind: str | None = None,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    from .. import db
+
+    clauses = ["1=1"]
+    params: dict[str, Any] = {"limit": limit, "offset": offset}
+    if state:
+        clauses.append("j.state = :state")
+        params["state"] = state
+    if kind:
+        clauses.append("j.kind = :kind")
+        params["kind"] = kind
+    where_sql = " AND ".join(clauses)
+    rows = await db.fetch_all(
+        f"""
+        SELECT j.*, t.title, t.artists, t.album
+        FROM replacement_jobs j
+        JOIN tracks t ON t.id = j.track_id
+        WHERE {where_sql}
+        ORDER BY (j.state = 'review') DESC, j.updated_at DESC, j.id DESC
+        LIMIT :limit OFFSET :offset
+        """,
+        params,
+    )
+    return {
+        "items": [
+            {
+                "id": int(r["id"]),
+                "trackId": int(r["track_id"]),
+                "reportId": int(r["report_id"]) if r.get("report_id") is not None else None,
+                "title": r.get("title"),
+                "artists": list(r.get("artists") or []),
+                "album": r.get("album"),
+                "kind": r["kind"],
+                "state": r["state"],
+                "priority": int(r["priority"]),
+                "batchNo": int(r["batch_no"]),
+                "shadow": bool(r["shadow"]),
+                "tokensTotal": int(r.get("tokens_total") or 0),
+                "costUsd": float(r.get("cost_usd") or 0.0),
+                "appliedCandidateId": (
+                    int(r["applied_candidate_id"])
+                    if r.get("applied_candidate_id") is not None
+                    else None
+                ),
+                "appliedVersionId": (
+                    int(r["applied_version_id"])
+                    if r.get("applied_version_id") is not None
+                    else None
+                ),
+                "error": r.get("error"),
+                "createdAt": _iso_opt(r.get("created_at")),
+                "updatedAt": _iso_opt(r.get("updated_at")),
+                "finishedAt": _iso_opt(r.get("finished_at")),
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.get("/replacements/jobs/{job_id}")
+async def get_replacement_job_detail(
+    job_id: int,
+    admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    from .. import db
+
+    j = await db.fetch_one(
+        """
+        SELECT j.*, t.title, t.artists, t.album, t.duration_sec, t.isrc
+        FROM replacement_jobs j
+        JOIN tracks t ON t.id = j.track_id
+        WHERE j.id = :id
+        """,
+        {"id": job_id},
+    )
+    if not j:
+        raise ProblemError(404, "not_found", "replacement job not found")
+    cands = await db.fetch_all(
+        "SELECT * FROM replacement_candidates WHERE job_id = :id ORDER BY batch_no, id",
+        {"id": job_id},
+    )
+    pairs = await db.fetch_all(
+        "SELECT * FROM replacement_pairs WHERE job_id = :id ORDER BY id",
+        {"id": job_id},
+    )
+    decs = await db.fetch_all(
+        "SELECT * FROM replacement_decisions WHERE job_id = :id ORDER BY id",
+        {"id": job_id},
+    )
+    vers = await db.fetch_all(
+        "SELECT * FROM track_versions WHERE track_id = :t ORDER BY created_at DESC LIMIT 20",
+        {"t": int(j["track_id"])},
+    )
+    return {
+        "job": {
+            "id": int(j["id"]),
+            "trackId": int(j["track_id"]),
+            "reportId": int(j["report_id"]) if j.get("report_id") is not None else None,
+            "title": j.get("title"),
+            "artists": list(j.get("artists") or []),
+            "album": j.get("album"),
+            "durationSec": j.get("duration_sec"),
+            "isrc": j.get("isrc"),
+            "kind": j["kind"],
+            "state": j["state"],
+            "batchNo": int(j["batch_no"]),
+            "shadow": bool(j["shadow"]),
+            "tokensTotal": int(j.get("tokens_total") or 0),
+            "costUsd": float(j.get("cost_usd") or 0.0),
+            "metrics": j.get("metrics") or {},
+            "evidence": j.get("evidence") or {},
+            "appliedCandidateId": (
+                int(j["applied_candidate_id"])
+                if j.get("applied_candidate_id") is not None
+                else None
+            ),
+            "appliedVersionId": (
+                int(j["applied_version_id"])
+                if j.get("applied_version_id") is not None
+                else None
+            ),
+            "error": j.get("error"),
+            "createdAt": _iso_opt(j.get("created_at")),
+            "updatedAt": _iso_opt(j.get("updated_at")),
+            "startedAt": _iso_opt(j.get("started_at")),
+            "finishedAt": _iso_opt(j.get("finished_at")),
+        },
+        "candidates": [
+            {
+                "id": int(c["id"]),
+                "batchNo": int(c["batch_no"]),
+                "source": c["source"],
+                "externalRef": c["external_ref"],
+                "title": c.get("title"),
+                "artists": list(c.get("artists") or []),
+                "durationSec": c.get("duration_sec"),
+                "bitrateKbps": c.get("bitrate_kbps"),
+                "ext": c.get("ext"),
+                "fallbackPeers": c.get("fallback_peers") or [],
+                "sha256": c.get("sha256"),
+                "bytes": c.get("bytes"),
+                "losslessVerdict": c.get("lossless_verdict"),
+                "cutoffHz": c.get("cutoff_hz"),
+                "cliffDbPerKhz": c.get("cliff_db_per_khz"),
+                "hdEnergyRatio": c.get("hd_energy_ratio"),
+                "flacMd5Ok": c.get("flac_md5_ok"),
+                "downloadStatus": c.get("download_status"),
+                "rejectReason": c.get("reject_reason"),
+            }
+            for c in cands
+        ],
+        "pairs": [
+            {
+                "id": int(p["id"]),
+                "candidateId": int(p["candidate_id"]),
+                "pass": p["pass"],
+                "paramsVersion": p["params_version"],
+                "analysisStatus": p["analysis_status"],
+                "lagSec": p.get("lag_sec"),
+                "tempoDriftSec": p.get("tempo_drift_sec"),
+                "globalCorr": p.get("global_corr"),
+                "profile": p.get("profile") or {},
+                "hasOverview": bool(p.get("overview_path")),
+                "hasZoom": bool(p.get("zoom_path")),
+            }
+            for p in pairs
+        ],
+        "decisions": [
+            {
+                "id": int(d["id"]),
+                "batchNo": int(d["batch_no"]),
+                "stage": d["stage"],
+                "bestCandidateId": (
+                    int(d["best_candidate_id"])
+                    if d.get("best_candidate_id") is not None
+                    else None
+                ),
+                "verdict": d["verdict"],
+                "confidence": d.get("confidence"),
+                "events": d.get("events") or [],
+                "reason": d.get("reason"),
+                "model": d.get("model"),
+                "tokens": d.get("tokens") or {},
+                "costUsd": float(d.get("cost_usd") or 0.0),
+                "elapsedS": d.get("elapsed_s"),
+                "createdAt": _iso_opt(d.get("created_at")),
+            }
+            for d in decs
+        ],
+        "versions": [
+            {
+                "id": int(v["id"]),
+                "codec": v.get("codec"),
+                "bitrateKbps": v.get("bitrate_kbps"),
+                "durationSec": v.get("duration_sec"),
+                "reason": v["reason"],
+                "hasFile": bool(v.get("file_path")),
+                "createdAt": _iso_opt(v.get("created_at")),
+                "rolledBackAt": _iso_opt(v.get("rolled_back_at")),
+            }
+            for v in vers
+        ],
+    }
+
+
+@router.get("/replacements/jobs/{job_id}/image/{pair_id}/{kind}")
+async def get_replacement_pair_image(
+    job_id: int,
+    pair_id: int,
+    kind: Literal["overview", "zoom"],
+    admin: dict = Depends(require_admin),
+) -> Response:
+    from pathlib import Path
+
+    from fastapi.responses import FileResponse
+
+    from .. import db
+    from ..config import settings
+
+    row = await db.fetch_one(
+        "SELECT overview_path, zoom_path FROM replacement_pairs WHERE id = :pid AND job_id = :jid",
+        {"pid": pair_id, "jid": job_id},
+    )
+    if not row:
+        raise ProblemError(404, "not_found", "pair not found")
+    raw_path = row.get("overview_path" if kind == "overview" else "zoom_path")
+    if not raw_path:
+        raise ProblemError(404, "not_found", "image not available")
+    target = Path(str(raw_path)).resolve()
+    cache_root = settings.replacement_cache_dir.resolve()
+    if not target.is_relative_to(cache_root) or not target.is_file():
+        raise ProblemError(404, "not_found", "image file missing or outside cache dir")
+    return FileResponse(target, media_type="image/png")
+
+
+@router.post("/replacements/jobs/{job_id}/approve")
+async def approve_replacement_job(
+    job_id: int,
+    body: ReplacementApproveRequest | None = None,
+    admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    from .. import db
+
+    job = await db.fetch_one("SELECT * FROM replacement_jobs WHERE id = :id", {"id": job_id})
+    if not job:
+        raise ProblemError(404, "not_found", "replacement job not found")
+    cid = (body.candidateId if body and body.candidateId else None) or job.get("applied_candidate_id")
+    if not cid:
+        raise ProblemError(400, "validation_failed", "candidateId is required")
+    cand = await db.fetch_one(
+        "SELECT id, download_status FROM replacement_candidates WHERE id = :cid AND job_id = :jid",
+        {"cid": int(cid), "jid": job_id},
+    )
+    if not cand or cand.get("download_status") != "ok":
+        raise ProblemError(400, "validation_failed", "candidate not available for applying")
+    await db.execute(
+        """
+        UPDATE replacement_jobs
+        SET state = 'applying',
+            applied_candidate_id = :cid,
+            shadow = FALSE,
+            error = NULL,
+            finished_at = NULL,
+            updated_at = NOW()
+        WHERE id = :id
+        """,
+        {"cid": int(cid), "id": job_id},
+    )
+    return {"ok": True, "id": job_id, "state": "applying", "candidateId": int(cid)}
+
+
+@router.post("/replacements/jobs/{job_id}/reject")
+async def reject_replacement_job(
+    job_id: int,
+    admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    from .. import db
+
+    rows = await db.execute_returning(
+        """
+        UPDATE replacement_jobs
+        SET state = 'not_found', finished_at = NOW(), updated_at = NOW()
+        WHERE id = :id
+        RETURNING id, state
+        """,
+        {"id": job_id},
+    )
+    if not rows:
+        raise ProblemError(404, "not_found", "replacement job not found")
+    return {"ok": True, "id": job_id, "state": rows[0]["state"]}
+
+
+@router.post("/replacements/jobs/{job_id}/retry")
+async def retry_replacement_job(
+    job_id: int,
+    admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    from .. import db
+
+    rows = await db.execute_returning(
+        """
+        UPDATE replacement_jobs
+        SET state = 'queued',
+            run_after = NOW(),
+            batch_no = 0,
+            error = NULL,
+            finished_at = NULL,
+            updated_at = NOW()
+        WHERE id = :id
+        RETURNING id, state
+        """,
+        {"id": job_id},
+    )
+    if not rows:
+        raise ProblemError(404, "not_found", "replacement job not found")
+    return {"ok": True, "id": job_id, "state": rows[0]["state"]}
+
+
+@router.post("/replacements/versions/{version_id}/rollback")
+async def rollback_replacement_version(
+    version_id: int,
+    admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    from ..services import library
+
+    try:
+        return await library.rollback_track_version(version_id, rebuild_transcodes=True)
+    except ValueError as exc:
+        raise ProblemError(400, "validation_failed", str(exc)) from exc
+
+
+@router.post("/soulseek/search")
+async def diag_soulseek_search(
+    body: SoulseekDiagSearchRequest,
+    admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    from ..services.soulseek_client import SoulseekClient
+
+    q = body.query.strip()
+    if not q:
+        raise ProblemError(400, "validation_failed", "empty query")
+    client = SoulseekClient(min_search_interval_s=0.0, zero_retry_delay_s=0.0)
+    try:
+        if not client.configured():
+            raise ProblemError(503, "service_unavailable", "SLSKD_URL is not configured")
+        items = await client.search(q, timeout_s=15.0, limit_files=100, use_cache=False, retry_shortened=False)
+        return {"query": q, "count": len(items), "items": items[:50]}
+    finally:
+        await client.aclose()
+
+
+@router.get("/replacements/metrics")
+async def get_replacement_metrics(
+    admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    from .. import db
+    from ..config import settings
+
+    state_rows = await db.fetch_all(
+        "SELECT state, COUNT(*) AS n FROM replacement_jobs GROUP BY state"
+    )
+    src_rows = await db.fetch_all(
+        """
+        SELECT c.source, COUNT(*) AS n
+        FROM replacement_jobs j
+        JOIN replacement_candidates c ON c.id = j.applied_candidate_id
+        WHERE j.state = 'applied'
+        GROUP BY c.source
+        """
+    )
+    agg = await db.fetch_one(
+        """
+        SELECT COALESCE(SUM(cost_usd), 0) AS total_cost,
+               COALESCE(AVG(cost_usd) FILTER (WHERE tokens_total > 0), 0) AS avg_cost,
+               COALESCE(SUM(tokens_total), 0) AS total_tokens
+        FROM replacement_jobs
+        """
+    )
+    rb_row = await db.fetch_one(
+        "SELECT COUNT(*) AS n FROM track_versions WHERE rolled_back_at IS NOT NULL"
+    )
+    return {
+        "mode": settings.replacement_mode,
+        "mlEnabled": settings.replacement_ml_enabled,
+        "nightEnabled": settings.replacement_night_enabled,
+        "byState": {r["state"]: int(r["n"]) for r in state_rows},
+        "appliedBySource": {r["source"]: int(r["n"]) for r in src_rows},
+        "totalCostUsd": float((agg or {}).get("total_cost") or 0.0),
+        "avgCostUsd": float((agg or {}).get("avg_cost") or 0.0),
+        "totalTokens": int((agg or {}).get("total_tokens") or 0),
+        "rollbacks": int((rb_row or {}).get("n") or 0),
+        "services": {
+            "slskd": await _service_status("slskd"),
+            "replacement_worker": await _service_status("replacement_worker"),
+        },
+    }

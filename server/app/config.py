@@ -229,6 +229,54 @@ class Settings:
     embed_warm_concurrency: int = field(
         default_factory=lambda: max(1, _env_int("EMBED_WARM_CONCURRENCY", 2))
     )
+    # Replacement layer (uncensored + nightly Soulseek quality_scan + wrong_version)
+    uncensored_staging_dir: Path = field(
+        default_factory=lambda: Path(
+            _env("UNCENSORED_STAGING_DIR", str(Path(_default_music_dir()).parent / "uncensored"))
+        )
+    )
+    replacement_cache_dir: Path = field(
+        default_factory=lambda: Path(
+            _env(
+                "REPLACEMENT_CACHE_DIR",
+                str(Path(_default_music_dir()).parent / "replacement-cache"),
+            )
+        )
+    )
+    slskd_url: str = field(default_factory=lambda: _env("SLSKD_URL", "").rstrip("/"))
+    slskd_api_key: str = field(default_factory=lambda: _env("SLSKD_API_KEY", ""))
+    slskd_downloads_dir: Path = field(
+        default_factory=lambda: Path(
+            _env(
+                "SLSKD_DOWNLOADS_DIR",
+                str(Path(_default_music_dir()).parent / "slskd" / "downloads"),
+            )
+        )
+    )
+    replacement_mode: str = field(
+        default_factory=lambda: _env("REPLACEMENT_MODE", "shadow").lower()
+    )
+    replacement_ml_enabled: bool = field(
+        default_factory=lambda: _env_bool("REPLACEMENT_ML_ENABLED", False)
+    )
+    replacement_night_enabled: bool = field(
+        default_factory=lambda: _env_bool("REPLACEMENT_NIGHT_ENABLED", False)
+    )
+    replacement_night_start_hour: int = field(
+        default_factory=lambda: _env_int("REPLACEMENT_NIGHT_START_HOUR", 2)
+    )
+    replacement_night_end_hour: int = field(
+        default_factory=lambda: _env_int("REPLACEMENT_NIGHT_END_HOUR", 7)
+    )
+    replacement_quality_night_limit: int = field(
+        default_factory=lambda: max(1, _env_int("REPLACEMENT_QUALITY_NIGHT_LIMIT", 40))
+    )
+    replacement_debounce_sec: int = field(
+        default_factory=lambda: max(0, _env_int("REPLACEMENT_DEBOUNCE_SEC", 300))
+    )
+    replacement_poll_sec: float = field(
+        default_factory=lambda: max(1.0, float(_env("REPLACEMENT_POLL_SEC", "10.0") or 10.0))
+    )
 
 
 settings = Settings()

@@ -364,6 +364,62 @@ async def report_censorship(
         },
     )
     row = rows[0]
+    reason_norm = (body.reason or "censored").strip()[:64]
+    job_kind = reason_norm if reason_norm in ("censored", "bad_quality", "wrong_version") else "censored"
+    # Enqueue/debounce replacement_jobs (300s default so user can switch chip or add comment)
+    try:
+        from ..config import settings
+
+        debounce = int(settings.replacement_debounce_sec)
+        shadow = settings.replacement_mode != "prod"
+        active = await db.fetch_one(
+            """
+            SELECT id, state
+            FROM replacement_jobs
+            WHERE track_id = :t AND kind = :k
+              AND state IN ('queued','collecting','downloading','gating','ml_processing','deciding','quality_check','applying','review')
+            LIMIT 1
+            """,
+            {"t": tid, "k": job_kind},
+        )
+        job_id: int | None = None
+        if active:
+            job_id = int(active["id"])
+            if active["state"] == "queued":
+                await db.execute(
+                    """
+                    UPDATE replacement_jobs
+                    SET report_id = :rid,
+                        run_after = NOW() + make_interval(secs => :deb),
+                        shadow = :shadow,
+                        updated_at = NOW()
+                    WHERE id = :jid
+                    """,
+                    {"rid": int(row["id"]), "deb": debounce, "shadow": shadow, "jid": job_id},
+                )
+        else:
+            jrows = await db.execute_returning(
+                """
+                INSERT INTO replacement_jobs (track_id, report_id, kind, priority, run_after, shadow)
+                VALUES (:t, :rid, :k, 10, NOW() + make_interval(secs => :deb), :shadow)
+                RETURNING id
+                """,
+                {"t": tid, "rid": int(row["id"]), "k": job_kind, "deb": debounce, "shadow": shadow},
+            )
+            if jrows:
+                job_id = int(jrows[0]["id"])
+        if job_id is not None:
+            await db.execute(
+                "UPDATE censorship_reports SET last_job_id = :jid WHERE id = :rid",
+                {"jid": job_id, "rid": int(row["id"])},
+            )
+    except Exception:  # noqa: BLE001 — never fail the user report if job enqueue races
+        import logging
+
+        logging.getLogger("kwhale.catalog").warning(
+            "failed to enqueue replacement job for track %s", tid, exc_info=True
+        )
+
     result = CensorshipReportResponse(
         ok=True, report_id=str(row["id"]), status=row["status"]
     )
@@ -381,9 +437,26 @@ async def cancel_censorship_report(
     trackId: str, user: dict = Depends(current_user)
 ) -> Response:
     """Cancel the user's open censorship report for this track."""
+    tid = parse_id(trackId, "trackId")
+    rep = await db.fetch_one(
+        "SELECT id, last_job_id FROM censorship_reports WHERE user_id = :u AND track_id = :t",
+        {"u": user["id"], "t": tid},
+    )
+    if rep:
+        rep_id = int(rep["id"])
+        last_jid = rep.get("last_job_id")
+        await db.execute(
+            """
+            UPDATE replacement_jobs
+            SET state = 'cancelled', finished_at = NOW(), updated_at = NOW()
+            WHERE (report_id = :rid OR (CAST(:ljid AS BIGINT) IS NOT NULL AND id = CAST(:ljid AS BIGINT)))
+              AND state IN ('queued','collecting','downloading','gating','ml_processing','deciding','quality_check')
+            """,
+            {"rid": rep_id, "ljid": int(last_jid) if last_jid is not None else None},
+        )
     await db.execute(
         "DELETE FROM censorship_reports WHERE user_id = :u AND track_id = :t",
-        {"u": user["id"], "t": parse_id(trackId, "trackId")},
+        {"u": user["id"], "t": tid},
     )
     return Response(status_code=204)
 

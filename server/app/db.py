@@ -110,6 +110,7 @@ async def apply_schema() -> None:
         "ALTER TABLE download_jobs ADD COLUMN IF NOT EXISTS preferred_connector TEXT",
         "ALTER TABLE download_jobs ADD COLUMN IF NOT EXISTS preferred_external_id TEXT",
         "ALTER TABLE download_jobs ADD COLUMN IF NOT EXISTS allow_fallback BOOLEAN NOT NULL DEFAULT TRUE",
+        "ALTER TABLE censorship_reports ADD COLUMN IF NOT EXISTS last_job_id BIGINT REFERENCES public.replacement_jobs(id) ON DELETE SET NULL",
         "CREATE TABLE IF NOT EXISTS schema_flags (key TEXT PRIMARY KEY,"
         " applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
     ):

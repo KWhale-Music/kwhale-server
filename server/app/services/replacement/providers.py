@@ -1,0 +1,251 @@
+"""Candidate discovery and download adapters for Soulseek, VK, and SoundCloud."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import shutil
+from pathlib import Path
+from typing import Any
+
+from ... import db
+from ...connectors import get_connector
+from .. import source_accounts
+from ..soulseek_client import SoulseekClient
+from .selection import (
+    dedupe_and_group_peers,
+    score_and_filter_candidates,
+    strip_version_words,
+)
+
+log = logging.getLogger("kwhale.replacement.providers")
+
+
+def sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            buf = f.read(chunk_size)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def build_search_query(track: dict[str, Any], kind: str) -> str:
+    artists = list(track.get("artists") or [])
+    artist = artists[0] if artists else ""
+    title = str(track.get("title") or "")
+    if kind == "wrong_version":
+        title = strip_version_words(title)
+    parts = [p.strip() for p in (artist, title) if p and p.strip()]
+    return " ".join(parts)
+
+
+async def fetch_streaming_durations(track_id: int) -> list[float]:
+    rows = await db.fetch_all(
+        """
+        SELECT duration_sec
+        FROM track_source_metadata
+        WHERE track_id = :t
+          AND connector IN ('yandex', 'icm', 'deezer', 'ytmusic', 'vk', 'soundcloud')
+          AND duration_sec IS NOT NULL
+          AND duration_sec > 0
+        """,
+        {"t": track_id},
+    )
+    return [float(r["duration_sec"]) for r in rows]
+
+
+async def _search_soulseek(
+    slsk_client: SoulseekClient,
+    query: str,
+    *,
+    kind: str,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    if not slsk_client.configured():
+        return []
+    try:
+        items = await slsk_client.search(query, timeout_s=15.0, limit_files=limit)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("soulseek search failed for %r: %s", query, exc)
+        return []
+    out: list[dict[str, Any]] = []
+    for it in items:
+        ext = str(it.get("ext") or "").lower().lstrip(".")
+        if kind in ("quality_scan", "bad_quality") and ext not in ("flac", "wav", "alac"):
+            continue
+        origin = {
+            "username": it["username"],
+            "filename": it["filename"],
+            "size": it.get("size"),
+            "length_sec": it.get("length_sec"),
+            "bitrate_kbps": it.get("bitrate_kbps"),
+            "ext": ext,
+            "query": query,
+            "queue_length": it.get("queue_length"),
+            "has_free_upload_slot": it.get("has_free_upload_slot"),
+            "upload_speed": it.get("upload_speed"),
+        }
+        out.append(
+            {
+                "source": "soulseek",
+                "external_ref": f"{it['username']}::{it['filename']}",
+                "title": "",
+                "artists": [],
+                "duration_sec": float(it.get("length_sec") or 0.0),
+                "bitrate_kbps": it.get("bitrate_kbps"),
+                "ext": ext,
+                "quality_tier": 85 if ext in ("flac", "wav", "alac") else 65,
+                "origin": origin,
+            }
+        )
+    return out
+
+
+async def _search_connector(
+    connector_name: str,
+    query: str,
+    *,
+    limit: int = 15,
+) -> list[dict[str, Any]]:
+    conn = get_connector(connector_name)
+    if conn is None:
+        return []
+    if connector_name == "vk":
+        try:
+            enabled = await source_accounts.enabled_connectors()
+        except Exception:  # noqa: BLE001
+            enabled = set()
+        if "vk" not in enabled:
+            log.info("replacement: vk connector disabled in source_accounts; skipping")
+            return []
+    try:
+        if not await conn.is_available():
+            return []
+        metas = await conn.search(query, limit=limit)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("replacement: %s search failed for %r: %s", connector_name, query, exc)
+        return []
+
+    out: list[dict[str, Any]] = []
+    for m in metas:
+        ext_guess = "m4a" if connector_name == "soundcloud" else "mp3"
+        out.append(
+            {
+                "source": connector_name,
+                "external_ref": str(m.external_id),
+                "title": str(m.title or ""),
+                "artists": list(m.artists or []),
+                "duration_sec": float(m.duration_sec or 0.0),
+                "bitrate_kbps": None,
+                "ext": ext_guess,
+                "quality_tier": int(m.quality_tier or 0),
+                "origin": {
+                    "connector": connector_name,
+                    "external_id": str(m.external_id),
+                    "query": query,
+                    "connector_title": str(m.title or ""),
+                    "isrc": m.isrc,
+                    "album": m.album,
+                },
+            }
+        )
+    return out
+
+
+async def collect_candidates(
+    track: dict[str, Any],
+    kind: str,
+    slsk_client: SoulseekClient,
+) -> list[dict[str, Any]]:
+    """Collect, score, filter, and peer-dedupe candidates according to job kind."""
+    query = build_search_query(track, kind)
+    if not query:
+        return []
+
+    raw: list[dict[str, Any]] = []
+    # Cascade: Soulseek first for every kind
+    raw.extend(await _search_soulseek(slsk_client, query, kind=kind))
+    if kind in ("censored", "wrong_version"):
+        raw.extend(await _search_connector("vk", query, limit=15))
+        raw.extend(await _search_connector("soundcloud", query, limit=15))
+
+    scored = score_and_filter_candidates(track, raw, kind=kind)
+    return dedupe_and_group_peers(scored)
+
+
+async def download_candidate(
+    cand: dict[str, Any],
+    dest_dir: Path,
+    slsk_client: SoulseekClient,
+    *,
+    slsk_timeout_s: float = 600.0,
+) -> tuple[Path | None, str | None, dict[str, Any]]:
+    """Download a candidate into dest_dir; returns (local_path, sha256, meta)."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    source = str(cand.get("source") or "")
+    origin = dict(cand.get("origin") or {})
+
+    if source == "soulseek":
+        primary_peer = {
+            "username": origin.get("username"),
+            "filename": origin.get("filename"),
+            "size": origin.get("size"),
+        }
+        fallbacks = list(cand.get("fallback_peers") or [])
+        local, status, used_peer = await slsk_client.download_with_fallbacks(
+            primary_peer,
+            fallbacks,
+            timeout_s=slsk_timeout_s,
+            poll_s=5.0,
+        )
+        if local is None:
+            return None, None, {"download_status": "failed", "error": status}
+        ext = local.suffix.lower() or f".{cand.get('ext') or 'flac'}"
+        cid = str(cand.get("candidate_id") or "slsk")
+        staged = dest_dir / f"{cid}{ext}"
+        try:
+            if staged.exists():
+                staged.unlink()
+            shutil.copy2(local, staged)
+        except OSError as exc:
+            return None, None, {"download_status": "failed", "error": f"copy_error:{exc}"}
+        sha = sha256_file(staged)
+        return (
+            staged,
+            sha,
+            {
+                "download_status": "ok",
+                "bytes": staged.stat().st_size,
+                "used_peer": used_peer,
+            },
+        )
+
+    # VK / SoundCloud via app.connectors
+    conn = get_connector(source)
+    if conn is None:
+        return None, None, {"download_status": "failed", "error": f"connector_missing:{source}"}
+    ext_id = str(origin.get("external_id") or cand.get("external_ref") or "")
+    if not ext_id:
+        return None, None, {"download_status": "failed", "error": "missing_external_id"}
+    try:
+        got = await conn.download(ext_id, dest_dir)
+    except Exception as exc:  # noqa: BLE001
+        return None, None, {"download_status": "failed", "error": f"download_exc:{exc}"}
+    if not got:
+        return None, None, {"download_status": "failed", "error": "download_returned_none"}
+    downloaded_path, mime = got
+    if not downloaded_path.is_file() or downloaded_path.stat().st_size <= 0:
+        return None, None, {"download_status": "failed", "error": "empty_downloaded_file"}
+    sha = sha256_file(downloaded_path)
+    return (
+        downloaded_path,
+        sha,
+        {
+            "download_status": "ok",
+            "bytes": downloaded_path.stat().st_size,
+            "mime": mime,
+        },
+    )

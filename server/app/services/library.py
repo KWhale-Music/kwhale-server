@@ -256,6 +256,20 @@ async def finalize(
     return target
 
 
+def _sha256_file(path: Path, chunk_size: int = 1 << 20) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            while True:
+                buf = f.read(chunk_size)
+                if not buf:
+                    break
+                h.update(buf)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
 async def replace_track_file(
     track_id: int,
     tmp_path: Path,
@@ -263,20 +277,107 @@ async def replace_track_file(
     *,
     quarantine_reason: str = "censorship",
     permanent: bool = True,
+    job_id: int | None = None,
+    update_duration: bool = False,
+    rebuild_transcodes: bool = False,
 ) -> dict[str, object]:
-    """Verify an admin-uploaded audio file, finalize it for track_id, and quarantine old copies."""
-    from . import quality, stream_service
+    """Verify an audio file, finalize it for track_id, record track_versions, and quarantine old copies."""
+    from . import quality, stream_service, transcode
+    from .rec.queue import DEFAULT_KINDS, enqueue_track
 
     info = await quality.verify_file(tmp_path)
+
+    # Snapshot existing local sources + quality before finalize() overwrites track_quality
+    old_rows = await db.fetch_all(
+        """
+        SELECT s.id AS source_id, s.file_path, q.codec, q.bitrate_kbps, q.duration_sec
+        FROM track_sources s
+        LEFT JOIN track_quality q ON q.track_id = s.track_id
+        WHERE s.track_id = :t AND s.connector = 'local'
+        """,
+        {"t": track_id},
+    )
+    old_meta: dict[str, dict[str, object]] = {}
+    for row in old_rows:
+        fp = row.get("file_path")
+        if fp:
+            sha = _sha256_file(Path(fp)) if Path(fp).is_file() else None
+            old_meta[str(fp)] = {
+                "source_id": int(row["source_id"]),
+                "sha256": sha,
+                "codec": row.get("codec"),
+                "bitrate_kbps": row.get("bitrate_kbps"),
+                "duration_sec": row.get("duration_sec"),
+            }
+
     stream_service.invalidate_cached_stream(track_id)
     target = await finalize(track_id, tmp_path, mime, permanent=permanent)
+
+    if update_duration and info.duration_sec and info.duration_sec > 0:
+        await db.execute(
+            "UPDATE tracks SET duration_sec = :d WHERE id = :t",
+            {"d": int(round(float(info.duration_sec))), "t": track_id},
+        )
+
     moved = await quality.quarantine_old_copies(
         track_id,
         target,
         include_permanent=True,
-        subdir=quarantine_reason,
+        subdir="versions",
         prefix=quarantine_reason,
     )
+
+    version_id: int | None = None
+    for arch in moved.get("archived") or []:
+        old_path = str(arch.get("old_path") or "")
+        meta = old_meta.get(old_path) or {}
+        try:
+            vrows = await db.execute_returning(
+                """
+                INSERT INTO track_versions
+                    (track_id, job_id, old_source_id, file_path, sha256, bytes,
+                     codec, bitrate_kbps, duration_sec, reason)
+                VALUES
+                    (:tid, :jid, :osid, :fp, :sha, :bytes, :codec, :br, :dur, :reason)
+                RETURNING id
+                """,
+                {
+                    "tid": track_id,
+                    "jid": job_id,
+                    "osid": meta.get("source_id") or arch.get("source_id"),
+                    "fp": str(arch.get("archived_path") or ""),
+                    "sha": meta.get("sha256"),
+                    "bytes": int(arch.get("bytes") or 0),
+                    "codec": meta.get("codec"),
+                    "br": meta.get("bitrate_kbps"),
+                    "dur": meta.get("duration_sec"),
+                    "reason": quarantine_reason,
+                },
+            )
+            if vrows and version_id is None:
+                version_id = int(vrows[0]["id"])
+        except Exception:
+            log.warning("track_versions insert failed for track %s", track_id, exc_info=True)
+
+    # Guarantee re-indexing after audio replacement (finalize uses force=False).
+    try:
+        await enqueue_track(track_id, kinds=DEFAULT_KINDS, force=True)
+    except Exception:
+        log.debug("forced re-index enqueue failed for track %s", track_id, exc_info=True)
+
+    if rebuild_transcodes:
+        transcode.cleanup_track_transcodes(track_id)
+        for profile in ("high", "normal", "low"):
+            try:
+                await transcode.ensure_transcoded(track_id, target, profile)
+            except Exception:
+                log.warning(
+                    "transcode rebuild failed for track %s (%s)",
+                    track_id,
+                    profile,
+                    exc_info=True,
+                )
+
     return {
         "filePath": str(target),
         "codec": info.codec,
@@ -284,6 +385,64 @@ async def replace_track_file(
         "lossless": info.lossless,
         "durationSec": info.duration_sec,
         "quarantined": moved["moved"],
+        "versionId": version_id,
+    }
+
+
+async def rollback_track_version(
+    version_id: int,
+    *,
+    rebuild_transcodes: bool = True,
+) -> dict[str, object]:
+    """Restore an archived track_versions file back into the live library."""
+    import shutil
+
+    row = await db.fetch_one(
+        "SELECT * FROM track_versions WHERE id = :id",
+        {"id": version_id},
+    )
+    if not row:
+        raise ValueError(f"track_version {version_id} not found")
+    if row.get("rolled_back_at") is not None:
+        raise ValueError(f"track_version {version_id} already rolled back")
+    arch_path_str = str(row.get("file_path") or "")
+    arch_path = Path(arch_path_str) if arch_path_str else None
+    if not arch_path or not arch_path.is_file():
+        raise ValueError(f"archived file missing for track_version {version_id}")
+
+    track_id = int(row["track_id"])
+    ext = arch_path.suffix.lower() or ".flac"
+    mime_map = {
+        ".flac": "audio/flac",
+        ".mp3": "audio/mpeg",
+        ".m4a": "audio/mp4",
+        ".aac": "audio/aac",
+        ".wav": "audio/wav",
+        ".ogg": "audio/ogg",
+        ".opus": "audio/opus",
+    }
+    mime = mime_map.get(ext, "audio/mpeg")
+    staged = staging_dir() / f"rollback-{version_id}-{uuid.uuid4().hex[:8]}{ext}"
+    shutil.copy2(arch_path, staged)
+
+    replaced = await replace_track_file(
+        track_id,
+        staged,
+        mime,
+        quarantine_reason="rollback",
+        permanent=False,
+        update_duration=True,
+        rebuild_transcodes=rebuild_transcodes,
+    )
+    await db.execute(
+        "UPDATE track_versions SET rolled_back_at = NOW() WHERE id = :id",
+        {"id": version_id},
+    )
+    return {
+        "ok": True,
+        "rolledBackVersionId": version_id,
+        "trackId": track_id,
+        **replaced,
     }
 
 

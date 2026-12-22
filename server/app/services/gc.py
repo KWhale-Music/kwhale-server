@@ -392,6 +392,82 @@ async def run_gc() -> dict[str, int]:
     sc_stats = evict_stream_cache()
     stats["stream_cache_evicted"] = sc_stats.get("evicted_files", 0)
 
+    # 9. Replacement-layer retention:
+    #    - _orphaned/versions/ files older than 30 days (keep row with file_path=''
+    #      so repeat-report -> review keeps working)
+    #    - data/uncensored/<job_id>/ older than 7 days for terminal jobs
+    #    - replacement-cache/{images,profiles}/ unused files older than 60 days
+    import shutil
+    import time
+
+    now_ts = time.time()
+    stats["version_files_purged"] = 0
+    old_versions = await db.fetch_all(
+        """
+        SELECT id, file_path
+        FROM track_versions
+        WHERE file_path <> ''
+          AND created_at < NOW() - INTERVAL '30 days'
+        LIMIT 500
+        """
+    )
+    for row in old_versions:
+        fp = str(row.get("file_path") or "")
+        if not fp:
+            continue
+        in_use = await db.fetch_one(
+            "SELECT 1 AS ok FROM track_sources WHERE connector = 'local' AND file_path = :fp LIMIT 1",
+            {"fp": fp},
+        )
+        if in_use:
+            continue
+        p = Path(fp)
+        try:
+            if p.is_file():
+                p.unlink()
+                stats["version_files_purged"] += 1
+        except OSError as exc:
+            log.warning("version archive purge failed %s: %s", p, exc)
+            continue
+        await db.execute("UPDATE track_versions SET file_path = '' WHERE id = :id", {"id": row["id"]})
+
+    stats["uncensored_dirs_purged"] = 0
+    unc_root = Path(settings.uncensored_staging_dir)
+    if unc_root.is_dir():
+        terminal_jobs = await db.fetch_all(
+            """
+            SELECT id FROM replacement_jobs
+            WHERE state IN ('applied', 'not_found', 'failed', 'cancelled')
+              AND finished_at IS NOT NULL
+              AND finished_at < NOW() - INTERVAL '7 days'
+            LIMIT 500
+            """
+        )
+        for jrow in terminal_jobs:
+            jdir = unc_root / str(jrow["id"])
+            if jdir.is_dir():
+                try:
+                    shutil.rmtree(jdir)
+                    stats["uncensored_dirs_purged"] += 1
+                except OSError as exc:
+                    log.warning("uncensored dir purge failed %s: %s", jdir, exc)
+
+    stats["replacement_cache_purged"] = 0
+    cache_root = Path(settings.replacement_cache_dir)
+    max_age_cache = 60 * 24 * 3600
+    for sub in ("images", "profiles"):
+        sub_dir = cache_root / sub
+        if not sub_dir.is_dir():
+            continue
+        for p in sub_dir.rglob("*"):
+            if p.is_file():
+                try:
+                    if now_ts - p.stat().st_mtime > max_age_cache:
+                        p.unlink()
+                        stats["replacement_cache_purged"] += 1
+                except OSError as exc:
+                    log.warning("replacement cache purge failed %s: %s", p, exc)
+
     if any(stats.values()):
         log.info("gc done: %s", stats)
     return stats

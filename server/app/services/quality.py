@@ -1105,13 +1105,13 @@ async def _drop_orphan_quality(track_id: int) -> None:
 
 async def _quarantine_file(
     track_id: int, path: Path, prefix: str, *, subdir: str = "quality"
-) -> int:
+) -> tuple[int, Path]:
     root = Path(settings.music_dir) / "_orphaned" / subdir
     root.mkdir(parents=True, exist_ok=True)
     destination = root / f"{prefix}-{track_id}-{uuid.uuid4().hex[:8]}-{path.name}"
     size = path.stat().st_size if path.is_file() else 0
     shutil.move(str(path), str(destination))
-    return size
+    return size, destination
 
 
 async def quarantine_old_copies(
@@ -1121,7 +1121,7 @@ async def quarantine_old_copies(
     include_permanent: bool = False,
     subdir: str = "quality",
     prefix: str = "replaced",
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Remove other local rows/files after a force re-download or replacement.
 
     The new file is already finalized and measured; old files are moved to
@@ -1138,16 +1138,24 @@ async def quarantine_old_copies(
     )
     moved = 0
     bytes_moved = 0
+    archived: list[dict[str, Any]] = []
     for row in rows:
         if row["permanent"] and not include_permanent:
             continue
         path = Path(row["file_path"]) if row["file_path"] else None
         try:
             if path and path.is_file():
-                size = path.stat().st_size
-                await _quarantine_file(track_id, path, prefix, subdir=subdir)
+                size, dst = await _quarantine_file(track_id, path, prefix, subdir=subdir)
                 bytes_moved += size
                 moved += 1
+                archived.append(
+                    {
+                        "source_id": int(row["id"]),
+                        "old_path": str(path),
+                        "archived_path": str(dst),
+                        "bytes": size,
+                    }
+                )
         except Exception as exc:  # noqa: BLE001 — the new copy is already in place
             log.warning("quality replace: could not quarantine %s: %s", path, exc)
         # The new file is finalized and measured; the old row must not remain
@@ -1157,7 +1165,7 @@ async def quarantine_old_copies(
         except Exception as exc:  # noqa: BLE001
             log.warning("quality replace: could not delete row %s: %s", row["id"], exc)
     await _drop_orphan_quality(track_id)
-    return {"moved": moved, "bytes": bytes_moved}
+    return {"moved": moved, "bytes": bytes_moved, "archived": archived}
 
 
 async def delete_local(track_ids: list[int]) -> dict[str, Any]:
