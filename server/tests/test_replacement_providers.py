@@ -108,4 +108,29 @@ async def test_collect_candidates_enriches_streaming_only_pool_with_soulseek(mon
     sources = {c["source"] for c in pool}
     assert "vk" in sources
     assert "soulseek" in sources, "Pool that initially only had streaming hits must gain Soulseek FLAC"
-    assert slsk_queries == ["Art Song (Live) Clean", "Art Song Clean"]
+    assert slsk_queries[0] == "Art Song Clean"
+    assert "Song Clean" in slsk_queries
+
+
+@pytest.mark.asyncio
+async def test_streaming_connectors_queried_with_both_base_variants(monkeypatch) -> None:
+    conn_queries: list[tuple[str, str]] = []
+    slsk_queries: list[str] = []
+
+    async def fake_slsk(client, query, *, kind, limit=500):
+        slsk_queries.append(query)
+        return []
+
+    async def fake_conn(name, query, *, limit=15):
+        conn_queries.append((name, query))
+        return []
+
+    monkeypatch.setattr(providers, "_search_soulseek", fake_slsk)
+    monkeypatch.setattr(providers, "_search_connector", fake_conn)
+
+    track = {"title": "Безумие (feat. ЛСП)", "artists": ["Breezey Montana"], "duration_sec": 137.0}
+    await providers.collect_candidates(track, "censored", object())
+
+    vk_qs = [q for name, q in conn_queries if name == "vk"]
+    assert "Безумие" in vk_qs, "VK must receive the clean title variant as in spec-test"
+    assert slsk_queries[0] == "Breezey Montana Безумие"

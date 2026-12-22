@@ -569,7 +569,8 @@ async def _collect_censored_ml_artifacts(
             peak_rss = max(peak_rss, float(_c_stt.get("peak_rss_mb") or 0.0))
             transcripts[cid] = tr_c
         except ml_subproc.MLSubprocessError as exc:
-            errors.append(f"{cid}:stt:{exc.reason}")
+            log.warning("candidate %s STT failed: %s (%s)", cid, exc.reason, exc.detail[:200])
+            errors.append(f"{cid}:stt:{exc.reason}:{exc.detail[:80]}")
 
     # V1 STT (only needed if at least one candidate has a transcript)
     v1_tr: dict[str, Any] | None = v1_cache.get("transcript")

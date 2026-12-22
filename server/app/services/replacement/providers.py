@@ -42,22 +42,28 @@ def build_search_query(track: dict[str, Any], kind: str) -> str:
     return " ".join(parts)
 
 
-def build_fallback_queries(track: dict[str, Any], kind: str) -> list[str]:
-    """Simplified queries tried when the primary query yields no usable pool/Soulseek hits."""
+def build_search_queries(track: dict[str, Any], kind: str) -> list[str]:
+    """Base query variants in priority order (clean title without brackets/version words).
+
+    Mirrors spec-test case3 `[f"{artist} {base_title}", base_title]` so streaming
+    connectors find clean-title uploads even when canonical title has qualifiers.
+    """
     artists = [str(a).strip() for a in (track.get("artists") or []) if str(a).strip()]
     artist = artists[0] if artists else ""
     title = str(track.get("title") or "").strip()
     clean_title = strip_version_words(title).strip(" -|+/,") or title
-    primary = build_search_query(track, kind)
+    candidates_q: list[str] = [f"{artist} {clean_title}".strip(), clean_title]
     out: list[str] = []
-    candidates_q: list[str] = []
-    if len(artists) >= 2:
-        candidates_q.append(f"{' '.join(artists[:2])} {clean_title}".strip())
-    candidates_q.extend([f"{artist} {clean_title}".strip(), clean_title])
     for q in candidates_q:
-        if q and q != primary and q not in out:
+        if q and q not in out:
             out.append(q)
-    return out[:3]
+    return out[:2]
+
+
+def build_fallback_queries(track: dict[str, Any], kind: str) -> list[str]:
+    """Kept for compatibility: simplified queries beyond the primary search query."""
+    primary = build_search_query(track, kind)
+    return [q for q in build_search_queries(track, kind) if q != primary][:2]
 
 
 async def fetch_streaming_durations(track_id: int) -> list[float]:
@@ -180,43 +186,37 @@ async def collect_candidates(
 ) -> list[dict[str, Any]]:
     """Collect, score, filter, and peer-dedupe candidates according to job kind.
 
-    Runs the primary query first; when the filtered pool is empty retries the full
-    cascade with a simplified query. If Soulseek still contributes no candidates,
-    tries simplified Soulseek-only queries so FLAC peers are not missed just because
-    streaming connectors matched or a query had extra version words.
+    Streaming connectors (VK, SoundCloud) are queried on both base variants
+    (`artist + clean_title`, `clean_title`) for strong pool coverage (as in spec-test).
+    Soulseek is queried first on the primary variant and topped up with subsequent
+    variants only when fewer than 3 Soulseek items were found (Batch-1 quota = 3),
+    avoiding wasted 18s search-interval waits on tracks already rich in Soulseek hits.
     """
-    query = build_search_query(track, kind)
-    if not query:
+    queries = build_search_queries(track, kind)
+    if not queries:
         return []
 
-    async def _search_all(q: str) -> list[dict[str, Any]]:
-        found: list[dict[str, Any]] = []
-        found.extend(await _search_soulseek(slsk_client, q, kind=kind))
-        if kind in ("censored", "wrong_version"):
-            found.extend(await _search_connector("vk", q, limit=15))
-            found.extend(await _search_connector("soundcloud", q, limit=15))
-        return found
+    raw_stream: list[dict[str, Any]] = []
+    if kind in ("censored", "wrong_version"):
+        for q in queries[:2]:
+            raw_stream.extend(await _search_connector("vk", q, limit=10))
+            raw_stream.extend(await _search_connector("soundcloud", q, limit=10))
 
-    raw: list[dict[str, Any]] = await _search_all(query)
-    pool = dedupe_and_group_peers(score_and_filter_candidates(track, raw, kind=kind))
+    raw_slsk = await _search_soulseek(slsk_client, queries[0], kind=kind)
+    pool = dedupe_and_group_peers(
+        score_and_filter_candidates(track, [*raw_slsk, *raw_stream], kind=kind)
+    )
+    slsk_count = sum(1 for c in pool if c.get("source") == "soulseek")
 
-    fallbacks = build_fallback_queries(track, kind)
-    if not pool and fallbacks:
-        raw_fb = await _search_all(fallbacks[0])
-        pool = dedupe_and_group_peers(
-            score_and_filter_candidates(track, [*raw, *raw_fb], kind=kind)
-        )
-
-    if not any(c.get("source") == "soulseek" for c in pool):
-        for q in fallbacks:
-            extra_raw = await _search_soulseek(slsk_client, q, kind=kind)
-            extra_pool = dedupe_and_group_peers(
-                score_and_filter_candidates(track, extra_raw, kind=kind)
-            )
-            extra_slsk = [c for c in extra_pool if c.get("source") == "soulseek"]
-            if extra_slsk:
-                pool = dedupe_and_group_peers([*pool, *extra_slsk])
-                break
+    for q in queries[1:]:
+        if slsk_count >= 3:
+            break
+        extra_raw = await _search_soulseek(slsk_client, q, kind=kind)
+        if not extra_raw:
+            continue
+        extra_scored = score_and_filter_candidates(track, extra_raw, kind=kind)
+        pool = dedupe_and_group_peers([*pool, *extra_scored])
+        slsk_count = sum(1 for c in pool if c.get("source") == "soulseek")
 
     return pool
 

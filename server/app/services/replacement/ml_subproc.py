@@ -541,7 +541,10 @@ def _patch_matmul_integer_nodes(m: Any) -> int:
     import onnx
     from onnx import TensorProto, helper, numpy_helper
 
-    m = onnx.shape_inference.infer_shapes(m)
+    # NOTE: deliberately NO shape_inference.infer_shapes(m) here — it clones the
+    # whole ~636 MB weight graph in RAM and doubles peak RSS for nothing. All
+    # MatMulInteger inputs A in Parakeet int8 models are uint8 (verified on both
+    # encoder and decoder graphs); output names and types are preserved.
     inits = {i.name: i for i in m.graph.initializer}
     existing_names = (
         {i.name for i in m.graph.initializer}
@@ -651,6 +654,7 @@ def _patch_matmul_integer_nodes(m: Any) -> int:
 
 def _child_parakeet_prep(spec: dict[str, Any], out_path: Path) -> None:
     """Build MatMul-fixed Parakeet ONNX directory in an isolated subprocess (onnx pkg)."""
+    import gc
     import shutil
 
     import onnx
@@ -659,21 +663,29 @@ def _child_parakeet_prep(spec: dict[str, Any], out_path: Path) -> None:
     dst_dir = Path(spec["dst_dir"])
     dst_dir.mkdir(parents=True, exist_ok=True)
     marker = dst_dir / ".mmfix_safe_ready"
-    marker.unlink(missing_ok=True)
 
     result: dict[str, Any] = {"ok": True, "patched": {}}
+    # Build each file into a temporary sibling first and atomically replace only on
+    # success — never delete a working model before its replacement is fully written.
     for fname in ("encoder-model.int8.onnx", "decoder_joint-model.int8.onnx"):
         dst_file = dst_dir / fname
-        dst_file.unlink(missing_ok=True)
+        tmp_file = dst_dir / (fname + ".building.tmp")
+        tmp_file.unlink(missing_ok=True)
         m = onnx.load(str(src_dir / fname))
         cnt = _patch_matmul_integer_nodes(m)
-        onnx.save_model(m, str(dst_file), save_as_external_data=False)
-        os.chmod(dst_file, 0o644)
+        gc.collect()
+        onnx.save_model(m, str(tmp_file), save_as_external_data=False)
+        del m
+        gc.collect()
+        os.chmod(tmp_file, 0o644)
+        os.replace(tmp_file, dst_file)
         result["patched"][fname] = cnt
 
     for small in ("config.json", "vocab.txt", "nemo128.onnx"):
-        shutil.copyfile(src_dir / small, dst_dir / small)
-        os.chmod(dst_dir / small, 0o644)
+        tmp_s = dst_dir / (small + ".building.tmp")
+        shutil.copyfile(src_dir / small, tmp_s)
+        os.chmod(tmp_s, 0o644)
+        os.replace(tmp_s, dst_dir / small)
 
     marker.write_text("ok\n", encoding="utf-8")
     _atomic_write_json(out_path, result)
@@ -1052,21 +1064,25 @@ async def ensure_stt_model_dir(cancel_check: CancelCheck | None = None) -> Path:
     ):
         return active
 
-    log.info("building MatMul-fixed Parakeet model dir at %s (one-time ~6s subprocess)", active)
+    log.info("building MatMul-fixed Parakeet model dir at %s (one-time subprocess)", active)
     work_dir = _new_work_dir("parakeet_prep")
     try:
         spec_path = work_dir / "spec.json"
         out_path = work_dir / "out.json"
         _atomic_write_json(spec_path, {"src_dir": str(src), "dst_dir": str(active)})
-        await _execute_isolated(
-            _self_module_argv("parakeet_prep", spec_path, out_path),
-            kind="pair",
-            work_dir=work_dir,
-            timeout_s=env_float("REPLACEMENT_PARAKEET_PREP_TIMEOUT_S", 180.0),
-            rss_limit_mb=env_float("REPLACEMENT_PARAKEET_PREP_RSS_LIMIT_MB", 1800.0),
-            cancel_check=cancel_check,
-            poll_s=1.0,
-        )
+        try:
+            await _execute_isolated(
+                _self_module_argv("parakeet_prep", spec_path, out_path),
+                kind="pair",
+                work_dir=work_dir,
+                timeout_s=env_float("REPLACEMENT_PARAKEET_PREP_TIMEOUT_S", 180.0),
+                rss_limit_mb=env_float("REPLACEMENT_PARAKEET_PREP_RSS_LIMIT_MB", 2200.0),
+                cancel_check=cancel_check,
+                poll_s=1.0,
+            )
+        except MLSubprocessError as exc:
+            log.warning("parakeet_prep subprocess failed: %s (%s)", exc.reason, exc.detail)
+            raise MLSubprocessError("parakeet_prep_failed", f"{exc.reason}: {exc.detail}"[:400]) from exc
         out_doc = json.loads(out_path.read_text(encoding="utf-8")) if out_path.is_file() else {}
         if not out_doc.get("ok") or not marker.is_file():
             raise MLSubprocessError("parakeet_prep_failed", str(out_doc.get("error") or "marker missing"))
