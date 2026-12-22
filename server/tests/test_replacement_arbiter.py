@@ -105,3 +105,41 @@ def test_quality_policy_honest_mp3_320_replaces_censored_flac() -> None:
     winner2, why2 = llm.select_best_quality_winner(cands + [_cand("c04", "s4", la=clean_flac)], v1_flac)
     assert winner2 is not None and winner2["candidate_id"] == "c04"
     assert why2 == "verified_clean_lossless"
+
+
+def test_arbitrate_uses_pass_specific_windows_but_fullmix_mastering() -> None:
+    # Full-mix windows at 10s; vocal-stem windows at 40s (different timing grid).
+    c1 = _cand("c01", "sha_a", median_db=0.4, windows=[{"start_s": 10.0, "end_s": 11.0, "strength_db": 12.0}])
+    cands = {"c01": c1}
+    votes = {
+        "A": {
+            "verdict": "candidate_differs_likely_uncensored",
+            "best_candidate_id": "c01",
+            "confidence": "high",
+            "detected_events": [{"candidate_id": "c01", "start_s": 10.5, "end_s": 11.0, "type": "mute"}],
+        },
+        "B": {
+            "verdict": "candidate_differs_likely_uncensored",
+            "best_candidate_id": "c01",
+            "confidence": "high",
+            "detected_events": [{"candidate_id": "c01", "start_s": 40.2, "end_s": 40.9, "type": "vocal_restored"}],
+        },
+        "C1": {"verdict": "all_identical", "best_candidate_id": None, "confidence": "medium"},
+    }
+    b_vocal_prof = {
+        "global": {"median_abs_db": 99.0},  # vocal stem median differs from mix — must NOT trigger mastering reject
+        "windows": [{"start_s": 40.0, "end_s": 41.0, "strength_db": 22.0}],
+    }
+
+    # Without vocal windows profile, B's 40s event falls outside full-mix 10s windows -> review
+    res_no = llm.arbitrate_censored_votes(votes, cands, ml_enabled=True)
+    assert res_no["action"] == "review"
+
+    # With vocal windows profile, B checks against vocal windows while mastering uses full-mix -> accept
+    res_yes = llm.arbitrate_censored_votes(
+        votes,
+        cands,
+        ml_enabled=True,
+        profiles_by_pass={"B": {"c01": b_vocal_prof}},
+    )
+    assert res_yes["action"] == "accept" and res_yes["best_candidate_id"] == "c01"

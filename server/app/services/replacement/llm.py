@@ -418,8 +418,14 @@ def verify_llm_events(
     tol_s: float = 1.5,
     max_median_abs_db: float = 2.5,
     require_numpy_windows: bool = True,
+    windows_profile: dict[str, Any] | None = None,
 ) -> tuple[bool, list[str]]:
-    """Verify LLM detected_events match real NumPy windows and mastering is close."""
+    """Verify LLM detected_events match real NumPy windows and mastering is close.
+
+    `median_abs_db` (track mastering) is always checked on the candidate's main
+    full-mix profile. Window timecodes are checked against `windows_profile`
+    (e.g. vocal-stem profile for Pass B) when provided, else main profile.
+    """
     if not parsed:
         return False, ["unparsed_response"]
     best_id = parsed.get("best_candidate_id")
@@ -435,7 +441,8 @@ def verify_llm_events(
         reasons.append(f"different_mastering_median_db={med_db:.2f}>{max_median_abs_db}")
 
     if require_numpy_windows:
-        wins = prof.get("windows") or []
+        win_src = windows_profile if windows_profile is not None else prof
+        wins = win_src.get("windows") or []
         events = [
             ev
             for ev in (parsed.get("detected_events") or [])
@@ -483,6 +490,7 @@ def arbitrate_censored_votes(
     candidates_by_id: dict[str, dict[str, Any]],
     *,
     ml_enabled: bool = True,
+    profiles_by_pass: dict[str, dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Arbitrate Pass A / B / C1 decisions for a censored batch."""
     # Mode F1 (shadow / Pass A only)
@@ -525,12 +533,17 @@ def arbitrate_censored_votes(
         supporters = positive_by_key[vkey]
         rep_stage, rep_cid = supporters[0]
         if len(supporters) >= 2:
-            # Verify mastering & windows on the strongest visual vote if present
-            verify_stage = next((st for st, _ in supporters if st in ("B", "A")), rep_stage)
+            # Verify mastering & windows on the strongest visual vote (B preferred over A)
+            supporter_stages = {st for st, _ in supporters}
+            verify_stage = next((st for st in ("B", "A") if st in supporter_stages), rep_stage)
+            win_prof = None
+            if profiles_by_pass and verify_stage in profiles_by_pass:
+                win_prof = profiles_by_pass[verify_stage].get(rep_cid)
             ok, issues = verify_llm_events(
                 votes[verify_stage],
                 candidates_by_id,
                 require_numpy_windows=(verify_stage in ("A", "B")),
+                windows_profile=win_prof,
             )
             confs = {(votes[st].get("confidence") or "low").lower() for st, _ in supporters}
             if ok and confs != {"low"}:

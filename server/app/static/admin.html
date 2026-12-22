@@ -604,13 +604,18 @@ async function loadReplacementJobDetail(jobId) {
     const pairs = d.pairs || [];
     const decs = d.decisions || [];
     const vers = d.versions || [];
-    const pairByCand = {};
-    for (const p of pairs) { pairByCand[p.candidateId] = p; }
+    const pairsByCand = {};
+    for (const p of pairs) { (pairsByCand[p.candidateId] = pairsByCand[p.candidateId] || []).push(p); }
     const candRows = cands.map(c => {
-      const p = pairByCand[c.id];
-      const imgs = p && p.hasOverview
-        ? `<button type="button" class="ghost" data-rimg="/admin/api/replacements/jobs/${j.id}/image/${p.id}/overview">overview</button>` +
-          (p.hasZoom ? ` <button type="button" class="ghost" data-rimg="/admin/api/replacements/jobs/${j.id}/image/${p.id}/zoom">zoom</button>` : "")
+      const ps = pairsByCand[c.id] || [];
+      const imgs = ps.length
+        ? ps.map(p => {
+            const tag = p.pass === "B" ? "B(voc)" : (p.pass || "?");
+            return p.hasOverview
+              ? `<div>${esc(tag)}: <button type="button" class="ghost" data-rimg="/admin/api/replacements/jobs/${j.id}/image/${p.id}/overview">overview</button>` +
+                (p.hasZoom ? ` <button type="button" class="ghost" data-rimg="/admin/api/replacements/jobs/${j.id}/image/${p.id}/zoom">zoom</button>` : "") + `</div>`
+              : `<div class="dim">${esc(tag)}: —</div>`;
+          }).join("")
         : "—";
       const fpCnt = (c.fallbackPeers || []).length;
       return `<tr>

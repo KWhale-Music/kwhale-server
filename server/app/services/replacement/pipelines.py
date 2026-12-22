@@ -14,7 +14,7 @@ from ... import db
 from ...config import settings
 from .. import library, lossless
 from ..soulseek_client import SoulseekClient
-from . import audio, llm, providers, render, selection
+from . import audio, llm, ml_subproc, providers, selection
 
 log = logging.getLogger("kwhale.replacement.pipeline")
 
@@ -293,6 +293,66 @@ async def _has_prior_version(track_id: int) -> bool:
     return row is not None
 
 
+async def _defer_job_for_capacity(job_id: int, why: str) -> None:
+    """Return job to queued with a 5-minute run_after delay when host RAM is tight."""
+    log.info("deferring replacement job %s for host capacity: %s", job_id, why)
+    await db.execute(
+        """
+        UPDATE replacement_jobs
+        SET state = 'queued', run_after = NOW() + interval '5 minutes',
+            updated_at = NOW(), started_at = NULL
+        WHERE id = :id
+        """,
+        {"id": job_id},
+    )
+    await _set_job(
+        job_id,
+        stage_metric={"stage": "capacity_wait", "status": "deferred", "reason": why[:500]},
+    )
+
+
+def _job_cancel_checker(job_id: int) -> ml_subproc.CancelCheck:
+    async def _check() -> bool:
+        return await _is_job_cancelled(job_id)
+
+    return _check
+
+
+async def _load_cached_pair(
+    job_id: int,
+    cand_db_id: int,
+    pass_name: str,
+) -> dict[str, Any] | None:
+    """Reuse a previously computed pair profile/PNGs when re-running the same job."""
+    row = await db.fetch_one(
+        """
+        SELECT pass, analysis_status, profile, overview_path, zoom_path
+        FROM replacement_pairs
+        WHERE job_id = :j AND candidate_id = :c AND pass = :p AND params_version = :pv
+        LIMIT 1
+        """,
+        {"j": job_id, "c": cand_db_id, "p": pass_name, "pv": audio.PARAMS_VERSION},
+    )
+    if not row or not row.get("profile"):
+        return None
+    ov = row.get("overview_path")
+    zm = row.get("zoom_path")
+    if ov and not Path(ov).is_file():
+        return None
+    if zm and not Path(zm).is_file():
+        return None
+    prof = row["profile"]
+    if not isinstance(prof, dict) or not prof.get("global"):
+        return None
+    return {
+        "profile": prof,
+        "gate_status": str(row.get("analysis_status") or "ok"),
+        "overview_path": ov,
+        "zoom_path": zm,
+        "cached": True,
+    }
+
+
 async def apply_job(job: dict[str, Any]) -> None:
     """Apply the selected candidate file to the library, rebuild Opus, resolve reports."""
     job_id = int(job["id"])
@@ -355,29 +415,250 @@ async def apply_job(job: dict[str, Any]) -> None:
     )
 
 
-def _analyze_pair_sync(
-    v1_path: Path,
-    cand_path: Path,
-    img_dir: Path,
+async def _run_pair_pass(
+    job_id: int,
+    cand_db_id: int,
+    pass_name: str,
+    v1_audio_path: Path,
+    cand_audio_path: Path,
+    *,
+    v1_sha: str,
+    cand_sha: str,
     prof_dir: Path,
+    img_dir: Path,
     cid: str,
-    title: str,
-    hint_pos_s: float | None,
-) -> tuple[dict[str, Any], str, str | None, str | None]:
-    x = audio.preprocess(audio.decode_pcm16k(v1_path))
-    y = audio.preprocess(audio.decode_pcm16k(cand_path))
-    res = audio.track_features(x, y)
-    prof = res["profile"]
-    prof_dir.mkdir(parents=True, exist_ok=True)
-    (prof_dir / f"{cid}.json").write_text(
-        json.dumps(prof, ensure_ascii=False, indent=2),
-        encoding="utf-8",
+    title_base: str,
+    hint_s: float | None,
+    run_gate: bool,
+    cancel_check: ml_subproc.CancelCheck,
+) -> dict[str, Any]:
+    """Run a pair pass in an isolated subprocess, reusing existing results on re-run."""
+    cached = await _load_cached_pair(job_id, cand_db_id, pass_name)
+    if cached is not None:
+        cached.setdefault("gate_reason", cached["gate_status"])
+        cached["rss_mb"] = 0.0
+        return cached
+
+    suffix = " — V1 vs " + cid if pass_name == "A" else " [vocals] — V1 vs " + cid
+    res = await ml_subproc.analyze_pair(
+        v1_audio_path,
+        cand_audio_path,
+        prof_path=prof_dir / f"{cid}.json",
+        ov_path=img_dir / f"{cid}_overview.png",
+        zm_path=img_dir / f"{cid}_zoom.png",
+        title=f"{title_base}{suffix}",
+        hint_s=hint_s,
+        v1_sha=v1_sha,
+        cand_sha=cand_sha,
+        run_gate=run_gate,
+        cancel_check=cancel_check,
     )
-    ov_path = img_dir / f"{cid}_overview.png"
-    zm_path = img_dir / f"{cid}_zoom.png"
-    render.render_overview(res["arrays"], prof, ov_path, f"{title} — V1 vs {cid}", hint_position_s=hint_pos_s)
-    render.render_zoom_top(res["arrays"], prof, zm_path, f"{title} — {cid}")
-    return prof, str(prof.get("global", {}).get("status") or "ok"), str(ov_path), str(zm_path)
+    ov_path = res.get("overview_path")
+    zm_path = res.get("zm_path")
+    await _save_pair(
+        job_id,
+        cand_db_id,
+        pass_name,
+        v1_sha,
+        cand_sha,
+        str(res["gate_status"]),
+        res["profile"],
+        str(ov_path) if ov_path else None,
+        str(zm_path) if zm_path else None,
+    )
+    metrics = res.get("metrics") or {}
+    return {
+        "profile": res["profile"],
+        "gate_status": str(res["gate_status"]),
+        "gate_reason": str(res.get("gate_reason") or ""),
+        "overview_path": ov_path,
+        "zoom_path": zm_path,
+        "rss_mb": float(metrics.get("peak_rss_mb") or 0.0),
+        "cached": False,
+    }
+
+
+async def _collect_censored_ml_artifacts(
+    job_id: int,
+    b_no: int,
+    track: dict[str, Any],
+    survivors: list[dict[str, Any]],
+    v1_path: Path,
+    v1_sha: str,
+    hint_s: float | None,
+    cancel_check: ml_subproc.CancelCheck,
+    v1_cache: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute Demucs vocals + vocal audio-core (Pass B) + Parakeet STT (Pass C1 inputs).
+
+    V1 vocal and V1 STT are computed at most once per job (and cached on disk by
+    sha256 across jobs). Individual candidate ML failures skip only that pass for
+    that candidate, never failing Pass A or turning a valid track into not_found.
+    """
+    t0 = time.monotonic()
+    track_id = int(track["track_id"])
+    title_base = f"{track['title']} ({track_id})"
+    prof_root = settings.replacement_cache_dir / "profiles" / str(job_id) / "vocals"
+    img_root = settings.replacement_cache_dir / "images" / str(job_id) / "vocals"
+
+    b_profiles: dict[str, dict[str, Any]] = {}
+    b_overview: dict[str, str | None] = {}
+    b_zoom: dict[str, str | None] = {}
+    transcripts: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    peak_rss = 0.0
+    v1_demucs_status = "ok"
+
+    # V1 vocals (once per job)
+    v1_vocals: Path | None = v1_cache.get("vocals_path")
+    if v1_vocals is None:
+        try:
+            v1_vocals, v1_dm = await ml_subproc.separate_vocals(
+                v1_path, sha256=v1_sha, cancel_check=cancel_check
+            )
+            v1_cache["vocals_path"] = v1_vocals
+            v1_cache["vocals_demucs_meta"] = v1_dm
+            peak_rss = max(peak_rss, float(v1_dm.get("peak_rss_mb") or 0.0))
+            v1_demucs_status = str(v1_dm.get("status") or "ok")
+        except ml_subproc.MLSubprocessError as exc:
+            v1_demucs_status = f"error:{exc.reason}"
+
+    for cand in survivors:
+        cid = str(cand["candidate_id"])
+        if v1_vocals is None:
+            break
+        cand_path = Path(str(cand["staging_path"]))
+        try:
+            cand_voc, _c_dm = await ml_subproc.separate_vocals(
+                cand_path, sha256=str(cand["sha256"]), cancel_check=cancel_check
+            )
+            peak_rss = max(peak_rss, float(_c_dm.get("peak_rss_mb") or 0.0))
+        except ml_subproc.MLSubprocessError as exc:
+            errors.append(f"{cid}:demucs:{exc.reason}")
+            continue
+
+        try:
+            b_res = await _run_pair_pass(
+                job_id,
+                int(cand["db_id"]),
+                "B",
+                v1_vocals,
+                cand_voc,
+                v1_sha=v1_sha,
+                cand_sha=str(cand["sha256"]),
+                prof_dir=prof_root,
+                img_dir=img_root,
+                cid=cid,
+                title_base=title_base,
+                hint_s=hint_s,
+                run_gate=False,
+                cancel_check=cancel_check,
+            )
+            peak_rss = max(peak_rss, float(b_res.get("rss_mb") or 0.0))
+            if b_res["gate_status"] == "ok":
+                b_profiles[cid] = b_res["profile"]
+                b_overview[cid] = b_res.get("overview_path")
+                b_zoom[cid] = b_res.get("zoom_path")
+        except ml_subproc.MLSubprocessError as exc:
+            errors.append(f"{cid}:vocal_pair:{exc.reason}")
+
+        try:
+            tr_c, _c_stt = await ml_subproc.transcribe_vocals(
+                cand_voc, cache_key_sha=str(cand["sha256"]), cancel_check=cancel_check
+            )
+            peak_rss = max(peak_rss, float(_c_stt.get("peak_rss_mb") or 0.0))
+            transcripts[cid] = tr_c
+        except ml_subproc.MLSubprocessError as exc:
+            errors.append(f"{cid}:stt:{exc.reason}")
+
+    # V1 STT (only needed if at least one candidate has a transcript)
+    v1_tr: dict[str, Any] | None = v1_cache.get("transcript")
+    if transcripts and v1_tr is None and v1_vocals is not None:
+        try:
+            v1_tr, v1_stt_meta = await ml_subproc.transcribe_vocals(
+                v1_vocals, cache_key_sha=v1_sha, cancel_check=cancel_check
+            )
+            v1_cache["transcript"] = v1_tr
+            peak_rss = max(peak_rss, float(v1_stt_meta.get("peak_rss_mb") or 0.0))
+        except ml_subproc.MLSubprocessError as exc:
+            errors.append(f"v1:stt:{exc.reason}")
+            v1_tr = None
+
+    await _set_job(
+        job_id,
+        stage_metric={
+            "stage": f"ml_b{b_no}",
+            "status": "ok",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "v1_vocals": v1_demucs_status,
+            "vocal_profiles_ok": len(b_profiles),
+            "stt_ok": len(transcripts),
+            "max_rss_mb": round(peak_rss, 1),
+            "errors": errors[:10],
+        },
+    )
+    return {
+        "b_profiles": b_profiles,
+        "b_overview": b_overview,
+        "b_zoom": b_zoom,
+        "transcripts": transcripts,
+        "v1_transcript": v1_tr,
+    }
+
+
+async def _run_llm_limited(sem: asyncio.Semaphore, coro: Any) -> dict[str, Any]:
+    async with sem:
+        return await coro
+
+
+async def _record_llm_pass(
+    job_id: int,
+    b_no: int,
+    stage: str,
+    cand_db_ids: list[int],
+    cands_by_id: dict[str, dict[str, Any]],
+    res: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Persist one LLM pass (A/B/C1) into decisions, metrics, and token counters."""
+    parsed = res.get("parsed") if res.get("status") == "ok" else None
+    tokens = res.get("tokens") or {}
+    cost = float(res.get("cost_usd") or 0.0)
+    best_cid = parsed.get("best_candidate_id") if parsed else None
+    best_db_id = (
+        int(cands_by_id[best_cid]["db_id"])
+        if best_cid and best_cid in cands_by_id and cands_by_id[best_cid].get("db_id")
+        else None
+    )
+    await _save_decision(
+        job_id,
+        b_no,
+        stage,
+        cand_db_ids,
+        best_db_id,
+        str((parsed or {}).get("verdict") or res.get("error") or "no_verdict"),
+        (parsed or {}).get("confidence"),
+        list((parsed or {}).get("detected_events") or []),
+        (parsed or {}).get("reason") or res.get("error"),
+        model=res.get("model"),
+        tokens=tokens,
+        cost_usd=cost,
+        elapsed_s=res.get("elapsed_s"),
+    )
+    await _set_job(
+        job_id,
+        tokens_add=int(tokens.get("total") or 0),
+        cost_add=cost,
+        stage_metric={
+            "stage": f"deciding_{stage.lower()}_b{b_no}",
+            "elapsed_s": res.get("elapsed_s"),
+            "tokens": tokens.get("total"),
+            "cost_usd": cost,
+            "status": res.get("status"),
+            "verdict": (parsed or {}).get("verdict"),
+            "best_candidate_id": best_cid,
+        },
+    )
+    return parsed if isinstance(parsed, dict) else None
 
 
 async def _process_censored_job(job: dict[str, Any], slsk_client: SoulseekClient) -> None:
@@ -433,6 +714,9 @@ async def _process_censored_job(job: dict[str, Any], slsk_client: SoulseekClient
         "artists": list(track.get("artists") or []),
         "position_ms": report_pos_ms,
     }
+    cancel_check = _job_cancel_checker(job_id)
+    v1_cache: dict[str, Any] = {}
+    ml_enabled = bool(settings.replacement_ml_enabled)
 
     for b_no, batch in enumerate(batches, 1):
         if await _is_job_cancelled(job_id):
@@ -493,48 +777,51 @@ async def _process_censored_job(job: dict[str, Any], slsk_client: SoulseekClient
         if not downloaded:
             continue
 
-        # Stage 2: fast NumPy gate + PNG rendering
+        # Stage 2: fast NumPy gate + PNG rendering in isolated subprocesses
         await _set_job(job_id, state="gating")
         t_gate = time.monotonic()
         survivors: list[dict[str, Any]] = []
+        gate_peak_rss = 0.0
         for cand in downloaded:
             try:
-                prof, _st, ov_path, zm_path = await asyncio.to_thread(
-                    _analyze_pair_sync,
+                p_res = await _run_pair_pass(
+                    job_id,
+                    int(cand["db_id"]),
+                    "A",
                     v1_path,
                     Path(cand["staging_path"]),
-                    img_dir,
-                    prof_dir,
-                    cand["candidate_id"],
-                    f"{track['title']} ({track_id})",
-                    hint_s,
+                    v1_sha=v1_sha,
+                    cand_sha=str(cand["sha256"]),
+                    prof_dir=prof_dir,
+                    img_dir=img_dir,
+                    cid=str(cand["candidate_id"]),
+                    title_base=f"{track['title']} ({track_id})",
+                    hint_s=hint_s,
+                    run_gate=True,
+                    cancel_check=cancel_check,
                 )
-            except Exception as exc:  # noqa: BLE001
+            except ml_subproc.MLJobCancelled:
+                return
+            except ml_subproc.MLCapacityDeferred as exc:
+                await _defer_job_for_capacity(job_id, str(exc))
+                return
+            except ml_subproc.MLSubprocessError as exc:
                 await _update_candidate_result(
                     cand["db_id"],
                     download_status="ok",
-                    reject_reason=f"analysis_error:{exc}",
+                    reject_reason=f"analysis_error:{exc.reason}",
                 )
                 continue
 
-            gate_status, gate_reason = audio.gate_censored_candidate(prof, v1_sha, cand["sha256"])
-            await _save_pair(
-                job_id,
-                cand["db_id"],
-                "A",
-                v1_sha,
-                cand["sha256"],
-                gate_status,
-                prof,
-                ov_path,
-                zm_path,
-            )
+            gate_peak_rss = max(gate_peak_rss, float(p_res.get("rss_mb") or 0.0))
+            gate_status = str(p_res["gate_status"])
+            gate_reason = str(p_res.get("gate_reason") or gate_status)
             if gate_status != "ok":
                 await _update_candidate_result(cand["db_id"], reject_reason=f"gate:{gate_reason}")
                 continue
-            cand["profile"] = prof
-            cand["overview_path"] = ov_path
-            cand["zoom_path"] = zm_path
+            cand["profile"] = p_res["profile"]
+            cand["overview_path"] = p_res.get("overview_path")
+            cand["zoom_path"] = p_res.get("zoom_path")
             survivors.append(cand)
 
         await _set_job(
@@ -543,62 +830,107 @@ async def _process_censored_job(job: dict[str, Any], slsk_client: SoulseekClient
                 "stage": f"gating_b{b_no}",
                 "elapsed_ms": int((time.monotonic() - t_gate) * 1000),
                 "survivors": len(survivors),
+                "max_rss_mb": round(gate_peak_rss, 1),
             },
         )
         if not survivors:
             continue
 
-        # Stage 3: ML (Demucs + Parakeet) — enabled in F2 when REPLACEMENT_ML_ENABLED=true
-        if settings.replacement_ml_enabled:
-            await _set_job(
-                job_id,
-                state="ml_processing",
-                stage_metric={"stage": f"ml_b{b_no}", "status": "pending_f2_module"},
-            )
+        # Stage 3: ML (Demucs vocals + Parakeet STT) — isolated, sha256-cached
+        ml_arts: dict[str, Any] = {}
+        if ml_enabled:
+            await _set_job(job_id, state="ml_processing")
+            try:
+                ml_arts = await _collect_censored_ml_artifacts(
+                    job_id,
+                    b_no,
+                    track,
+                    survivors,
+                    v1_path,
+                    v1_sha,
+                    hint_s,
+                    cancel_check,
+                    v1_cache,
+                )
+            except ml_subproc.MLJobCancelled:
+                return
+            except ml_subproc.MLCapacityDeferred as exc:
+                await _defer_job_for_capacity(job_id, str(exc))
+                return
 
-        # Stage 4: Pass A LLM call via TeamoRouter
+        # Stage 4: focused LLM votes (A full-mix, B vocals, C1 STT-only) via TeamoRouter
         await _set_job(job_id, state="deciding")
         cand_db_ids = [int(c["db_id"]) for c in survivors]
         cands_by_id = {c["candidate_id"]: c for c in survivors}
-
-        res_a = await llm.call_llm_pass_ab(survivors, track_meta, "A_fullmix")
-        parsed_a = res_a.get("parsed") if res_a.get("status") == "ok" else None
-        tokens_a = res_a.get("tokens") or {}
-        cost_a = float(res_a.get("cost_usd") or 0.0)
-        await _save_decision(
-            job_id,
-            b_no,
-            "A",
-            cand_db_ids,
-            cands_by_id[parsed_a["best_candidate_id"]]["db_id"]
-            if (parsed_a and parsed_a.get("best_candidate_id") in cands_by_id)
-            else None,
-            str((parsed_a or {}).get("verdict") or res_a.get("error") or "no_verdict"),
-            (parsed_a or {}).get("confidence"),
-            list((parsed_a or {}).get("detected_events") or []),
-            (parsed_a or {}).get("reason") or res_a.get("error"),
-            model=res_a.get("model"),
-            tokens=tokens_a,
-            cost_usd=cost_a,
-            elapsed_s=res_a.get("elapsed_s"),
-        )
-        await _set_job(
-            job_id,
-            tokens_add=int(tokens_a.get("total") or 0),
-            cost_add=cost_a,
-            stage_metric={
-                "stage": f"deciding_a_b{b_no}",
-                "elapsed_s": res_a.get("elapsed_s"),
-                "tokens": tokens_a.get("total"),
-                "cost_usd": cost_a,
-                "status": res_a.get("status"),
-            },
-        )
-
         votes: dict[str, dict[str, Any]] = {}
-        if parsed_a:
-            votes["A"] = parsed_a
-        arb = llm.arbitrate_censored_votes(votes, cands_by_id, ml_enabled=False)
+
+        if ml_enabled:
+            b_profiles = ml_arts.get("b_profiles") or {}
+            b_cands = [
+                {
+                    **c,
+                    "profile": b_profiles[c["candidate_id"]],
+                    "overview_path": (ml_arts.get("b_overview") or {}).get(c["candidate_id"]),
+                    "zoom_path": (ml_arts.get("b_zoom") or {}).get(c["candidate_id"]),
+                }
+                for c in survivors
+                if c["candidate_id"] in b_profiles
+            ]
+            c_trs = ml_arts.get("transcripts") or {}
+            c_cands = [
+                {**c, "transcript": c_trs[c["candidate_id"]]}
+                for c in survivors
+                if c["candidate_id"] in c_trs
+            ]
+            v1_tr = ml_arts.get("v1_transcript")
+
+            llm_sem = asyncio.Semaphore(2)
+
+            pending: list[Any] = [
+                _run_llm_limited(llm_sem, llm.call_llm_pass_ab(survivors, track_meta, "A_fullmix"))
+            ]
+            b_cids_ids = [int(c["db_id"]) for c in b_cands]
+            c_cids_ids = [int(c["db_id"]) for c in c_cands]
+            has_b = bool(b_cands)
+            has_c1 = bool(v1_tr and c_cands)
+            if has_b:
+                pending.append(_run_llm_limited(llm_sem, llm.call_llm_pass_ab(b_cands, track_meta, "B_demucs")))
+            if has_c1:
+                pending.append(
+                    _run_llm_limited(llm_sem, llm.call_llm_pass_c1(v1_tr or {}, c_cands, track_meta))
+                )
+
+            gathered = await asyncio.gather(*pending)
+            res_a = gathered[0]
+            pos = 1
+            res_b = gathered[pos] if has_b else None
+            if has_b:
+                pos += 1
+            res_c1 = gathered[pos] if has_c1 else None
+
+            parsed_a = await _record_llm_pass(job_id, b_no, "A", cand_db_ids, cands_by_id, res_a)
+            if parsed_a:
+                votes["A"] = parsed_a
+            if res_b is not None:
+                parsed_b = await _record_llm_pass(job_id, b_no, "B", b_cids_ids, cands_by_id, res_b)
+                if parsed_b:
+                    votes["B"] = parsed_b
+            if res_c1 is not None:
+                parsed_c1 = await _record_llm_pass(job_id, b_no, "C1", c_cids_ids, cands_by_id, res_c1)
+                if parsed_c1:
+                    votes["C1"] = parsed_c1
+        else:
+            res_a = await llm.call_llm_pass_ab(survivors, track_meta, "A_fullmix")
+            parsed_a = await _record_llm_pass(job_id, b_no, "A", cand_db_ids, cands_by_id, res_a)
+            if parsed_a:
+                votes["A"] = parsed_a
+
+        arb = llm.arbitrate_censored_votes(
+            votes,
+            cands_by_id,
+            ml_enabled=ml_enabled,
+            profiles_by_pass={"B": ml_arts.get("b_profiles") or {}} if ml_enabled else None,
+        )
         best_cid = arb.get("best_candidate_id")
         best_cand = cands_by_id.get(best_cid) if best_cid else None
         await _save_decision(
@@ -831,6 +1163,10 @@ async def process_job(job: dict[str, Any], slsk_client: SoulseekClient) -> None:
             await _process_wrong_version_job(job, slsk_client)
         else:
             await _set_job(job_id, state="failed", error=f"unknown_kind:{kind}", finished=True)
+    except ml_subproc.MLJobCancelled:
+        log.info("replacement job %s cancelled during ML step", job_id)
+    except ml_subproc.MLCapacityDeferred as exc:
+        await _defer_job_for_capacity(job_id, str(exc))
     except Exception as exc:  # noqa: BLE001
         log.exception("replacement job %s failed", job_id)
         await _set_job(job_id, state="failed", error=repr(exc)[:1000], finished=True)
