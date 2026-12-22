@@ -1,0 +1,29 @@
+FROM python:3.12-slim
+
+ARG PIP_PROXY=
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      curl ca-certificates unzip zip libchromaprint-tools ffmpeg flac time \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# bun is needed when the replacement worker invokes yt-dlp/SoundCloud connectors
+ARG BUN_ALL_PROXY=
+RUN ALL_PROXY="${BUN_ALL_PROXY}" curl -fsSL https://bun.sh/install | ALL_PROXY="${BUN_ALL_PROXY}" bash -s "bun-v1.2.23" \
+    && ln -s /root/.bun/bin/bun /usr/local/bin/bun
+
+WORKDIR /srv
+
+COPY pyproject.toml ./
+RUN mkdir -p app && touch app/__init__.py \
+    && pip install ${PIP_PROXY:+--proxy "$PIP_PROXY"} --no-cache-dir \
+       "." \
+       --extra-index-url https://download.pytorch.org/whl/cpu \
+       "torch==2.6.*" "torchaudio==2.6.*" \
+       "demucs==4.1.0" \
+       "onnxruntime>=1.20" "onnx-asr>=0.13" \
+       "numpy>=2.0" "scipy>=1.14" "matplotlib>=3.9" "soundfile>=0.13" \
+       setuptools wheel
+
+COPY app ./app
+RUN pip install --no-cache-dir --no-build-isolation --no-deps .
+
+CMD ["python", "-m", "app.replacement_worker"]
