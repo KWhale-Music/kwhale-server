@@ -252,14 +252,19 @@ class SoulseekAdapter:
         return resp.status_code, data
 
     async def _server_state(self) -> tuple[str, dict[str, Any], int]:
-        """Return (reachability, server_dict, latency_ms): reachability ok|unreachable."""
+        """Return (reachability, server_dict, latency_ms): reachability ok|unreachable.
+
+        Note: on slskd 0.26.2 `GET /server` carries a class-level AdministratorOnly role
+        attribute, so readwrite API keys receive 403 there while `GET /application` returns
+        200 with the full `server` snapshot. Fall back cleanly on both 403 and 404.
+        """
         t0 = time.monotonic()
         try:
             code, data = await self._req("GET", "/server", timeout=10.0)
         except Exception as exc:  # noqa: BLE001
             return "unreachable", {"error": f"{type(exc).__name__}: {exc}"}, int((time.monotonic() - t0) * 1000)
         lat = int((time.monotonic() - t0) * 1000)
-        if code == 404:
+        if code in (403, 404):
             try:
                 code2, data2 = await self._req("GET", "/application", timeout=10.0)
                 if code2 == 200 and isinstance(data2, dict):
@@ -305,6 +310,21 @@ class SoulseekAdapter:
             return False, f"{type(exc).__name__}: {exc}"
         if 200 <= code < 300:
             return True, f"http_{code}"
+        if code == 403:
+            # slskd 0.26.2 has AdministratorOnly on ServerController: retry with session JWT
+            u, pwd = _parse_slsk_web_creds(settings.slsk_config_path)
+            if u and pwd:
+                try:
+                    sc, sd = await self._req("POST", "/session", json_body={"username": u, "password": pwd}, timeout=15.0)
+                    if sc == 200 and isinstance(sd, dict) and sd.get("token"):
+                        c2, _ = await self._req(
+                            "PUT", "/server", timeout=15.0, extra_headers={"Authorization": f"Bearer {sd['token']}"}
+                        )
+                        if 200 <= c2 < 300:
+                            return True, f"jwt_http_{c2}"
+                        return False, f"jwt_http_{c2}"
+                except Exception as exc:  # noqa: BLE001
+                    return False, f"jwt_exc:{type(exc).__name__}"
         return False, f"http_{code}"
 
     async def _hard_restart(self) -> tuple[bool, str]:

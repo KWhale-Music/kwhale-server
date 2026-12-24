@@ -298,6 +298,27 @@ async def test_soulseek_offline_search_returns_offline_and_triggers_reconnect() 
 
 
 @pytest.mark.asyncio
+async def test_soulseek_health_falls_back_to_application_on_403() -> None:
+    async def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/server"):
+            return httpx.Response(403)
+        if req.url.path.endswith("/application"):
+            return httpx.Response(
+                200,
+                json={"server": {"isLoggedIn": True, "isConnected": True, "isTransitioning": False, "state": "Connected, LoggedIn"}},
+            )
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    a = C.SoulseekAdapter(base_url="http://slsk-test:5030/api/v0", api_key="rw-key", http_client=client, min_search_interval_s=0.0)
+    try:
+        h = await a.health()
+        assert h.status == "ok" and h.logged_in is True, h
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_soulseek_409_on_search_is_offline_not_empty_ok() -> None:
     async def handler(req: httpx.Request) -> httpx.Response:
         if req.url.path.endswith("/server") and req.method == "GET":
