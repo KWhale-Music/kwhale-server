@@ -31,7 +31,12 @@ def _write_wav(path: Path, samples: np.ndarray, sr: int = SR, channels: int = 2)
 def _make_noise_signal(duration_s: float = 6.0, seed: int = 7) -> np.ndarray:
     rng = np.random.default_rng(seed)
     n = int(SR * duration_s)
-    return (rng.standard_normal(n) * 0.12).astype(np.float32)
+    base = rng.standard_normal(n)
+    t = np.arange(n) / SR
+    # Music-like loudness dynamics: a constant-level noise signal would now be
+    # flagged as noise_fake (intended for real degenerate uploads).
+    env = 0.35 + 0.65 * np.abs(np.sin(2 * np.pi * 0.23 * t + 0.4))
+    return (base * env * 0.12).astype(np.float32)
 
 
 def _apply_fft_filter(x: np.ndarray, gain_fn) -> np.ndarray:
@@ -260,6 +265,37 @@ def test_corrupt_flac_is_invalid(tmp_path: Path) -> None:
     res = lossless.analyze_file(broken_path)
     assert res.verdict == "invalid"
     assert res.decode_ok is False
+
+
+@pytest.mark.skipif(not HAS_FFMPEG or shutil.which("ffprobe") is None, reason="ffmpeg/ffprobe not installed")
+def test_constant_clipped_noise_is_flagged_noise_fake(tmp_path: Path) -> None:
+    rng = np.random.default_rng(11)
+    n = SR * 4
+    fake = np.clip(rng.standard_normal(n) * 2.0, -1.0, 1.0).astype(np.float32)
+    wav_path = tmp_path / "fake.wav"
+    _write_wav(wav_path, fake)
+
+    res = lossless.analyze_file(wav_path)
+    assert res.verdict == "noise_fake", res.to_dict()
+    assert res.noise_fake is True
+    assert res.decode_ok is True
+    assert res.flatness is not None and res.flatness >= lossless.NOISE_FAKE_MIN_FLATNESS
+    assert res.dyn_range_db is not None and res.dyn_range_db <= lossless.NOISE_FAKE_MAX_DYN_RANGE_DB
+
+    v, why = lossless.compare_with_v1(res, None, mode="censored")
+    assert (v, why.startswith("noise_fake")) == ("noise_fake", True)
+    v2, _ = lossless.compare_with_v1(res, None, mode="quality_scan")
+    assert v2 == "noise_fake"
+    ok, _ = lossless.is_honest_lossy(res)
+    assert ok is False
+
+
+def test_dynamic_music_like_signal_is_not_noise_fake() -> None:
+    x = _make_noise_signal()
+    feats = lossless.measure_spectral_features(x, sr=SR)
+    assert feats["flatness"] is not None
+    assert feats["dyn_range_db"] is not None and feats["dyn_range_db"] > lossless.NOISE_FAKE_MAX_DYN_RANGE_DB
+    assert feats["noise_fake"] is False
 
 
 def test_compare_with_v1_modes() -> None:

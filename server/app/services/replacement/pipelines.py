@@ -784,6 +784,8 @@ async def _process_censored_job(job: dict[str, Any], slsk_client: SoulseekClient
             reject: str | None = None
             if not la.decode_ok or la.verdict == "invalid":
                 reject = f"lossless_invalid:{la.reason}"
+            elif la.verdict == "noise_fake":
+                reject = f"noise_fake:{la.reason}"
             elif cand.get("duration_unknown") or float(cand.get("duration_sec") or 0.0) <= 0:
                 # Soulseek peer did not advertise length: verify real duration after download.
                 actual_dur = float(la.duration_sec or 0.0)
@@ -1449,26 +1451,13 @@ async def _process_wrong_version_job(job: dict[str, Any], slsk_client: SoulseekC
     )
 
 
-async def process_job(job: dict[str, Any], slsk_client: SoulseekClient) -> None:
-    """Dispatch a claimed replacement_job by state and kind."""
-    state = str(job.get("state") or "")
-    kind = str(job.get("kind") or "")
-    job_id = int(job["id"])
-    try:
-        if state == "applying":
-            await apply_job(job)
-        elif kind == "censored":
-            await _process_censored_job(job, slsk_client)
-        elif kind in ("quality_scan", "bad_quality"):
-            await _process_quality_job(job, slsk_client)
-        elif kind == "wrong_version":
-            await _process_wrong_version_job(job, slsk_client)
-        else:
-            await _set_job(job_id, state="failed", error=f"unknown_kind:{kind}", finished=True)
-    except ml_subproc.MLJobCancelled:
-        log.info("replacement job %s cancelled during ML step", job_id)
-    except ml_subproc.MLCapacityDeferred as exc:
-        await _defer_job_for_capacity(job_id, str(exc))
-    except Exception as exc:  # noqa: BLE001
-        log.exception("replacement job %s failed", job_id)
-        await _set_job(job_id, state="failed", error=repr(exc)[:1000], finished=True)
+async def process_job(
+    job: dict[str, Any],
+    slsk_client: SoulseekClient,
+    *,
+    soul_adapter: Any = None,
+) -> None:
+    """Dispatch a claimed replacement_job to the deterministic v3 engine."""
+    from .engine_v3 import process_job_v3
+
+    await process_job_v3(job, soul_adapter=soul_adapter)

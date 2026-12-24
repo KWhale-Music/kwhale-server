@@ -827,6 +827,10 @@ class SoulseekDiagSearchRequest(BaseModel):
     query: str
 
 
+class SoulseekHealRequest(BaseModel):
+    forceHard: bool = False
+
+
 def _iso_opt(val: Any) -> str | None:
     return val.isoformat() if val is not None and hasattr(val, "isoformat") else None
 
@@ -846,7 +850,9 @@ async def list_replacement_jobs(
     if state:
         clauses.append("j.state = :state")
         params["state"] = state
-    if kind:
+    if kind == "wrong_version":
+        clauses.append("j.kind IN ('wrong_version', 'bad_quality')")
+    elif kind:
         clauses.append("j.kind = :kind")
         params["kind"] = kind
     where_sql = " AND ".join(clauses)
@@ -856,45 +862,49 @@ async def list_replacement_jobs(
         FROM replacement_jobs j
         JOIN tracks t ON t.id = j.track_id
         WHERE {where_sql}
-        ORDER BY (j.state = 'review') DESC, j.updated_at DESC, j.id DESC
+        ORDER BY (j.state = 'review') DESC, (j.state = 'applied') DESC, j.updated_at DESC, j.id DESC
         LIMIT :limit OFFSET :offset
         """,
         params,
     )
-    return {
-        "items": [
-            {
-                "id": int(r["id"]),
-                "trackId": int(r["track_id"]),
-                "reportId": int(r["report_id"]) if r.get("report_id") is not None else None,
-                "title": r.get("title"),
-                "artists": list(r.get("artists") or []),
-                "album": r.get("album"),
-                "kind": r["kind"],
-                "state": r["state"],
-                "priority": int(r["priority"]),
-                "batchNo": int(r["batch_no"]),
-                "shadow": bool(r["shadow"]),
-                "tokensTotal": int(r.get("tokens_total") or 0),
-                "costUsd": float(r.get("cost_usd") or 0.0),
-                "appliedCandidateId": (
-                    int(r["applied_candidate_id"])
-                    if r.get("applied_candidate_id") is not None
-                    else None
-                ),
-                "appliedVersionId": (
-                    int(r["applied_version_id"])
-                    if r.get("applied_version_id") is not None
-                    else None
-                ),
-                "error": r.get("error"),
-                "createdAt": _iso_opt(r.get("created_at")),
-                "updatedAt": _iso_opt(r.get("updated_at")),
-                "finishedAt": _iso_opt(r.get("finished_at")),
-            }
-            for r in rows
-        ]
-    }
+    items_out = []
+    for r in rows:
+        m_rep = ((r.get("metrics") or {}).get("report") or {})
+        summ = m_rep.get("summary") or {}
+        items_out.append({
+            "id": int(r["id"]),
+            "trackId": int(r["track_id"]),
+            "reportId": int(r["report_id"]) if r.get("report_id") is not None else None,
+            "title": r.get("title"),
+            "artists": list(r.get("artists") or []),
+            "album": r.get("album"),
+            "kind": r["kind"],
+            "state": r["state"],
+            "priority": int(r["priority"]),
+            "batchNo": int(r["batch_no"]),
+            "shadow": bool(r["shadow"]),
+            "branch": m_rep.get("branch"),
+            "autoApplied": bool(summ.get("auto_applied")) or bool(m_rep.get("night_quality_auto_applied")),
+            "summaryReason": summ.get("reason") or summ.get("review_reason"),
+            "soulseekWaiting": bool(m_rep.get("soulseek_wait")) and r["state"] == "queued",
+            "tokensTotal": int(r.get("tokens_total") or 0),
+            "costUsd": float(r.get("cost_usd") or 0.0),
+            "appliedCandidateId": (
+                int(r["applied_candidate_id"])
+                if r.get("applied_candidate_id") is not None
+                else None
+            ),
+            "appliedVersionId": (
+                int(r["applied_version_id"])
+                if r.get("applied_version_id") is not None
+                else None
+            ),
+            "error": r.get("error"),
+            "createdAt": _iso_opt(r.get("created_at")),
+            "updatedAt": _iso_opt(r.get("updated_at")),
+            "finishedAt": _iso_opt(r.get("finished_at")),
+        })
+    return {"items": items_out}
 
 
 @router.get("/replacements/jobs/{job_id}")
@@ -931,6 +941,41 @@ async def get_replacement_job_detail(
         "SELECT * FROM track_versions WHERE track_id = :t ORDER BY created_at DESC LIMIT 20",
         {"t": int(j["track_id"])},
     )
+    cands_out = []
+    for c in cands:
+        probe = dict(c.get("probe") or {})
+        la = probe.get("lossless") or {}
+        origin = dict(c.get("origin") or {})
+        cands_out.append({
+            "id": int(c["id"]),
+            "batchNo": int(c["batch_no"]),
+            "source": c["source"],
+            "externalRef": c["external_ref"],
+            "title": c.get("title"),
+            "artists": list(c.get("artists") or []),
+            "durationSec": c.get("duration_sec"),
+            "bitrateKbps": c.get("bitrate_kbps"),
+            "codec": probe.get("ffprobe_codec") or la.get("codec"),
+            "ext": c.get("ext"),
+            "fallbackPeers": c.get("fallback_peers") or [],
+            "priorityScore": origin.get("priority_score"),
+            "peerGroupSize": origin.get("peer_group_size"),
+            "queryUsed": origin.get("query"),
+            "pairMedianCos": probe.get("pair_median_cos"),
+            "bassMed": probe.get("bass_med"),
+            "wvBranch": probe.get("wv_branch"),
+            "tailRmsDb": probe.get("tail_5s_rms_db"),
+            "losslessReason": la.get("reason"),
+            "sha256": c.get("sha256"),
+            "bytes": c.get("bytes"),
+            "losslessVerdict": c.get("lossless_verdict"),
+            "cutoffHz": c.get("cutoff_hz"),
+            "cliffDbPerKhz": c.get("cliff_db_per_khz"),
+            "hdEnergyRatio": c.get("hd_energy_ratio"),
+            "flacMd5Ok": c.get("flac_md5_ok"),
+            "downloadStatus": c.get("download_status"),
+            "rejectReason": c.get("reject_reason"),
+        })
     return {
         "job": {
             "id": int(j["id"]),
@@ -965,30 +1010,7 @@ async def get_replacement_job_detail(
             "startedAt": _iso_opt(j.get("started_at")),
             "finishedAt": _iso_opt(j.get("finished_at")),
         },
-        "candidates": [
-            {
-                "id": int(c["id"]),
-                "batchNo": int(c["batch_no"]),
-                "source": c["source"],
-                "externalRef": c["external_ref"],
-                "title": c.get("title"),
-                "artists": list(c.get("artists") or []),
-                "durationSec": c.get("duration_sec"),
-                "bitrateKbps": c.get("bitrate_kbps"),
-                "ext": c.get("ext"),
-                "fallbackPeers": c.get("fallback_peers") or [],
-                "sha256": c.get("sha256"),
-                "bytes": c.get("bytes"),
-                "losslessVerdict": c.get("lossless_verdict"),
-                "cutoffHz": c.get("cutoff_hz"),
-                "cliffDbPerKhz": c.get("cliff_db_per_khz"),
-                "hdEnergyRatio": c.get("hd_energy_ratio"),
-                "flacMd5Ok": c.get("flac_md5_ok"),
-                "downloadStatus": c.get("download_status"),
-                "rejectReason": c.get("reject_reason"),
-            }
-            for c in cands
-        ],
+        "candidates": cands_out,
         "pairs": [
             {
                 "id": int(p["id"]),
@@ -1174,17 +1196,40 @@ async def diag_soulseek_search(
     body: SoulseekDiagSearchRequest,
     admin: dict = Depends(require_admin),
 ) -> dict[str, Any]:
-    from ..services.soulseek_client import SoulseekClient
+    from ..services.replacement.connectors_v3 import SoulseekAdapter
 
     q = body.query.strip()
     if not q:
         raise ProblemError(400, "validation_failed", "empty query")
-    client = SoulseekClient(min_search_interval_s=0.0, zero_retry_delay_s=0.0)
+    client = SoulseekAdapter(min_search_interval_s=0.0)
     try:
         if not client.configured():
             raise ProblemError(503, "service_unavailable", "SLSKD_URL is not configured")
-        items = await client.search(q, timeout_s=15.0, limit_files=100, use_cache=False, retry_shortened=False)
-        return {"query": q, "count": len(items), "items": items[:50]}
+        res = await client.search(q, timeout_s=15.0, limit=100)
+        items = [
+            {
+                "username": it["username"], "filename": it["filename"], "ext": it["ext"],
+                "bitrate_kbps": it.get("bitrate_kbps"), "length_sec": it.get("length_sec"),
+                "has_free_upload_slot": it.get("has_free_upload_slot"), "queue_length": it.get("queue_length"),
+            }
+            for it in res.items
+        ]
+        return {"query": q, "status": res.status, "error": res.error, "count": len(items), "items": items[:50]}
+    finally:
+        await client.aclose()
+
+
+@router.post("/soulseek/heal")
+async def heal_soulseek(
+    body: SoulseekHealRequest | None = None,
+    admin: dict = Depends(require_admin),
+) -> dict[str, Any]:
+    from ..services.replacement.connectors_v3 import SoulseekAdapter
+
+    client = SoulseekAdapter(min_search_interval_s=0.0)
+    try:
+        res = await client.heal_now(force_hard=bool(body and body.forceHard))
+        return res
     finally:
         await client.aclose()
 

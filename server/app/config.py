@@ -280,6 +280,80 @@ class Settings:
     replacement_poll_sec: float = field(
         default_factory=lambda: max(1.0, float(_env("REPLACEMENT_POLL_SEC", "10.0") or 10.0))
     )
+    # ── deterministic replacement v3 (GigaAM SSL encoder + NumPy bass gate) ──
+    slsk_search_interval_s: float = field(
+        default_factory=lambda: float(_env("SLSK_SEARCH_INTERVAL_S", "3.0") or 3.0)
+    )
+    slsk_search_timeout_s: float = field(
+        default_factory=lambda: float(_env("SLSK_SEARCH_TIMEOUT_S", "14.0") or 14.0)
+    )
+    slsk_peer_start_timeout_s: float = field(
+        default_factory=lambda: float(_env("SLSK_PEER_START_TIMEOUT_S", "15.0") or 15.0)
+    )
+    slsk_peer_stall_timeout_s: float = field(
+        default_factory=lambda: float(_env("SLSK_PEER_STALL_TIMEOUT_S", "25.0") or 25.0)
+    )
+    slsk_peer_total_timeout_s: float = field(
+        default_factory=lambda: float(_env("SLSK_PEER_TOTAL_TIMEOUT_S", "120.0") or 120.0)
+    )
+    slsk_download_peers_max: int = field(
+        default_factory=lambda: max(1, _env_int("SLSK_DOWNLOAD_PEERS_MAX", 5))
+    )
+    slsk_heal_grace_s: float = field(
+        default_factory=lambda: float(_env("SLSK_HEAL_GRACE_S", "30.0") or 30.0)
+    )
+    slsk_heal_hard_after_s: float = field(
+        default_factory=lambda: float(_env("SLSK_HEAL_HARD_AFTER_S", "120.0") or 120.0)
+    )
+    slsk_config_path: str = field(
+        default_factory=lambda: _env("SLSKD_CONFIG_PATH", "/etc/slskd/slskd.yml")
+    )
+    gigaam_model_dir: Path = field(
+        default_factory=lambda: Path(
+            _env(
+                "GIGAAM_MODEL_DIR",
+                str(
+                    Path(
+                        _env(
+                            "REPLACEMENT_CACHE_DIR",
+                            str(Path(_default_music_dir()).parent / "replacement-cache"),
+                        )
+                    )
+                    / "models"
+                    / "gigaam"
+                ),
+            )
+        )
+    )
+    gigaam_threads: int = field(default_factory=lambda: max(1, _env_int("GIGAAM_THREADS", 3)))
+    gigaam_batch_size: int = field(default_factory=lambda: max(1, _env_int("GIGAAM_BATCH_SIZE", 4)))
+    gigaam_min_bg_cos: float = field(
+        default_factory=lambda: float(_env("GIGAAM_MIN_BG_COS", "0.85") or 0.85)
+    )
+    gigaam_min_bass_corr: float = field(
+        default_factory=lambda: float(_env("GIGAAM_MIN_BASS_CORR", "0.75") or 0.75)
+    )
+    gigaam_quality_min_bg_cos: float = field(
+        default_factory=lambda: float(_env("GIGAAM_QUALITY_MIN_BG_COS", "0.90") or 0.90)
+    )
+    gigaam_emb_ttl_hours: float = field(
+        default_factory=lambda: float(_env("GIGAAM_EMB_TTL_HOURS", "24") or 24)
+    )
+    replacement_pool_size: int = field(
+        default_factory=lambda: max(10, _env_int("REPLACEMENT_POOL_SIZE", 120))
+    )
+    replacement_download_budget: int = field(
+        default_factory=lambda: max(3, _env_int("REPLACEMENT_DOWNLOAD_BUDGET", 30))
+    )
+    replacement_soulseek_max_wait_s: float = field(
+        default_factory=lambda: float(_env("REPLACEMENT_SOULSEEK_MAX_WAIT_S", "1800") or 1800)
+    )
+    replacement_wrong_version_dur_tol_s: float = field(
+        default_factory=lambda: float(_env("REPLACEMENT_WV_DUR_TOL_S", "4.0") or 4.0)
+    )
+    replacement_quality_dur_tol_s: float = field(
+        default_factory=lambda: float(_env("REPLACEMENT_Q_DUR_TOL_S", "2.0") or 2.0)
+    )
 
 
 settings = Settings()

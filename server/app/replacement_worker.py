@@ -21,6 +21,7 @@ from typing import Any
 from . import db, httpcore
 from .config import settings
 from .services.replacement import night, pipelines
+from .services.replacement.connectors_v3 import SoulseekAdapter
 from .services.soulseek_client import SoulseekClient
 
 log = logging.getLogger("kwhale.replacement_worker")
@@ -101,20 +102,22 @@ async def _claim_next_job(allow_quality_scan: bool = True) -> dict[str, Any] | N
     )
 
 
-async def _watchdog_loop(slsk_client: SoulseekClient, stop_event: asyncio.Event) -> None:
+async def _watchdog_loop(soul_adapter: SoulseekAdapter, stop_event: asyncio.Event) -> None:
+    """Supervise Soulseek actively: reconnect stuck sessions and hard-restart wedged daemon."""
     while not stop_event.is_set():
         try:
-            await slsk_client.watchdog_tick(write_status=True)
+            sup = await soul_adapter.supervisor_tick(write_status=True)
+            h = (sup.get("health") or {}).get("status")
             await _set_status(
                 "replacement_worker",
                 "ok",
-                f"mode={settings.replacement_mode} ml={settings.replacement_ml_enabled} "
-                f"night={settings.replacement_night_enabled}",
+                f"mode={settings.replacement_mode} engine=v3 soulseek={h} "
+                f"heals={soul_adapter.heal_counters} night={settings.replacement_night_enabled}",
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("watchdog tick error: %s", exc)
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=30.0)
+            await asyncio.wait_for(stop_event.wait(), timeout=15.0)
         except TimeoutError:
             pass
 
@@ -165,14 +168,23 @@ async def run() -> None:
 
     slsk_client = SoulseekClient()
     if slsk_client.configured():
-        await slsk_client.reconcile_transfers()
+        try:
+            await slsk_client.reconcile_transfers()
+        except Exception:  # noqa: BLE001
+            pass
+    soul_adapter = SoulseekAdapter()
+    if soul_adapter.configured():
+        try:
+            await soul_adapter.supervisor_tick(write_status=True)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("initial soulseek supervision failed: %s", exc)
     await _set_status(
         "replacement_worker",
         "ok",
-        f"started mode={settings.replacement_mode} ml={settings.replacement_ml_enabled}",
+        f"started mode={settings.replacement_mode} engine=v3",
     )
 
-    wd_task = asyncio.create_task(_watchdog_loop(slsk_client, stop_event))
+    wd_task = asyncio.create_task(_watchdog_loop(soul_adapter, stop_event))
     last_night_check = 0.0
     last_reap_check = time.monotonic()
     try:
@@ -199,7 +211,7 @@ async def run() -> None:
                         job["state"],
                         job["shadow"],
                     )
-                    await pipelines.process_job(job, slsk_client)
+                    await pipelines.process_job(job, slsk_client, soul_adapter=soul_adapter)
                     continue
             except Exception:  # noqa: BLE001
                 log.exception("replacement worker loop error")
@@ -216,6 +228,7 @@ async def run() -> None:
             pass
         await _set_status("replacement_worker", "stopped", "graceful shutdown")
         await slsk_client.aclose()
+        await soul_adapter.aclose()
         await httpcore.aclose_all()
         await db.close_engine()
 

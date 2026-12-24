@@ -248,7 +248,7 @@ async def test_replaced_tracks_in_library_revision_without_touching_revisions(cl
 
 
 @pytest.mark.asyncio
-async def test_censorship_chip_switch_updates_queued_kind_and_7d_not_found_cooldown(client) -> None:
+async def test_censorship_chip_switch_updates_queued_kind_and_no_7d_cooldown(client) -> None:
     headers = await _user_headers(client)
     tid = await _mk_track("ChipSwitch Song")
     try:
@@ -281,7 +281,7 @@ async def test_censorship_chip_switch_updates_queued_kind_and_7d_not_found_coold
         assert qrows[0]["kind"] == "wrong_version"
         assert int(qrows[0]["id"]) == int(j1["id"]), "queued row should be reused, not duplicated"
 
-        # Simulate prior censored not_found 1 day ago -> new censored report must respect 7d cooldown
+        # Prior censored not_found 1 day ago must NOT trigger the unapproved 7d cooldown
         await db.execute(
             "INSERT INTO replacement_jobs (track_id, kind, state, finished_at) "
             "VALUES (:t, 'censored', 'not_found', NOW() - INTERVAL '1 day')",
@@ -294,12 +294,12 @@ async def test_censorship_chip_switch_updates_queued_kind_and_7d_not_found_coold
         )
         assert r3.status_code == 200, r3.text
         crow = await db.fetch_one(
-            "SELECT kind, (run_after > NOW() + INTERVAL '5 days') AS cooled "
+            "SELECT kind, (run_after > NOW() + INTERVAL '1 hour') AS long_cooldown "
             "FROM replacement_jobs WHERE track_id = :t AND state = 'queued'",
             {"t": tid},
         )
         assert crow and crow["kind"] == "censored"
-        assert bool(crow["cooled"]), "run_after must respect 7-day cooldown after not_found"
+        assert not bool(crow["long_cooldown"]), "user reports must not have 7-day cooldown after not_found"
 
         # DELETE cancels the open queued job
         rd = await client.delete(f"/v1/tracks/{tid}/censorship", headers=headers)

@@ -3,8 +3,9 @@
 Runs in `replacement_worker` only when `REPLACEMENT_NIGHT_ENABLED=true`:
   * enqueues `kind='quality_scan'` jobs (priority=50, below user tickets at priority=10)
     only when the user-ticket queue is empty and the nightly limit is not exhausted;
-  * cooldowns: 30 days after `not_found` / `applied`, 7 days after `failed`, and skips
-    any track that already has an active or `review` replacement job of any kind;
+  * cooldowns: 30 days after `not_found` / `applied`, 1 day after `failed` (transient
+    errors retry next night), and skips any track that already has an active or `review`
+    replacement job of any kind;
   * claim-side gating (`is_night_window`) prevents `quality_scan` jobs from executing
     outside the night window (user `bad_quality` jobs run anytime and preempt them).
 
@@ -156,13 +157,12 @@ async def enqueue_nightly_quality_jobs(
                         (j.state IN ('not_found', 'applied')
                          AND COALESCE(j.finished_at, j.created_at) >= NOW() - INTERVAL '30 days')
                         OR (j.state = 'failed'
-                            AND COALESCE(j.finished_at, j.created_at) >= NOW() - INTERVAL '7 days')
+                            AND COALESCE(j.finished_at, j.created_at) >= NOW() - INTERVAL '1 days')
                     )
               )
             ORDER BY
-              CASE WHEN q.measured_at >= NOW() - INTERVAL '72 hours' THEN 0 ELSE 1 END ASC,
-              CASE WHEN q.tier <= 2 THEN 0 ELSE 1 END ASC,
-              q.tier ASC,
+              CASE WHEN q.tier <= 0 THEN 99 ELSE q.tier END ASC,
+              q.bitrate_kbps ASC NULLS LAST,
               q.measured_at DESC,
               q.track_id ASC
             LIMIT :lim

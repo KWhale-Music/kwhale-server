@@ -365,35 +365,37 @@ async def report_censorship(
     )
     row = rows[0]
     reason_norm = (body.reason or "censored").strip()[:64]
-    job_kind = reason_norm if reason_norm in ("censored", "bad_quality", "wrong_version") else "censored"
-    # Enqueue/debounce replacement_jobs (300s default so user can switch chip or add comment)
+    # `bad_quality` and `wrong_version` are merged into the single wrong_version pipeline
+    job_kind = "wrong_version" if reason_norm in ("bad_quality", "wrong_version") else "censored"
+    # Enqueue/debounce replacement_jobs (debounce default 300s so user can switch chip or add comment).
+    # Unapproved rules removed: no 7-day not_found cooldown and no block while an older job is in `review`.
     try:
         from ..config import settings
 
         debounce = int(settings.replacement_debounce_sec)
         shadow = settings.replacement_mode != "prod"
         rid = int(row["id"])
+        # A fresh user report supersedes stale review jobs so a new search can start immediately
+        await db.execute(
+            """
+            UPDATE replacement_jobs
+            SET state = 'cancelled', finished_at = NOW(), updated_at = NOW()
+            WHERE track_id = :t AND state = 'review'
+            """,
+            {"t": tid},
+        )
         active = await db.fetch_one(
             """
             SELECT id, state
             FROM replacement_jobs
             WHERE track_id = :t AND kind = :k
-              AND state IN ('queued','collecting','downloading','gating','ml_processing','deciding','quality_check','applying','review')
+              AND state IN ('queued','collecting','downloading','gating','ml_processing','deciding','quality_check','applying')
             ORDER BY id DESC
             LIMIT 1
             """,
             {"t": tid, "k": job_kind},
         )
-        # run_after = max(now + debounce, last not_found + 7d) — per spec 7-day retry cooldown
-        run_after_sql = (
-            "GREATEST("
-            "NOW() + make_interval(secs => :deb), "
-            "COALESCE("
-            "(SELECT MAX(COALESCE(finished_at, created_at)) + INTERVAL '7 days' "
-            "FROM replacement_jobs WHERE track_id = :t AND kind = :k AND state = 'not_found'), "
-            "NOW() + make_interval(secs => :deb)"
-            "))"
-        )
+        run_after_sql = "(NOW() + make_interval(secs => :deb))"
         params = {"rid": rid, "deb": debounce, "shadow": shadow, "t": tid, "k": job_kind}
         job_id: int | None = None
         if active:

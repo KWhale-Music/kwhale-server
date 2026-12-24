@@ -941,7 +941,7 @@ CREATE TABLE IF NOT EXISTS replacement_candidates (
     sha256             TEXT,
     bytes              BIGINT,
     probe              JSONB,
-    lossless_verdict   TEXT CHECK (lossless_verdict IN ('verified_clean','suspect_lossy_source','invalid','not_lossless')),
+    lossless_verdict   TEXT CHECK (lossless_verdict IN ('verified_clean','suspect_lossy_source','invalid','not_lossless','noise_fake')),
     cutoff_hz          DOUBLE PRECISION,
     cliff_db_per_khz   DOUBLE PRECISION,
     hd_energy_ratio    DOUBLE PRECISION,
@@ -956,7 +956,7 @@ CREATE TABLE IF NOT EXISTS replacement_pairs (
     id               BIGSERIAL PRIMARY KEY,
     job_id           BIGINT NOT NULL REFERENCES public.replacement_jobs(id) ON DELETE CASCADE,
     candidate_id     BIGINT NOT NULL REFERENCES public.replacement_candidates(id) ON DELETE CASCADE,
-    pass             TEXT NOT NULL CHECK (pass IN ('A', 'B', 'Q', 'V')),
+    pass             TEXT NOT NULL CHECK (pass IN ('A', 'B', 'Q', 'V', 'ENC')),
     v1_sha           TEXT NOT NULL,
     cand_sha         TEXT NOT NULL,
     params_version   TEXT NOT NULL DEFAULT 'v1',
@@ -975,7 +975,7 @@ CREATE TABLE IF NOT EXISTS replacement_decisions (
     id                BIGSERIAL PRIMARY KEY,
     job_id            BIGINT NOT NULL REFERENCES public.replacement_jobs(id) ON DELETE CASCADE,
     batch_no          INT NOT NULL DEFAULT 1,
-    stage             TEXT NOT NULL CHECK (stage IN ('A', 'B', 'C1', 'arbitration', 'Q', 'V')),
+    stage             TEXT NOT NULL CHECK (stage IN ('A', 'B', 'C1', 'arbitration', 'Q', 'V', 'embedding')),
     candidate_ids     BIGINT[] NOT NULL DEFAULT '{}',
     best_candidate_id BIGINT REFERENCES public.replacement_candidates(id) ON DELETE SET NULL,
     verdict           TEXT NOT NULL,
@@ -1013,6 +1013,10 @@ CREATE INDEX IF NOT EXISTS track_versions_recent_idx
 
 CREATE INDEX IF NOT EXISTS track_versions_track_idx
     ON track_versions (track_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS replacement_candidates_sha_idx
+    ON replacement_candidates (sha256)
+    WHERE sha256 IS NOT NULL;
 
 ALTER TABLE censorship_reports
     ADD COLUMN IF NOT EXISTS last_job_id BIGINT REFERENCES public.replacement_jobs(id) ON DELETE SET NULL;

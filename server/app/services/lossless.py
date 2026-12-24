@@ -21,6 +21,7 @@ LosslessVerdict = Literal[
     "suspect_lossy_source",
     "invalid",
     "not_lossless",
+    "noise_fake",
 ]
 CompareMode = Literal["censored", "quality_scan"]
 
@@ -62,6 +63,15 @@ HONEST_LOSSY_MIN_KBPS = 192
 HONEST_LOSSY_MIN_CUTOFF_HZ = 16000.0
 SAME_MASTER_CUTOFF_TOL_HZ = 500.0
 
+# Degenerate "noise fake" detector (calibrated on 311 downloaded candidate
+# files on server, 2026-12-23): 7 constant-noise fakes had sonic flatness
+# 0.60-0.63 and 100ms-loudness dynamic range 0.57-0.96 dB; all normal music
+# had either flatness <= 0.32 (dyn range < 4 dB) or dyn range >= 7.5 dB.
+NOISE_FAKE_MIN_FLATNESS = 0.45
+NOISE_FAKE_MAX_DYN_RANGE_DB = 2.0
+NOISE_FAKE_FLATNESS_BAND_HZ = (100.0, 8000.0)
+DYN_FRAME_SEC = 0.1
+
 _FLAC_MD5_UNSET_MARKER = "cannot check MD5 signature since it was unset"
 
 
@@ -87,6 +97,11 @@ class LosslessAnalysis:
     cliff_db_per_khz: float | None = None
     hd_energy_ratio: float | None = None
     hd_median_rel_db: float | None = None
+    crest_db: float | None = None
+    clip_pct: float | None = None
+    flatness: float | None = None
+    dyn_range_db: float | None = None
+    noise_fake: bool = False
     reason: str = ""
     errors: list[str] = field(default_factory=list)
 
@@ -110,6 +125,11 @@ class LosslessAnalysis:
             "cliff_db_per_khz": self.cliff_db_per_khz,
             "hd_energy_ratio": self.hd_energy_ratio,
             "hd_median_rel_db": self.hd_median_rel_db,
+            "crest_db": self.crest_db,
+            "clip_pct": self.clip_pct,
+            "flatness": self.flatness,
+            "dyn_range_db": self.dyn_range_db,
+            "noise_fake": self.noise_fake,
             "reason": self.reason,
             "errors": list(self.errors),
         }
@@ -239,11 +259,35 @@ def _find_cutoff_and_cliff(
     return cutoff_hz, cliff_db_per_khz
 
 
+def _signal_health_features(samples: np.ndarray, sr: int = PSD_SR) -> dict[str, Any]:
+    """Time-domain health: crest factor, clipping share, 100ms loudness range."""
+    x = np.asarray(samples, dtype=np.float64)
+    if x.size == 0:
+        return {"crest_db": None, "clip_pct": None, "dyn_range_db": None}
+    rms = float(np.sqrt(np.mean(x * x) + 1e-30))
+    peak = float(np.max(np.abs(x)) + 1e-30)
+    crest_db = float(20.0 * np.log10(peak / rms))
+    clip_pct = float(np.mean(np.abs(x) >= 0.999) * 100.0)
+    frame = max(1, int(round(sr * DYN_FRAME_SEC)))
+    n_frames = x.size // frame
+    dyn_range_db: float | None = None
+    if n_frames >= 8:
+        blocks = x[: n_frames * frame].reshape(n_frames, frame)
+        rms_db = 10.0 * np.log10(np.mean(blocks * blocks, axis=1) + 1e-20)
+        dyn_range_db = float(np.percentile(rms_db, 95) - np.percentile(rms_db, 10))
+    return {
+        "crest_db": _round_opt(crest_db, 2),
+        "clip_pct": _round_opt(clip_pct, 4),
+        "dyn_range_db": _round_opt(dyn_range_db, 2),
+    }
+
+
 def measure_spectral_features(
     samples: np.ndarray,
     sr: int = PSD_SR,
-) -> dict[str, float | None]:
-    """Extract reference level, brickwall cutoff, cliff steepness, and HD energy."""
+) -> dict[str, Any]:
+    """Extract reference level, brickwall cutoff, HD energy and health features."""
+    health = _signal_health_features(samples, sr=sr)
     freqs, psd_db = compute_welch_median_psd(samples, sr=sr)
     if freqs.size == 0 or psd_db.size == 0:
         return {
@@ -252,7 +296,27 @@ def measure_spectral_features(
             "cliff_db_per_khz": None,
             "hd_energy_ratio": None,
             "hd_median_rel_db": None,
+            "flatness": None,
+            "noise_fake": False,
+            **health,
         }
+
+    lin_psd = np.power(10.0, psd_db / 10.0)
+    band_mask = (freqs >= NOISE_FAKE_FLATNESS_BAND_HZ[0]) & (
+        freqs <= NOISE_FAKE_FLATNESS_BAND_HZ[1]
+    )
+    flatness: float | None = None
+    if np.count_nonzero(band_mask) >= 4:
+        pb = np.maximum(lin_psd[band_mask], 1e-30)
+        denom = float(np.mean(pb))
+        if denom > 0.0:
+            flatness = float(np.exp(np.mean(np.log(pb))) / denom)
+    noise_fake = bool(
+        flatness is not None
+        and flatness >= NOISE_FAKE_MIN_FLATNESS
+        and health.get("dyn_range_db") is not None
+        and float(health["dyn_range_db"]) <= NOISE_FAKE_MAX_DYN_RANGE_DB
+    )
 
     ref_mask = (freqs >= REF_BAND_HZ[0]) & (freqs <= REF_BAND_HZ[1])
     if not np.any(ref_mask):
@@ -262,6 +326,9 @@ def measure_spectral_features(
             "cliff_db_per_khz": None,
             "hd_energy_ratio": None,
             "hd_median_rel_db": None,
+            "flatness": _round_opt(flatness, 4),
+            "noise_fake": noise_fake,
+            **health,
         }
 
     ref_db = float(np.median(psd_db[ref_mask]))
@@ -288,7 +355,6 @@ def measure_spectral_features(
             cutoff_hz, cliff_db_per_khz = shelf_cut, shelf_cliff
 
     # Energy ratio 16-20 kHz vs 0-20 kHz on median linear PSD
-    lin_psd = np.power(10.0, psd_db / 10.0)
     total_mask = (freqs >= 0.0) & (freqs <= TOTAL_BAND_MAX_HZ)
     hd_mask = (freqs >= HD_BAND_HZ[0]) & (freqs <= HD_BAND_HZ[1])
     total_energy = float(np.sum(lin_psd[total_mask]))
@@ -304,6 +370,9 @@ def measure_spectral_features(
         "cliff_db_per_khz": _round_opt(cliff_db_per_khz, 2),
         "hd_energy_ratio": float(f"{hd_energy_ratio:.8g}") if hd_energy_ratio is not None else None,
         "hd_median_rel_db": _round_opt(hd_median_rel_db, 2),
+        "flatness": _round_opt(flatness, 4),
+        "noise_fake": noise_fake,
+        **health,
     }
 
 
@@ -577,6 +646,37 @@ def analyze_file(path: str | Path) -> LosslessAnalysis:
         )
 
     feats = measure_spectral_features(samples, sr=PSD_SR)
+    health_kwargs = {
+        "ref_db": feats["ref_db"],
+        "cutoff_hz": feats["cutoff_hz"],
+        "cliff_db_per_khz": feats["cliff_db_per_khz"],
+        "hd_energy_ratio": feats["hd_energy_ratio"],
+        "hd_median_rel_db": feats["hd_median_rel_db"],
+        "crest_db": feats.get("crest_db"),
+        "clip_pct": feats.get("clip_pct"),
+        "flatness": feats.get("flatness"),
+        "dyn_range_db": feats.get("dyn_range_db"),
+        "noise_fake": bool(feats.get("noise_fake")),
+    }
+
+    if feats.get("noise_fake"):
+        return LosslessAnalysis(
+            verdict="noise_fake",
+            codec=codec,
+            container=container,
+            sample_rate=sample_rate,
+            channels=channels,
+            bit_depth=bit_depth,
+            duration_sec=_round_opt(duration_sec, 3),
+            bitrate_kbps=bitrate_kbps,
+            bytes=size_bytes,
+            decode_ok=True,
+            flac_md5_ok=flac_md5_ok,
+            flac_md5_unset=flac_md5_unset,
+            bitrate_anomaly=bitrate_anomaly,
+            reason=f"noise_fake:flatness={feats.get('flatness')},dyn_range={feats.get('dyn_range_db')}dB",
+            **health_kwargs,
+        )
 
     if not is_lossless:
         return LosslessAnalysis(
@@ -593,12 +693,8 @@ def analyze_file(path: str | Path) -> LosslessAnalysis:
             flac_md5_ok=None,
             flac_md5_unset=False,
             bitrate_anomaly=False,
-            ref_db=feats["ref_db"],
-            cutoff_hz=feats["cutoff_hz"],
-            cliff_db_per_khz=feats["cliff_db_per_khz"],
-            hd_energy_ratio=feats["hd_energy_ratio"],
-            hd_median_rel_db=feats["hd_median_rel_db"],
             reason=f"lossy_codec:{codec or 'unknown'}",
+            **health_kwargs,
         )
 
     verdict, reason = classify_lossless_features(
@@ -622,17 +718,15 @@ def analyze_file(path: str | Path) -> LosslessAnalysis:
         flac_md5_ok=flac_md5_ok,
         flac_md5_unset=flac_md5_unset,
         bitrate_anomaly=bitrate_anomaly,
-        ref_db=feats["ref_db"],
-        cutoff_hz=feats["cutoff_hz"],
-        cliff_db_per_khz=feats["cliff_db_per_khz"],
-        hd_energy_ratio=feats["hd_energy_ratio"],
-        hd_median_rel_db=feats["hd_median_rel_db"],
         reason=reason,
+        **health_kwargs,
     )
 
 
 def is_honest_lossy(analysis: LosslessAnalysis) -> tuple[bool, str]:
     """Return whether a lossy candidate is acceptable for censored auto-replacement."""
+    if analysis.verdict == "noise_fake" or analysis.noise_fake:
+        return False, analysis.reason or "noise_fake"
     if not analysis.decode_ok:
         return False, "decode_failed"
     kbps = analysis.bitrate_kbps or 0
@@ -658,6 +752,8 @@ def compare_with_v1(
     """Compare candidate lossless verdict against the existing library file (V1)."""
     if cand.verdict == "invalid":
         return "invalid", cand.reason
+    if cand.verdict == "noise_fake" or cand.noise_fake:
+        return "noise_fake", cand.reason or "noise_fake_audio"
 
     v1_is_lossless = v1 is not None and v1.codec in LOSSLESS_CODECS
 

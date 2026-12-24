@@ -959,7 +959,7 @@ async def analyze_lossless(
     if cache_path.is_file():
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            if isinstance(cached, dict) and "verdict" in cached:
+            if isinstance(cached, dict) and "verdict" in cached and "noise_fake" in cached:
                 return _lossless_from_dict(cached)
         except Exception:  # noqa: BLE001
             pass
@@ -968,7 +968,7 @@ async def analyze_lossless(
         if cache_path.is_file():
             try:
                 cached = json.loads(cache_path.read_text(encoding="utf-8"))
-                if isinstance(cached, dict) and "verdict" in cached:
+                if isinstance(cached, dict) and "verdict" in cached and "noise_fake" in cached:
                     return _lossless_from_dict(cached)
             except Exception:  # noqa: BLE001
                 pass

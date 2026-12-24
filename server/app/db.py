@@ -159,6 +159,8 @@ async def _apply_schema_ddl(engine: AsyncEngine) -> None:
         "ALTER TABLE censorship_reports ADD COLUMN IF NOT EXISTS last_job_id BIGINT REFERENCES public.replacement_jobs(id) ON DELETE SET NULL",
         "CREATE TABLE IF NOT EXISTS schema_flags (key TEXT PRIMARY KEY,"
         " applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+        "CREATE INDEX IF NOT EXISTS replacement_candidates_sha_idx "
+        "ON replacement_candidates (sha256) WHERE sha256 IS NOT NULL",
     ):
         try:
             async with engine.begin() as conn:
@@ -174,7 +176,20 @@ async def _apply_schema_ddl(engine: AsyncEngine) -> None:
     await _run_once(engine, "norm_parity_v1", _NORM_REBUILD_DDL)
     await _run_once(engine, "rec_mv_v2", _REC_MV_V2_STMTS)
     await _run_once(engine, "rec_mv_v3", _REC_MV_V3_STMTS)
+    await _run_once(engine, "replacement_v3_checks_v1", _REPLACEMENT_V3_DDL)
 
+
+_REPLACEMENT_V3_DDL = (
+    "ALTER TABLE replacement_candidates DROP CONSTRAINT IF EXISTS replacement_candidates_lossless_verdict_check",
+    "ALTER TABLE replacement_candidates ADD CONSTRAINT replacement_candidates_lossless_verdict_check "
+    "CHECK (lossless_verdict IN ('verified_clean','suspect_lossy_source','invalid','not_lossless','noise_fake')) NOT VALID",
+    "ALTER TABLE replacement_pairs DROP CONSTRAINT IF EXISTS replacement_pairs_pass_check",
+    "ALTER TABLE replacement_pairs ADD CONSTRAINT replacement_pairs_pass_check "
+    "CHECK (pass IN ('A','B','Q','V','ENC')) NOT VALID",
+    "ALTER TABLE replacement_decisions DROP CONSTRAINT IF EXISTS replacement_decisions_stage_check",
+    "ALTER TABLE replacement_decisions ADD CONSTRAINT replacement_decisions_stage_check "
+    "CHECK (stage IN ('A','B','C1','arbitration','Q','V','embedding')) NOT VALID",
+)
 
 _DROP_STALE_MV_V1_DDL = """
 DO $mig$

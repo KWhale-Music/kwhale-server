@@ -232,13 +232,11 @@
         <h2>Replacement-слой (автопоиск замен &amp; Soulseek)</h2>
         <div class="row">
           <select id="rState">
-            <option value="">Все статусы</option>
-            <option value="review" selected>review</option>
+            <option value="" selected>Все статусы</option>
+            <option value="review">review</option>
             <option value="queued">queued</option>
             <option value="collecting">collecting</option>
             <option value="downloading">downloading</option>
-            <option value="gating">gating</option>
-            <option value="deciding">deciding</option>
             <option value="applying">applying</option>
             <option value="applied">applied</option>
             <option value="not_found">not_found</option>
@@ -247,11 +245,12 @@
           </select>
           <select id="rKind">
             <option value="">Все типы</option>
-            <option value="censored">censored</option>
-            <option value="bad_quality">bad_quality</option>
-            <option value="quality_scan">quality_scan</option>
-            <option value="wrong_version">wrong_version</option>
+            <option value="censored">Цензура (censored)</option>
+            <option value="wrong_version">Версия/качество (wrong_version+bad_quality)</option>
+            <option value="quality_scan">Ночной quality_scan</option>
           </select>
+          <button id="rShowApplied" class="ghost" type="button" title="Показать все применённые замены (в т.ч. ночные авто)">Авто-замены</button>
+          <button id="rShowReview" class="ghost" type="button">Review</button>
           <button id="rRefresh" class="ghost">Обновить</button>
         </div>
       </div>
@@ -261,7 +260,13 @@
       <div id="rJobDetail" class="hidden" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line)"></div>
     </div>
     <div class="card" style="margin-bottom:16px">
-      <h3>Диагностический поиск Soulseek</h3>
+      <div class="row" style="justify-content:space-between">
+        <h3>Диагностический поиск Soulseek</h3>
+        <div class="row">
+          <button id="slskReconnectBtn" class="ghost" type="button" title="PUT /server — перезапуск watchdog подключения">Переподключить Soulseek</button>
+          <button id="slskHardBtn" class="ghost" type="button" title="Перезапуск демона slskd через штатный API">Перезапустить slskd</button>
+        </div>
+      </div>
       <div class="row">
         <input id="slskQuery" type="text" placeholder="Артист Название трека" style="flex:1;min-width:240px">
         <button id="slskSearchBtn" class="ghost" type="button">Искать в Soulseek</button>
@@ -591,6 +596,116 @@ async function fetchAuthImageUrl(path) {
   return URL.createObjectURL(blob);
 }
 
+function renderCurveSvg(profile) {
+  if (!profile || !Array.isArray(profile.t) || !Array.isArray(profile.cos) || !profile.t.length) return "";
+  const W = 680, H = 170, PL = 38, PR = 10, PT = 14, PB = 22;
+  const ts = profile.t, cs = profile.cos;
+  const t0 = Math.min(ts[0], 0), t1 = Math.max(ts[ts.length - 1], 1);
+  const p = profile.params || {};
+  let minC = 1.0;
+  for (const v of cs) if (v < minC) minC = v;
+  for (const iv of (profile.intervals || [])) if (typeof iv.min_cos === "number" && iv.min_cos < minC) minC = iv.min_cos;
+  const y0 = Math.max(0, Math.floor((minC - 0.05) * 10) / 10), y1 = 1.03;
+  const X = (t) => (PL + (Math.max(t0, Math.min(t1, t)) - t0) / Math.max(0.01, t1 - t0) * (W - PL - PR)).toFixed(1);
+  const Y = (c) => (PT + (1 - (Math.max(y0, Math.min(y1, c)) - y0) / (y1 - y0)) * (H - PT - PB)).toFixed(1);
+  let rects = "";
+  for (const iv of (profile.intervals || [])) {
+    const xA = X(iv.start_s), xB = X(iv.end_s);
+    rects += `<rect x="${xA}" y="${PT}" width="${Math.max(2, Number(xB) - Number(xA)).toFixed(1)}" height="${H - PT - PB}" fill="#dc2626" opacity="0.16"><title>${esc(iv.start_s)}–${esc(iv.end_s)}с min=${esc(iv.min_cos)}</title></rect>`;
+  }
+  const step = Math.max(1, Math.ceil(ts.length / 900));
+  const pts = [];
+  for (let i = 0; i < ts.length; i += step) pts.push(`${X(ts[i])},${Y(cs[i])}`);
+  let lastX = W - PR;
+  pts.push(`${X(ts[ts.length - 1])},${Y(cs[cs.length - 1])}`);
+  const medY = Y(p.median_cos ?? 0.95), thrY = Y(p.cos_threshold ?? 0.85);
+  const bass = (profile.bass || {}).bass_med_cos;
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:760px;background:var(--bg,#111);border:1px solid var(--line);border-radius:6px;margin:6px 0">
+    ${rects}
+    <line x1="${PL}" y1="${medY}" x2="${W - PR}" y2="${medY}" stroke="#22c55e" stroke-dasharray="4,3" stroke-width="1"/>
+    <line x1="${PL}" y1="${thrY}" x2="${W - PR}" y2="${thrY}" stroke="#f59e0b" stroke-dasharray="3,3" stroke-width="1"/>
+    <polyline points="${pts.join(" ")}" fill="none" stroke="#60a5fa" stroke-width="1.4"/>
+    <text x="${PL + 3}" y="${PT + 10}" fill="#9ca3af" font-size="10">med=${esc(p.median_cos)} · thr=${esc(p.cos_threshold)} · провалов=${(profile.intervals || []).length} · bass=${bass ?? "—"}</text>
+    <text x="${PL}" y="${H - 5}" fill="#9ca3af" font-size="10">0с</text>
+    <text x="${W - PR - 40}" y="${H - 5}" fill="#9ca3af" font-size="10">${Number(t1).toFixed(0)}с</text>
+  </svg>`;
+}
+
+function renderV3ReportHtml(j) {
+  const rep = (j.metrics && j.metrics.report) || {};
+  if (rep.engine_version !== "v3_deterministic") return "";
+  const parts = [];
+  const v1 = rep.v1 || {};
+  parts.push(`<div class="card" style="margin:10px 0;padding:10px;background:rgba(127,127,127,0.06)">
+    <b>V1 исходник:</b> ${esc(v1.db_title || "")} — ${esc((v1.db_artists || []).join(", "))} ·
+    ISRC <code>${esc(v1.db_isrc || "—")}</code> · длина БД ${esc(v1.db_duration_sec ?? "—")}с / файл ${esc(v1.file_duration_sec ?? "—")}с ·
+    ${esc(v1.codec || "?")} ${esc(v1.bitrate_kbps || "?")}k
+  </div>`);
+  const gate = rep.metadata_gate;
+  if (gate) {
+    const f = gate.file || {}, d = gate.db || {};
+    parts.push(`<details open style="margin:10px 0"><summary><b>Гейт метаданных:</b> ${gate.broken ? '<span class="badge pending">битые метаданные</span>' : '<span class="badge active">согласованы</span>'} ${esc((gate.reasons || []).join("; "))}</summary>
+      <table><thead><tr><th></th><th>Название</th><th>Исполнители</th><th>Длина</th><th>ISRC</th></tr></thead><tbody>
+      <tr><td>БД</td><td>${esc(d.title || "")}</td><td>${esc((d.artists || []).join(", "))}</td><td>${esc(d.duration_sec ?? "—")}</td><td>${esc(d.isrc || "—")}</td></tr>
+      <tr><td>Теги файла</td><td>${esc(f.title || "—")}</td><td>${esc((f.artists || []).join(", "))}</td><td>${esc(f.duration_sec ?? "—")}</td><td>${esc(f.isrc || "—")}</td></tr>
+      </tbody></table></details>`);
+  }
+  const ref = rep.reference;
+  if (ref) {
+    const votes = Object.entries((ref.isrc_votes && ref.isrc_votes.votes) || {}).slice(0, 6).map(([k, v]) => `${esc(k)} (${v})`).join(", ");
+    const bySrc = Object.entries(ref.durations_by_source || {}).map(([k, v]) => `${esc(k)}: [${(v || []).join(", ")}]`).join(" · ");
+    const avg = ref.avg_yandex_deezer_icm;
+    parts.push(`<details open style="margin:10px 0"><summary><b>Эталон ISRC / длительность:</b> ISRC <code>${esc(ref.isrc || "нет")}</code> · длина <b>${esc(ref.ref_duration_s ?? "—")}</b>с (${esc(ref.duration_basis)})</summary>
+      <div class="dim">Каноническая карточка: <b>${esc((ref.canonical || {}).title || "")}</b> — ${esc(((ref.canonical || {}).artists || []).join(", "))}</div>
+      <div class="dim">Длительности по источникам: ${bySrc || "—"}</div>
+      ${avg ? `<div class="dim">Среднее Яндекс/Deezer/ICM: ${Object.entries(avg.per_source_duration || {}).map(([k, v]) => `${esc(k)}=${esc(v)}с`).join(", ")} → <b>${esc(avg.mean)}с</b></div>` : ""}
+      <div class="dim">Голоса ISRC: ${votes || "нет"} · статусы каталогов: ${esc(JSON.stringify(ref.sources_status || {}))} · запросы: <code>${esc((ref.clean_query || {}).artist_title_q || "")}</code></div>
+      </details>`);
+  }
+  if (rep.soulseek_wait) {
+    const sw = rep.soulseek_wait;
+    parts.push(`<div class="msg" style="margin:8px 0">Soulseek ожидание: циклов ${esc(sw.cycles || 0)}, ${esc(sw.waited_s || 0)}с, статус <code>${esc((sw.last_health || {}).status || "?")}</code> (${esc((sw.last_health || {}).reason || "")})</div>`);
+  }
+  if (rep.uncens_fallback_reason) {
+    parts.push(`<div class="msg" style="margin:8px 0">Переход в uncens: ${esc(rep.uncens_fallback_reason.note || "")} (расхождений-кандидатов: ${(rep.uncens_fallback_reason.diverged_candidates || []).length})</div>`);
+  }
+  for (const [key, label] of [["uncens_phase", "Uncens фаза"], ["wrong_version_phase", "Wrong version фаза"], ["uncens_fallback", "Uncens fallback фаза"], ["quality_phase", "Ночная quality фаза"]]) {
+    const ph = rep[key];
+    if (!ph) continue;
+    const pool = ph.pool || {}, sp = ph.summary_phase || {};
+    const crows = Object.entries(ph.connectors || {}).map(([src, c]) => {
+      const qs = (c.queries || []).map(q => `<div class="dim">${esc(q.query)} → <b>${esc(q.status)}</b> (${q.returned_items ?? 0})${q.error ? ` <span class="dim">${esc(String(q.error).slice(0, 80))}</span>` : ""}</div>`).join("");
+      return `<tr>
+        <td><b>${esc(src)}</b><div class="dim">health: ${esc((c.health_at_start || {}).status || "?")}</div></td>
+        <td>${qs || "—"}</td>
+        <td>${esc(c.raw_items || 0)} → ${esc(c.prefiltered_in || 0)}</td>
+        <td>${esc(c.download_ok || 0)} / ${esc(c.download_attempts || 0)}</td>
+        <td>${esc(c.verified_passed || 0)} / ${esc(c.verified_checked || 0)}</td>
+        <td class="dim">${esc(JSON.stringify(c.drop_reasons || {}))}</td>
+      </tr>`;
+    }).join("");
+    parts.push(`<details open style="margin:10px 0"><summary><b>${label}</b>: пул ${esc(pool.queued_pool ?? 0)}, скачано ${esc(sp.downloaded_ok ?? 0)}, прошло верификацию <b>${esc(sp.passers ?? 0)}</b> (${esc(sp.elapsed_s ?? "?")}с)</summary>
+      <div class="dim">Запрос Q1: <code>${esc(pool.q1 || "")}</code>${pool.q2_used ? " + Q2 (только название)" : ""} · попытки скачивания ${esc(sp.download_attempts || 0)}, ошибок ${esc(sp.download_failed || 0)}, дублей sha ${esc(sp.duplicate_sha_skipped || 0)}</div>
+      <table><thead><tr><th>Источник</th><th>Запросы и статусы</th><th>Сырые → пул</th><th>Скачано/попыток</th><th>Прошло/проверено</th><th>Отсев до пула</th></tr></thead><tbody>${crows}</tbody></table>
+      </details>`);
+  }
+  const ap = rep.apply;
+  if (ap) {
+    const bm = ap.before_metadata || {}, am = ap.after_metadata || {};
+    parts.push(`<details open style="margin:10px 0"><summary><b>Применение замены:</b> ${ap.applied ? `<span class="badge active">${ap.auto ? "авто-замена" : "ручная замена"}</span> version_id=${esc(ap.version_id)}` : `<span class="badge pending">не применено</span> ${esc(ap.review_reason || ap.error || "")}`}</summary>
+      ${ap.applied ? `<table><thead><tr><th></th><th>Название</th><th>Исполнители</th><th>ISRC</th><th>Длина</th></tr></thead><tbody>
+      <tr><td>До</td><td>${esc(bm.title || "")}</td><td>${esc((bm.artists || []).join(", "))}</td><td>${esc(bm.isrc || "—")}</td><td>${esc(bm.duration_sec ?? "—")}</td></tr>
+      <tr><td>После</td><td>${esc(am.title || "")}</td><td>${esc((am.artists || []).join(", "))}</td><td>${esc(am.isrc || "—")}</td><td>${esc(am.duration_sec ?? "—")}</td></tr>
+      </tbody></table>` : `<pre style="white-space:pre-wrap;font-size:12px">${esc(JSON.stringify(ap, null, 2))}</pre>`}
+      </details>`);
+  }
+  if (rep.post_job_cleanup) {
+    const pc = rep.post_job_cleanup;
+    parts.push(`<div class="dim">Автоочистка после джоба: удалено эмбеддингов ${(pc.deleted_now || 0) + (pc.deleted_stale || 0)} шт., освобождено ${pc.freed_mb || 0} МБ кэша и ${pc.freed_staging_mb || 0} МБ стейджинга · общее время ${rep.total_elapsed_s || "?"}с</div>`);
+  }
+  return parts.join("");
+}
+
 async function loadReplacementJobDetail(jobId) {
   const box = document.getElementById("rJobDetail");
   const msgEl = document.getElementById("rMsg");
@@ -605,58 +720,91 @@ async function loadReplacementJobDetail(jobId) {
     const decs = d.decisions || [];
     const vers = d.versions || [];
     const pairsByCand = {};
-    for (const p of pairs) { (pairsByCand[p.candidateId] = pairsByCand[p.candidateId] || []).push(p); }
-    const candRows = cands.map(c => {
+    const curveProfiles = {};
+    for (const p of pairs) {
+      (pairsByCand[p.candidateId] = pairsByCand[p.candidateId] || []).push(p);
+      if (p.profile && p.profile.kind === "embedding_curve") curveProfiles[p.id] = p.profile;
+    }
+    const isV3 = !!(j.metrics && j.metrics.report && j.metrics.report.engine_version === "v3_deterministic");
+
+    const renderCandRow = (c) => {
       const ps = pairsByCand[c.id] || [];
-      const imgs = ps.length
-        ? ps.map(p => {
-            const tag = p.pass === "B" ? "B(voc)" : (p.pass || "?");
-            return p.hasOverview
-              ? `<div>${esc(tag)}: <button type="button" class="ghost" data-rimg="/admin/api/replacements/jobs/${j.id}/image/${p.id}/overview">overview</button>` +
-                (p.hasZoom ? ` <button type="button" class="ghost" data-rimg="/admin/api/replacements/jobs/${j.id}/image/${p.id}/zoom">zoom</button>` : "") + `</div>`
-              : `<div class="dim">${esc(tag)}: —</div>`;
-          }).join("")
-        : "—";
+      const encP = ps.find(p => p.profile && p.profile.kind === "embedding_curve") || ps[0];
+      let curveInfo = "—";
+      if (encP && encP.profile && encP.profile.kind === "embedding_curve") {
+        const pr = encP.profile;
+        const ivs = (pr.intervals || []).slice(0, 5).map(iv => `${iv.start_s}–${iv.end_s}с`).join(", ");
+        const dec = (pr.decision || {}).label || "";
+        curveInfo = `<div>cos фон <b>${esc(pr.params && pr.params.median_cos)}</b> · bass <b>${esc((pr.bass || {}).bass_med_cos != null ? pr.bass.bass_med_cos : "—")}</b> · ${(pr.intervals || []).length} инт.</div>` +
+          `<div class="dim">${esc(ivs)}${dec ? ` · ${esc(dec)}` : ""}</div>` +
+          (curveProfiles[encP.id] ? `<button type="button" class="ghost" data-rcurve="${esc(encP.id)}">Кривая</button>` : "");
+      } else if (ps.length) {
+        curveInfo = ps.map(p => p.hasOverview ? `<button type="button" class="ghost" data-rimg="/admin/api/replacements/jobs/${j.id}/image/${p.id}/overview">${esc(p.pass)} PNG</button>` : "").join(" ");
+      }
       const fpCnt = (c.fallbackPeers || []).length;
+      const encMetrics = c.pairMedianCos != null ? `<div class="dim">cos ${Number(c.pairMedianCos).toFixed(3)} · bass ${c.bassMed != null ? Number(c.bassMed).toFixed(3) : "—"}</div>` : "";
       return `<tr>
-        <td>#${c.id} (b${c.batchNo}) ${c.id === j.appliedCandidateId ? '<span class="badge active">выбран</span>' : ""}</td>
-        <td>${esc(c.source)}</td>
-        <td>${esc(c.ext || "?")} / ${esc(c.bitrateKbps || "?")}k<div class="dim">${esc(c.losslessVerdict || "—")} cut=${esc(c.cutoffHz ?? "—")}</div></td>
-        <td>${esc(c.downloadStatus)}${fpCnt ? ` (+${fpCnt} пир.)` : ""}<div class="dim">${esc(c.rejectReason || "")}</div></td>
-        <td>${imgs}</td>
-        <td><button type="button" class="ghost" data-rapprove="${j.id}" data-rcid="${c.id}">Approve</button></td>
+        <td>#${c.id} (b${c.batchNo}) ${c.id === j.appliedCandidateId ? '<span class="badge active">выбран</span>' : ""}<div class="dim" title="${esc(c.externalRef)}">${esc((c.title || "").slice(0, 55))}</div></td>
+        <td>${esc(c.source)}${fpCnt ? ` <span class="dim">+${fpCnt}п</span>` : ""}<div class="dim">prio=${c.priorityScore ?? "—"}</div></td>
+        <td>${esc(c.durationSec != null ? Number(c.durationSec).toFixed(1) : "?")}с<div class="dim">${esc(c.ext || "?")} ${esc(c.bitrateKbps || "?")}k</div><div class="dim">${esc(c.losslessVerdict || "—")}${c.cutoffHz ? ` cut=${Math.round(c.cutoffHz / 1000)}к` : ""}</div></td>
+        <td>${curveInfo}${encMetrics}</td>
+        <td><b>${esc(c.downloadStatus)}</b><div class="dim">${esc(c.rejectReason || "")}</div></td>
+        <td>${c.downloadStatus === "ok" ? `<button type="button" class="ghost" data-rapprove="${j.id}" data-rcid="${c.id}">Approve</button>` : ""}</td>
       </tr>`;
-    }).join("");
+    };
+
+    let candBlocks = "";
+    if (cands.length) {
+      const byBatch = {};
+      for (const c of cands) (byBatch[c.batchNo] = byBatch[c.batchNo] || []).push(c);
+      const batches = Object.keys(byBatch).map(Number).sort((a, b) => b - a);
+      candBlocks = batches.map((b, idx) => `<details ${idx === 0 ? "open" : ""} style="margin:10px 0"><summary><b>Кандидаты пакета batch #${b}</b> (${byBatch[b].length})</summary>
+        <table><thead><tr><th>ID / название</th><th>Источник</th><th>Длина / качество</th><th>Эмбеддинг и бас</th><th>Статус / причина</th><th></th></tr></thead><tbody>${byBatch[b].map(renderCandRow).join("")}</tbody></table>
+      </details>`).join("");
+    }
+
     const decRows = decs.map(dc => `<tr>
       <td>${esc(dc.stage)} (b${dc.batchNo})</td>
       <td>${esc(dc.verdict)} ${dc.confidence ? `(${esc(dc.confidence)})` : ""}</td>
       <td>${esc(dc.reason || "")}</td>
-      <td class="dim">${esc((dc.tokens && dc.tokens.total) || 0)} tok / $${Number(dc.costUsd || 0).toFixed(5)}</td>
+      <td class="dim">${dc.model ? esc(String(dc.model).slice(0, 40)) : ""}</td>
     </tr>`).join("");
     const verRows = vers.map(v => `<tr>
       <td>#${v.id}</td>
-      <td>${esc(v.codec || "?")} ${esc(v.bitrateKbps || "?")}k · ${esc(v.reason)}</td>
-      <td>${v.rolledBackAt ? `откачен ${esc(fmtDate(v.rolledBackAt))}` : `<button type="button" class="ghost" data-rrollback="${v.id}">Rollback</button>`}</td>
+      <td>${esc(v.codec || "?")} ${esc(v.bitrateKbps || "?")}k · ${esc(v.durationSec ? Number(v.durationSec).toFixed(0) : "?")}с · ${esc(v.reason)}</td>
+      <td>${v.rolledBackAt ? `откачен ${esc(fmtDate(v.rolledBackAt))}` : `<button type="button" class="ghost" data-rrollback="${v.id}">Откатить</button>`}</td>
     </tr>`).join("");
+
+    const topRollback = (j.state === "applied" && j.appliedVersionId)
+      ? `<button type="button" data-rrollback="${j.appliedVersionId}" title="Вернуть старый файл и метаданные из track_versions">Откатить эту замену</button>` : "";
+
     box.innerHTML = `
       <div class="row" style="justify-content:space-between">
         <h3>Джоб #${esc(j.id)}: ${esc(j.title)} (${esc(j.kind)} · ${esc(j.state)})</h3>
         <div class="row">
+          ${topRollback}
           <button type="button" data-rapprove="${j.id}" data-rcid="${j.appliedCandidateId || ""}">Approve выбранного</button>
           <button type="button" class="ghost" data-rreject="${j.id}">Reject</button>
           <button type="button" class="ghost" data-rretry="${j.id}">Retry</button>
           <button type="button" class="ghost" id="rCloseDetail">Закрыть</button>
         </div>
       </div>
-      <div class="dim">Токены: ${esc(j.tokensTotal || 0)} · Стоимость: $${Number(j.costUsd || 0).toFixed(5)} · shadow=${esc(j.shadow)} ${j.error ? `· err=${esc(j.error)}` : ""}</div>
+      <div class="dim">shadow=${esc(j.shadow)} · авто=${esc((j.metrics && j.metrics.report && j.metrics.report.apply && j.metrics.report.apply.auto) || false)} · cost $${Number(j.costUsd || 0).toFixed(5)} ${j.error ? `· err=${esc(j.error)}` : ""}</div>
+      ${renderV3ReportHtml(j)}
       <h4>Кандидаты (${cands.length})</h4>
-      <table><thead><tr><th>ID</th><th>Источник</th><th>Качество</th><th>Статус</th><th>PNG</th><th></th></tr></thead><tbody>${candRows || '<tr><td colspan="6" class="dim">нет</td></tr>'}</tbody></table>
+      ${candBlocks || '<p class="dim">кандидатов нет</p>'}
       <div id="rImgPreview" style="margin:10px 0"></div>
-      <h4>Решения (A / B / C1 / arbitration)</h4>
-      <table><thead><tr><th>Стадия</th><th>Вердикт</th><th>Причина</th><th>Токены/$</th></tr></thead><tbody>${decRows || '<tr><td colspan="4" class="dim">нет</td></tr>'}</tbody></table>
-      ${vers.length ? `<h4>Архивные версии</h4><table><thead><tr><th>ID</th><th>Мета</th><th></th></tr></thead><tbody>${verRows}</tbody></table>` : ""}
+      ${decs.length ? `<details style="margin:10px 0"><summary><b>Журнал решений (${decs.length})</b></summary><table><thead><tr><th>Стадия</th><th>Вердикт</th><th>Причина</th><th>Модель</th></tr></thead><tbody>${decRows}</tbody></table></details>` : ""}
+      ${vers.length ? `<details ${j.state === "applied" ? "open" : ""} style="margin:10px 0"><summary><b>Архивные версии / откат (${vers.length})</b></summary><p class="dim">Откат возвращает архивный аудиофайл и его исходные теги/метаданные (название, исполнитель, ISRC, длительность).</p><table><thead><tr><th>ID</th><th>Мета</th><th></th></tr></thead><tbody>${verRows}</tbody></table></details>` : ""}
     `;
     box.querySelector("#rCloseDetail")?.addEventListener("click", () => box.classList.add("hidden"));
+    box.querySelectorAll("[data-rcurve]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const preview = box.querySelector("#rImgPreview");
+        const pr = curveProfiles[btn.dataset.rcurve];
+        preview.innerHTML = renderCurveSvg(pr);
+      });
+    });
     box.querySelectorAll("[data-rimg]").forEach(btn => {
       btn.addEventListener("click", async () => {
         const preview = box.querySelector("#rImgPreview");
@@ -710,7 +858,8 @@ async function loadReplacementJobDetail(jobId) {
         try {
           await api(`/admin/api/replacements/versions/${btn.dataset.rrollback}/rollback`, { method: "POST" });
           msgEl.className = "msg ok";
-          msgEl.textContent = "Версия восстановлена.";
+          msgEl.textContent = "Версия и метаданные восстановлены.";
+          await loadReplacementJobs();
           await loadReplacementJobDetail(jobId);
         } catch (e) { msgEl.className = "msg err"; msgEl.textContent = e.message; }
       });
@@ -730,22 +879,24 @@ async function loadReplacementJobs() {
     const qs = new URLSearchParams();
     if (st) qs.set("state", st);
     if (kind) qs.set("kind", kind);
+    qs.set("limit", "100");
     const data = await api(`/admin/api/replacements/jobs?${qs.toString()}`);
     const items = data.items || [];
     if (!items.length) {
       root.innerHTML = `<p class="help">Джобов по выбранному фильтру нет.</p>`;
       return;
     }
+    const kindLabel = (k) => k === "censored" ? "цензура" : (k === "quality_scan" ? "ночн. quality" : "версия/кач.");
     const rows = items.map(j => `<tr>
       <td>#${esc(j.id)}</td>
       <td><b>${esc(j.title)}</b><div class="dim">${esc((j.artists || []).join(", "))} · track ${esc(j.trackId)}</div></td>
-      <td>${esc(j.kind)}</td>
-      <td><span class="badge ${j.state === "applied" ? "active" : (j.state === "review" ? "pending" : "")}">${esc(j.state)}</span>${j.shadow ? ' <span class="badge">shadow</span>' : ""}</td>
-      <td class="dim">${esc(j.tokensTotal || 0)} tok / $${Number(j.costUsd || 0).toFixed(5)}</td>
+      <td>${esc(kindLabel(j.kind))}<div class="dim">${esc(j.branch || "")}</div></td>
+      <td><span class="badge ${j.state === "applied" ? "active" : (j.state === "review" ? "pending" : "")}">${esc(j.state)}</span>${j.autoApplied ? ' <span class="badge active">авто</span>' : ""}${j.shadow ? ' <span class="badge">shadow</span>' : ""}${j.soulseekWaiting ? ' <span class="badge pending">ждёт slsk</span>' : ""}<div class="dim">${esc(j.summaryReason || "")}</div></td>
+      <td class="dim">${j.tokensTotal || 0} tok</td>
       <td class="dim">${fmtDate(j.updatedAt)}</td>
       <td><button type="button" class="ghost" data-ropen="${esc(j.id)}">Разбор</button></td>
     </tr>`).join("");
-    root.innerHTML = `<table><thead><tr><th>ID</th><th>Трек</th><th>Тип</th><th>Статус</th><th>Расход</th><th>Обновлён</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+    root.innerHTML = `<table><thead><tr><th>ID</th><th>Трек</th><th>Тип / ветка</th><th>Статус</th><th>LLM</th><th>Обновлён</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
     root.querySelectorAll("[data-ropen]").forEach(btn => {
       btn.addEventListener("click", () => loadReplacementJobDetail(Number(btn.dataset.ropen)));
     });
@@ -762,8 +913,9 @@ async function runSoulseekDiagSearch() {
   try {
     const d = await api("/admin/api/soulseek/search", { method: "POST", body: JSON.stringify({ query: q }) });
     const items = d.items || [];
+    const statusLine = `<div class="dim">Статус поиска: <b>${esc(d.status || "?")}</b>${d.error ? ` · ${esc(d.error)}` : ""}</div>`;
     if (!items.length) {
-      box.innerHTML = `<p class="help">Ничего не найдено (или slskd не готов).</p>`;
+      box.innerHTML = statusLine + `<p class="help">Пустая выдача.</p>`;
       return;
     }
     const rows = items.slice(0, 20).map(it => `<tr>
@@ -773,9 +925,21 @@ async function runSoulseekDiagSearch() {
       <td>${esc(it.length_sec || "?")}s</td>
       <td>${it.has_free_upload_slot ? "free" : `q=${esc(it.queue_length)}`}</td>
     </tr>`).join("");
-    box.innerHTML = `<div class="dim">Найдено: ${items.length} (показаны первые 20)</div><table><thead><tr><th>Пир</th><th>Файл</th><th>Формат</th><th>Длит.</th><th>Слот</th></tr></thead><tbody>${rows}</tbody></table>`;
+    box.innerHTML = statusLine + `<div class="dim">Найдено: ${items.length} (показаны первые 20)</div><table><thead><tr><th>Пир</th><th>Файл</th><th>Формат</th><th>Длит.</th><th>Слот</th></tr></thead><tbody>${rows}</tbody></table>`;
   } catch (e) {
     box.innerHTML = `<p class="msg err">${esc(e.message)}</p>`;
+  }
+}
+
+async function healSoulseekUi(forceHard) {
+  const box = document.getElementById("slskResults");
+  if (box) box.innerHTML = `<p class="help">${forceHard ? "Перезапускаю демон slskd…" : "Отправляю команду переподключения…"}</p>`;
+  try {
+    const d = await api("/admin/api/soulseek/heal", { method: "POST", body: JSON.stringify({ forceHard }) });
+    if (box) box.innerHTML = `<div class="msg ${d.healed ? "ok" : "err"}">${esc(JSON.stringify(d))}</div>`;
+    setTimeout(loadReplacementMetrics, 4000);
+  } catch (e) {
+    if (box) box.innerHTML = `<p class="msg err">${esc(e.message)}</p>`;
   }
 }
 
@@ -1741,6 +1905,10 @@ document.getElementById("rState")?.addEventListener("change", loadReplacementJob
 document.getElementById("rKind")?.addEventListener("change", loadReplacementJobs);
 document.getElementById("rRefresh")?.addEventListener("click", loadReplacementJobs);
 document.getElementById("slskSearchBtn")?.addEventListener("click", runSoulseekDiagSearch);
+document.getElementById("slskReconnectBtn")?.addEventListener("click", () => healSoulseekUi(false));
+document.getElementById("slskHardBtn")?.addEventListener("click", () => healSoulseekUi(true));
+document.getElementById("rShowApplied")?.addEventListener("click", () => { const el = document.getElementById("rState"); if (el) el.value = "applied"; loadReplacementJobs(); });
+document.getElementById("rShowReview")?.addEventListener("click", () => { const el = document.getElementById("rState"); if (el) el.value = "review"; loadReplacementJobs(); });
 
 document.getElementById("qChips")?.addEventListener("click", ev => {
   const btn = ev.target.closest(".qchip");

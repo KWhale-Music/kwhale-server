@@ -70,6 +70,7 @@ services:
       EVENTS_RETENTION_DAYS: ${EVENTS_RETENTION_DAYS:-180}
       SLSKD_URL: ${SLSKD_URL:-http://slskd:5030/api/v0}
       SLSKD_API_KEY: ${SLSKD_API_KEY:-}
+      SLSKD_CONFIG_PATH: /etc/slskd/slskd.yml
       REPLACEMENT_CACHE_DIR: /data/replacement-cache
       UNCENSORED_STAGING_DIR: /data/uncensored
       REPLACEMENT_MODE: ${REPLACEMENT_MODE:-shadow}
@@ -77,6 +78,7 @@ services:
       - ./data/music:/data/music
       - ./data/app-releases:/data/app-releases
       - ./data/replacement-cache:/data/replacement-cache:ro
+      - ./data/slskd/config/slskd.yml:/etc/slskd/slskd.yml:ro
     networks:
       - default
     healthcheck:
@@ -141,8 +143,7 @@ services:
 
   slskd:
     profiles: ["replacement"]
-    image: slskd/slskd:0.22.2
-    user: "1000:1000"
+    image: slskd/slskd:0.26.2
     ports:
       - "2234:2234"
       - "127.0.0.1:5030:5030"
@@ -151,6 +152,9 @@ services:
       SLSKD_APP_DIR: /app/data
       SLSKD_SLSK_LISTEN_PORT: "2234"
       SLSKD_HTTP_PORT: "5030"
+      # Let .NET GC honor the container memory limit percentage (image sets an absolute 2 GiB hard limit)
+      DOTNET_GCHeapHardLimit: "0"
+      DOTNET_GCHeapHardLimitPercent: "75"
     volumes:
       - ./data/slskd/config/slskd.yml:/app/data/slskd.yml:ro
       - ./data/slskd/data:/app/data
@@ -160,11 +164,11 @@ services:
     networks:
       - default
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- --header=\"X-API-Key: ${SLSKD_API_KEY}\" http://127.0.0.1:5030/api/v0/application | grep -q '\"isLoggedIn\":true' || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- --header=\"X-API-Key: ${SLSKD_API_KEY}\" http://127.0.0.1:5030/api/v0/server | grep -q '\"isLoggedIn\":true' || exit 1"]
       interval: 30s
-      timeout: 5s
-      retries: 5
-      start_period: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 45s
     mem_limit: 512m
     pids_limit: 256
     restart: unless-stopped
@@ -191,8 +195,16 @@ services:
       SLSKD_URL: http://slskd:5030/api/v0
       SLSKD_DOWNLOADS_DIR: /data/slskd/downloads
       SLSKD_API_KEY: ${SLSKD_API_KEY:-}
+      SLSKD_CONFIG_PATH: /etc/slskd/slskd.yml
       REPLACEMENT_MODE: ${REPLACEMENT_MODE:-shadow}
       REPLACEMENT_ML_ENABLED: ${REPLACEMENT_ML_ENABLED:-false}
+      GIGAAM_MODEL_DIR: /data/replacement-cache/models/gigaam
+      GIGAAM_THREADS: ${GIGAAM_THREADS:-3}
+      GIGAAM_BATCH_SIZE: ${GIGAAM_BATCH_SIZE:-4}
+      SLSK_SEARCH_INTERVAL_S: ${SLSK_SEARCH_INTERVAL_S:-3.0}
+      SLSK_SEARCH_TIMEOUT_S: ${SLSK_SEARCH_TIMEOUT_S:-14.0}
+      SLSK_PEER_START_TIMEOUT_S: ${SLSK_PEER_START_TIMEOUT_S:-15.0}
+      SLSK_PEER_STALL_TIMEOUT_S: ${SLSK_PEER_STALL_TIMEOUT_S:-25.0}
       REPLACEMENT_NIGHT_ENABLED: ${REPLACEMENT_NIGHT_ENABLED:-false}
       REPLACEMENT_NIGHT_START_HOUR: ${REPLACEMENT_NIGHT_START_HOUR:-2}
       REPLACEMENT_NIGHT_END_HOUR: ${REPLACEMENT_NIGHT_END_HOUR:-7}
@@ -207,11 +219,12 @@ services:
       - ./data/uncensored:/data/uncensored
       - ./data/replacement-cache:/data/replacement-cache
       - ./data/slskd/downloads:/data/slskd/downloads:ro
+      - ./data/slskd/config/slskd.yml:/etc/slskd/slskd.yml:ro
     networks:
       - default
-    mem_limit: 2500m
-    memswap_limit: 4g
-    cpus: "3.0"
+    mem_limit: ${REPLACEMENT_MEM_LIMIT:-2500m}
+    memswap_limit: ${REPLACEMENT_MEMSWAP_LIMIT:-4g}
+    cpus: "${REPLACEMENT_CPUS:-3.0}"
     pids_limit: 512
     restart: unless-stopped
 

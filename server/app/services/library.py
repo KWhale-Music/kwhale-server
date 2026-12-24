@@ -425,6 +425,32 @@ async def rollback_track_version(
     staged = staging_dir() / f"rollback-{version_id}-{uuid.uuid4().hex[:8]}{ext}"
     shutil.copy2(arch_path, staged)
 
+    # Restore pre-replacement metadata (saved by engine_v3 in job.metrics.before_metadata)
+    # BEFORE finalize() tags the archived file and updates track_source_metadata.
+    if row.get("job_id") is not None:
+        try:
+            jrow = await db.fetch_one(
+                "SELECT metrics->'before_metadata' AS bm FROM replacement_jobs WHERE id = :jid",
+                {"jid": int(row["job_id"])},
+            )
+            bm = (jrow or {}).get("bm")
+            if isinstance(bm, dict) and bm.get("title") and bm.get("artists"):
+                from .identity import identity_hash as _identity_hash
+
+                ih = bm.get("identity_hash") or _identity_hash(str(bm["title"]), list(bm["artists"]))
+                await db.execute(
+                    """
+                    UPDATE tracks SET title = :t, artists = :a, album = :al, year = :yr,
+                        isrc = :isrc, identity_hash = :ih WHERE id = :i
+                    """,
+                    {
+                        "t": bm["title"], "a": list(bm["artists"]), "al": bm.get("album"),
+                        "yr": bm.get("year"), "isrc": bm.get("isrc"), "ih": ih, "i": track_id,
+                    },
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("rollback metadata restore skipped for track %s: %s", track_id, exc)
+
     replaced = await replace_track_file(
         track_id,
         staged,
