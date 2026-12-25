@@ -1,9 +1,9 @@
 # Vulkan encode-only stage (built on Ubuntu 22.04 with TRANSCRIBE_ENCODE_ONLY=1 so RNN-T decoder
 # never runs on prod). Override TCPP_IMAGE=kwhale-tcpp-vulkan:0.6.0-enconly on the prod host;
 # default uses an empty dir stage so CI/public builds stay self-contained without Vulkan build tools.
+ARG TCPP_IMAGE=tcpp_empty
 FROM ubuntu:22.04 AS tcpp_empty
 RUN mkdir -p /opt/tcpp
-ARG TCPP_IMAGE=tcpp_empty
 FROM ${TCPP_IMAGE} AS tcpp_runtime
 
 FROM python:3.12-slim
