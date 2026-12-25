@@ -600,3 +600,103 @@ async def test_apply_v3_updates_metadata_and_rollback_restores_it(v3db, tmp_path
         assert restored["title"] == "Song (speed up)" and restored["isrc"] is None, restored
     finally:
         await db.execute("DELETE FROM tracks WHERE id = :t", {"t": tid})
+
+
+@pytest.mark.asyncio
+async def test_execute_pool_phase_routes_downloads_strictly_to_matching_adapter(v3db, tmp_path: Path, monkeypatch) -> None:
+    """Each download worker must only pull candidates belonging to its own source adapter."""
+    from types import SimpleNamespace
+
+    from app.services.replacement.connectors_v3 import DownloadOutcome, SearchOutcome, SourceHealth
+
+    rows = await db.execute_returning(
+        "INSERT INTO tracks (title, artists, duration_sec, last_seen_at) VALUES ('Route Test', ARRAY['Art'], 150, NOW()) RETURNING id"
+    )
+    tid = int(rows[0]["id"])
+    jrows = await db.execute_returning(
+        "INSERT INTO replacement_jobs (track_id, kind, state) VALUES (:t, 'censored', 'queued') RETURNING id",
+        {"t": tid},
+    )
+    jid = int(jrows[0]["id"])
+
+    v1 = tmp_path / "v1.mp3"
+    v1.write_bytes(b"v1-audio")
+    cand_files: dict[str, Path] = {}
+    for name in ("vk", "soundcloud"):
+        p = tmp_path / f"{name}.mp3"
+        p.write_bytes(f"{name}-audio".encode())
+        cand_files[name] = p
+
+    seen_by_adapter: dict[str, list[str]] = {"soulseek": [], "vk": [], "soundcloud": []}
+
+    class _FakeAdapter:
+        def __init__(self, name: str, kind: str, items: list[dict[str, Any]]) -> None:
+            self.name = name
+            self.kind = kind
+            self._items = items
+
+        async def health(self) -> SourceHealth:
+            return SourceHealth(status="ok", logged_in=True, latency_ms=1)
+
+        async def search(self, query: str, **kw: Any) -> SearchOutcome:
+            return SearchOutcome(status="ok", items=self._items, raw_count=len(self._items), complete=True, elapsed_s=0.01)
+
+        async def download(self, item: dict[str, Any], staging_dir: Path, budget_s: float = 30.0) -> DownloadOutcome:
+            seen_by_adapter[self.name].append(str(item.get("source")))
+            if item.get("source") != self.name:
+                return DownloadOutcome(status="failed", error=f"cross_adapter:{self.name}_got_{item.get('source')}")
+            p = cand_files[self.name]
+            sha = f"sha-{self.name}-{item['external_ref']}"
+            return DownloadOutcome(status="ok", path=str(p), sha256=sha, size_bytes=p.stat().st_size, duration_sec=150.0, bitrate_kbps=320, codec="mp3")
+
+    class _FakeRunner:
+        batch_size = 4
+        stats = {"batches": 0, "computed": 0, "cache_hits": 0}
+
+        async def get_or_encode(self, files: list[dict[str, Any]], work_dir: Path, cancel_check=None) -> dict[str, Any]:
+            return {}
+
+    class _FakeStore:
+        pass
+
+    async def _fake_analyze(path: Path, sha: str) -> Any:
+        return SimpleNamespace(decode_ok=True, verdict="not_lossless", noise_fake=False, codec="mp3", bitrate_kbps=320, to_dict=lambda: {"verdict": "not_lossless"})
+
+    adapters = [
+        _FakeAdapter("soulseek", "p2p", []),
+        _FakeAdapter("vk", "http_stream", [
+            {"source": "vk", "external_ref": f"vk-{i}", "title": "Route Test", "artists": ["Art"], "duration_sec": 150, "ext": "mp3", "origin": {}}
+            for i in range(4)
+        ]),
+        _FakeAdapter("soundcloud", "http_stream", [
+            {"source": "soundcloud", "external_ref": f"sc-{i}", "title": "Route Test", "artists": ["Art"], "duration_sec": 150, "ext": "m4a", "origin": {}}
+            for i in range(4)
+        ]),
+    ]
+
+    try:
+        ctx = E.V3Context(
+            job={"id": jid, "batch_no": 0}, job_id=jid, track_id=tid, kind="censored", shadow=False,
+            track={"id": tid, "title": "Route Test", "artists": ["Art"], "duration_sec": 150},
+            v1_path=v1, v1_sha="sha-v1", work_dir=tmp_path / "work", staging_dir=tmp_path / "stage",
+            store=_FakeStore(), runner=_FakeRunner(), report={},
+        )
+        ctx.work_dir.mkdir(parents=True, exist_ok=True)
+        ctx.staging_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(ctx, "analyze_lossless", _fake_analyze)
+
+        async def _eval(db_id, item, path, dl, la):
+            return {"passed": False, "label": "same_censored", "reasons": ["test"], "already_recorded": False}
+
+        ref = {"ref_duration_s": 150.0, "clean_query": {"artist_title_q": "Art Route Test", "title_only_q": "Route Test", "title": "Route Test", "artist": "Art"}}
+        res = await E._execute_pool_phase(
+            ctx, mode="uncensored", ref=ref, adapters=adapters,
+            evaluate_fn=_eval, stop_rule=lambda passers: False, phase_report={}, phase_key="uncens_phase",
+        )
+        assert seen_by_adapter["soulseek"] == [], f"soulseek must not pull foreign items: {seen_by_adapter}"
+        assert seen_by_adapter["vk"] == ["vk"] * 4, seen_by_adapter
+        assert seen_by_adapter["soundcloud"] == ["soundcloud"] * 4, seen_by_adapter
+        assert res["download_failed"] == 0, res
+        assert res["downloaded_ok"] == 8, res
+    finally:
+        await db.execute("DELETE FROM tracks WHERE id = :t", {"t": tid})

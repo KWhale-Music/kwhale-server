@@ -721,9 +721,18 @@ async def _execute_pool_phase(
         db_id = await _insert_pool_row(ctx.job_id, batch_no, item, float(item.get("priority_score") or 0.0))
         entries.append({"item": item, "db_id": db_id})
 
-    dl_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    dl_queues: dict[str, asyncio.Queue[dict[str, Any]]] = {a.name: asyncio.Queue() for a in adapters}
+    unrouted_sources = 0
     for e in entries:
-        dl_q.put_nowait(e)
+        src_name = str(e["item"].get("source") or "")
+        q = dl_queues.get(src_name)
+        if q is not None:
+            q.put_nowait(e)
+        else:
+            unrouted_sources += 1
+            await _update_cand_row(int(e["db_id"]), download_status="failed", reject_reason=f"no_adapter_for_source:{src_name}")
+    if unrouted_sources:
+        log.warning("job %s batch %s: %d pool entries had no matching download adapter", ctx.job_id, batch_no, unrouted_sources)
     ready_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=4)
     stop_dl = asyncio.Event()
     budget = int(settings.replacement_download_budget)
@@ -745,14 +754,18 @@ async def _execute_pool_phase(
 
     async def _dl_worker(a: Any) -> None:
         is_soul = getattr(a, "kind", "") == "p2p"
+        my_q = dl_queues[a.name]
         while not stop_dl.is_set():
             try:
-                entry = dl_q.get_nowait()
+                entry = my_q.get_nowait()
             except asyncio.QueueEmpty:
                 return
             item = entry["item"]
             db_id = entry["db_id"]
             src = item["source"]
+            if src != a.name:
+                log.error("dl_worker %s received mismatched source %s (db_id=%s)", a.name, src, db_id)
+                continue
             try:
                 h = await a.health()
                 if h.status != "ok":
