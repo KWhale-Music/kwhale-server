@@ -181,9 +181,18 @@ async def test_nightly_quality_enqueue_limits_priorities_and_cooldowns(monkeypat
         # but user_queue_busy is checked before limit.
         assert r3["reason"] == "user_queue_busy" and r3["enqueued"] == 0, r3
 
-        # Claim-side night gating: quality_scan never claimed when allow_quality_scan=False
+        # Claim-side night gating: when allow_queued=False no queued job is claimed;
+        # applying jobs still finish even outside the window.
+        assert await _claim_next_job(allow_queued=False) is None
         job_no_qs = await _claim_next_job(allow_quality_scan=False)
         assert job_no_qs is None or job_no_qs["kind"] != "quality_scan"
+        await db.execute(
+            "INSERT INTO replacement_jobs (track_id, kind, state, priority, run_after) "
+            "VALUES (:t, 'censored', 'applying', 10, NOW())",
+            {"t": t5},
+        )
+        job_applying = await _claim_next_job(allow_queued=False)
+        assert job_applying is not None and job_applying["state"] == "applying"
     finally:
         await _del_tracks(t_ids)
 

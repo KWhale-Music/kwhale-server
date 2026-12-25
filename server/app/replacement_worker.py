@@ -2,6 +2,7 @@
 
 Handles:
   * censorship/quality/wrong_version job polling from replacement_jobs
+    (gated by the configured night window when REPLACEMENT_NIGHT_ENABLED=true)
   * startup recovery of jobs interrupted by container restarts/deploys
   * nightly quality_scan scheduling (night window, idle user queue, nightly limit)
   * slskd watchdog & startup transfer reconciliation
@@ -78,8 +79,11 @@ async def _recover_interrupted_jobs(*, max_idle_minutes: int | None = None) -> i
     return len(rows)
 
 
-async def _claim_next_job(allow_quality_scan: bool = True) -> dict[str, Any] | None:
-    # Approved / applying jobs take precedence over queued discovery jobs
+async def _claim_next_job(
+    allow_queued: bool = True,
+    allow_quality_scan: bool | None = None,
+) -> dict[str, Any] | None:
+    # Approved / applying jobs take precedence and finish regardless of the night window
     row = await db.fetch_one(
         """
         SELECT * FROM replacement_jobs
@@ -90,6 +94,10 @@ async def _claim_next_job(allow_quality_scan: bool = True) -> dict[str, Any] | N
     )
     if row:
         return row
+    if not allow_queued:
+        return None
+    if allow_quality_scan is None:
+        allow_quality_scan = True
     return await db.fetch_one(
         """
         SELECT * FROM replacement_jobs
@@ -112,7 +120,8 @@ async def _watchdog_loop(soul_adapter: SoulseekAdapter, stop_event: asyncio.Even
                 "replacement_worker",
                 "ok",
                 f"mode={settings.replacement_mode} engine=v3 soulseek={h} "
-                f"heals={soul_adapter.heal_counters} night={settings.replacement_night_enabled}",
+                f"heals={soul_adapter.heal_counters} night={settings.replacement_night_enabled} "
+                f"window={settings.replacement_night_start_hour:02d}-{settings.replacement_night_end_hour:02d}UTC+{settings.replacement_night_utc_offset_hours:g}",
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("watchdog tick error: %s", exc)
@@ -198,10 +207,11 @@ async def run() -> None:
                     last_reap_check = now_mono
                     await _recover_interrupted_jobs(max_idle_minutes=90)
 
-                allow_qs = bool(settings.replacement_night_enabled) and night.is_night_window(
-                    datetime.now(UTC)
-                )
-                job = await _claim_next_job(allow_quality_scan=allow_qs)
+                night_on = bool(settings.replacement_night_enabled)
+                in_window = night.is_night_window(datetime.now(UTC)) if night_on else False
+                allow_queued = in_window if night_on else True
+                allow_qs = in_window if night_on else False
+                job = await _claim_next_job(allow_queued=allow_queued, allow_quality_scan=allow_qs)
                 if job is not None:
                     log.info(
                         "processing job id=%s track=%s kind=%s state=%s shadow=%s",
