@@ -1442,8 +1442,8 @@ async def process_job_v3(job: dict[str, Any], soul_adapter: SoulseekAdapter | No
         # RAM guard: never start heavy encoder when host or container budget is too tight
         import os as _os
 
-        min_host = float(_os.environ.get("REPLACEMENT_MIN_HOST_AVAIL_MB", "3200"))
-        min_cg = float(_os.environ.get("REPLACEMENT_MIN_CGROUP_RAM_MB", "3500"))
+        min_host = float(_os.environ.get("REPLACEMENT_MIN_HOST_AVAIL_MB", "1500"))
+        min_cg = float(_os.environ.get("REPLACEMENT_MIN_CGROUP_RAM_MB", "1200"))
         ram_block = ram_guard_blocker(min_host, min_cg)
         if ram_block is not None:
             ctx.report["ram_wait"] = ram_block

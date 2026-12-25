@@ -1,9 +1,20 @@
+# Vulkan encode-only stage (built on Ubuntu 22.04 with TRANSCRIBE_ENCODE_ONLY=1 so RNN-T decoder
+# never runs on prod). Override TCPP_IMAGE=kwhale-tcpp-vulkan:0.6.0-enconly on the prod host;
+# default uses an empty dir stage so CI/public builds stay self-contained without Vulkan build tools.
+FROM ubuntu:22.04 AS tcpp_empty
+RUN mkdir -p /opt/tcpp
+ARG TCPP_IMAGE=tcpp_empty
+FROM ${TCPP_IMAGE} AS tcpp_runtime
+
 FROM python:3.12-slim
 
 ARG PIP_PROXY=
 RUN apt-get update && apt-get install -y --no-install-recommends \
       curl ca-certificates unzip zip libchromaprint-tools ffmpeg flac time \
+      libvulkan1 mesa-vulkan-drivers libgomp1 \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+COPY --from=tcpp_runtime /opt/tcpp /opt/tcpp
 
 # bun is needed when the replacement worker invokes yt-dlp/SoundCloud connectors
 ARG BUN_ALL_PROXY=

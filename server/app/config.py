@@ -325,6 +325,18 @@ class Settings:
             )
         )
     )
+    tcpp_lib_dir: Path = field(
+        default_factory=lambda: Path(_env("TCPP_LIB_DIR", "/opt/tcpp"))
+    )
+    tcpp_model_path: str = field(
+        default_factory=lambda: _env(
+            "TCPP_MODEL_PATH",
+            "/data/tcpp/gigaam-multilingual-v2-e2e-rnnt-F16.gguf",
+        )
+    )
+    tcpp_device_index: int = field(
+        default_factory=lambda: _env_int("TCPP_DEVICE_INDEX", 0)
+    )
     gigaam_threads: int = field(default_factory=lambda: max(1, _env_int("GIGAAM_THREADS", 3)))
     gigaam_batch_size: int = field(default_factory=lambda: max(1, _env_int("GIGAAM_BATCH_SIZE", 4)))
     gigaam_min_bg_cos: float = field(

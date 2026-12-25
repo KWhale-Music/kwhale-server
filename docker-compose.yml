@@ -182,6 +182,7 @@ services:
       args:
         PIP_PROXY: ${PIP_PROXY:-}
         BUN_ALL_PROXY: ${BUN_ALL_PROXY:-}
+        TCPP_IMAGE: ${TCPP_IMAGE:-tcpp_empty}
     depends_on:
       postgres:
         condition: service_healthy
@@ -199,6 +200,9 @@ services:
       REPLACEMENT_MODE: ${REPLACEMENT_MODE:-shadow}
       REPLACEMENT_ML_ENABLED: ${REPLACEMENT_ML_ENABLED:-false}
       GIGAAM_MODEL_DIR: /data/replacement-cache/models/gigaam
+      TCPP_LIB_DIR: ${TCPP_LIB_DIR:-/opt/tcpp}
+      TCPP_MODEL_PATH: ${TCPP_MODEL_PATH:-/data/tcpp/gigaam-multilingual-v2-e2e-rnnt-F16.gguf}
+      TCPP_DEVICE_INDEX: ${TCPP_DEVICE_INDEX:-0}
       GIGAAM_THREADS: ${GIGAAM_THREADS:-3}
       GIGAAM_BATCH_SIZE: ${GIGAAM_BATCH_SIZE:-4}
       SLSK_SEARCH_INTERVAL_S: ${SLSK_SEARCH_INTERVAL_S:-3.0}
@@ -206,10 +210,12 @@ services:
       SLSK_PEER_START_TIMEOUT_S: ${SLSK_PEER_START_TIMEOUT_S:-15.0}
       SLSK_PEER_STALL_TIMEOUT_S: ${SLSK_PEER_STALL_TIMEOUT_S:-25.0}
       REPLACEMENT_NIGHT_ENABLED: ${REPLACEMENT_NIGHT_ENABLED:-false}
-      REPLACEMENT_NIGHT_START_HOUR: ${REPLACEMENT_NIGHT_START_HOUR:-2}
-      REPLACEMENT_NIGHT_END_HOUR: ${REPLACEMENT_NIGHT_END_HOUR:-7}
+      REPLACEMENT_NIGHT_START_HOUR: ${REPLACEMENT_NIGHT_START_HOUR:-22}
+      REPLACEMENT_NIGHT_END_HOUR: ${REPLACEMENT_NIGHT_END_HOUR:-0}
       REPLACEMENT_NIGHT_UTC_OFFSET_HOURS: ${REPLACEMENT_NIGHT_UTC_OFFSET_HOURS:-3}
       REPLACEMENT_QUALITY_NIGHT_LIMIT: ${REPLACEMENT_QUALITY_NIGHT_LIMIT:-40}
+      REPLACEMENT_MIN_HOST_AVAIL_MB: ${REPLACEMENT_MIN_HOST_AVAIL_MB:-1500}
+      REPLACEMENT_MIN_CGROUP_RAM_MB: ${REPLACEMENT_MIN_CGROUP_RAM_MB:-1200}
       TORCH_HOME: /data/replacement-cache/models/torch
       HF_HOME: /data/replacement-cache/models/hf
       DB_POOL_SIZE: 3
@@ -220,10 +226,11 @@ services:
       - ./data/replacement-cache:/data/replacement-cache
       - ./data/slskd/downloads:/data/slskd/downloads:ro
       - ./data/slskd/config/slskd.yml:/etc/slskd/slskd.yml:ro
+      - ${TCPP_MODELS_HOST_DIR:-./data/replacement-cache/models/tcpp}:/data/tcpp:ro
     networks:
       - default
-    mem_limit: ${REPLACEMENT_MEM_LIMIT:-2500m}
-    memswap_limit: ${REPLACEMENT_MEMSWAP_LIMIT:-4g}
+    mem_limit: ${REPLACEMENT_MEM_LIMIT:-2000m}
+    memswap_limit: ${REPLACEMENT_MEMSWAP_LIMIT:-2500m}
     cpus: "${REPLACEMENT_CPUS:-3.0}"
     pids_limit: 512
     restart: unless-stopped

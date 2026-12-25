@@ -78,6 +78,19 @@ def test_night_window_math_msk() -> None:
     assert night.is_night_window(
         datetime(2026, 12, 22, 23, 30), start_hour=2, end_hour=7, utc_offset_hours=3
     )
+    # 22:00-00:00 MSK (wrap-around midnight window: 19:00-21:00 UTC)
+    assert night.is_night_window(
+        datetime(2026, 12, 22, 19, 30, tzinfo=UTC), start_hour=22, end_hour=0, utc_offset_hours=3
+    )
+    assert night.is_night_window(
+        datetime(2026, 12, 22, 20, 59, tzinfo=UTC), start_hour=22, end_hour=0, utc_offset_hours=3
+    )
+    assert not night.is_night_window(
+        datetime(2026, 12, 22, 21, 0, tzinfo=UTC), start_hour=22, end_hour=0, utc_offset_hours=3
+    )
+    assert not night.is_night_window(
+        datetime(2026, 12, 22, 18, 59, tzinfo=UTC), start_hour=22, end_hour=0, utc_offset_hours=3
+    )
     ws = night.current_night_start_utc(
         datetime(2026, 12, 23, 1, 0, tzinfo=UTC), start_hour=2, utc_offset_hours=3
     )

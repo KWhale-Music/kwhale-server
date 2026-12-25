@@ -201,6 +201,23 @@ def _synthetic_embedding_sequence(rng: np.random.Generator, seconds: float, seed
     return frames / np.linalg.norm(frames, axis=1, keepdims=True)
 
 
+def test_curve_caps_drop_threshold_at_014_without_false_positives() -> None:
+    rng = np.random.default_rng(7)
+    n = 400
+    base = np.tile(np.array([1.0] + [0.0] * 127, dtype=np.float32), (n, 1))
+    # Add large background jitter (~0.08 MAD) + one real dip to 0.55 around 20s-24s
+    noise = rng.normal(0.0, 0.25, size=(n, 128)).astype(np.float32)
+    noise[:, 0] = 0.0
+    v1 = base.copy()
+    cand = base + noise
+    cand[100:130, 0] = 0.35
+    cand[100:130, 1] = 0.9
+    curve = V.compute_curve(v1, cand, dt=0.04)
+    assert curve["params"]["drop_threshold_cap"] == 0.14
+    assert curve["params"]["drop_threshold"] <= 0.14
+    assert curve["params"]["drop_threshold_raw"] >= 0.08
+
+
 def test_curve_and_decisions_distinguish_uncensored_same_censored_and_other() -> None:
     rng = np.random.default_rng(42)
     dur = 120.0

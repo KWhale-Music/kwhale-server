@@ -710,8 +710,9 @@ async def _text_input(track_id: int) -> str | None:
     tags = row.get("tags") or {}
     if isinstance(tags, dict) and tags and not row.get("subgenres"):
         parts.append("Теги: " + " ".join(str(k) for k in tags))
+    # Remove 1200-char lyrics truncation so embeddings use full lyrics within -c 2048
     if row.get("lyrics"):
-        parts.append("Текст: " + str(row["lyrics"])[:1200])
+        parts.append("Текст: " + str(row["lyrics"]))
     text = " | ".join(p.strip() for p in parts if p and str(p).strip())
     return text or None
 

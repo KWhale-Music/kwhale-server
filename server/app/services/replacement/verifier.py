@@ -34,6 +34,8 @@ PARAMS_VERSION = "gigaam-ssl-v1"
 GIGAAM_CKPT_NAME = "multilingual_v2_ssl.ckpt"
 GIGAAM_CKPT_MD5 = "ea8a54fb545b2e0f89a7f23dd9bcd807"
 GIGAAM_CKPT_URL = f"https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/{GIGAAM_CKPT_NAME}"
+GIGAAM_ONNX_W8_NAME = "multilingual_v2_ssl_encoder_w8.onnx"
+GIGAAM_ONNX_META_NAME = "gigaam_ssl_meta.json"
 
 CancelCheck = Callable[[], Awaitable[bool]]
 
@@ -165,7 +167,9 @@ def compute_curve(
     t_arr = np.array(t_kept, dtype=np.float64)
     med = float(np.median(cos_arr))
     mad_sig = float(1.4826 * np.median(np.abs(cos_arr - med)))
-    drop_thr = max(4.0 * mad_sig, 0.08)
+    drop_thr_raw = max(4.0 * mad_sig, 0.08)
+    drop_thr_cap = 0.14
+    drop_thr = min(drop_thr_raw, drop_thr_cap)
     thr = med - drop_thr
 
     below = cos_arr < thr
@@ -211,6 +215,8 @@ def compute_curve(
         "params": {
             "dt_s": dt, "window_s": 1.0, "hop_s": 0.2, "residual_tolerance_s": 0.2,
             "median_cos": round(med, 4), "mad_sigma": round(mad_sig, 4),
+            "drop_threshold_raw": round(drop_thr_raw, 4),
+            "drop_threshold_cap": drop_thr_cap,
             "drop_threshold": round(drop_thr, 4), "cos_threshold": round(thr, 4),
             "global_lag_s": round(best_lg, 3), "min_interval_s": 0.3, "merge_gap_s": 0.5,
         },
@@ -588,6 +594,33 @@ def ensure_model_ckpt(model_dir: Path | None = None) -> Path:
         part.unlink(missing_ok=True)
 
 
+def resolve_model_artifacts(model_dir: Path | None = None) -> dict[str, Any]:
+    """Select verified encoder backend: tcpp_vulkan (RX 550) -> ONNX W8 (CPU) -> PyTorch fp32."""
+    tcpp_lib = Path(settings.tcpp_lib_dir)
+    tcpp_model = Path(settings.tcpp_model_path) if settings.tcpp_model_path else None
+    if (
+        tcpp_model is not None
+        and (tcpp_lib / "libtranscribe.so").is_file()
+        and tcpp_model.is_file()
+    ):
+        return {
+            "backend": "tcpp_vulkan",
+            "tcpp_lib_dir": tcpp_lib,
+            "tcpp_model_path": tcpp_model,
+            "tcpp_device_index": int(settings.tcpp_device_index),
+            "onnx_path": None,
+            "meta_path": None,
+            "ckpt_path": None,
+        }
+    mdir = Path(model_dir) if model_dir is not None else Path(settings.gigaam_model_dir)
+    onnx_w8 = mdir / GIGAAM_ONNX_W8_NAME
+    meta = mdir / GIGAAM_ONNX_META_NAME
+    if onnx_w8.is_file() and meta.is_file():
+        return {"backend": "onnx_w8", "onnx_path": onnx_w8, "meta_path": meta, "ckpt_path": None}
+    ckpt = ensure_model_ckpt(mdir)
+    return {"backend": "torch_fp32", "onnx_path": None, "meta_path": None, "ckpt_path": ckpt}
+
+
 class GigaAMRunner:
     def __init__(
         self,
@@ -601,15 +634,15 @@ class GigaAMRunner:
         self.threads = max(1, int(threads or settings.gigaam_threads))
         self.batch_size = max(1, int(batch_size or settings.gigaam_batch_size))
         self.stats = {"cache_hits": 0, "computed": 0, "batches": 0, "inference_s_total": 0.0, "model_load_s_total": 0.0, "max_peak_rss_mb": 0.0}
-        self._ckpt_resolved: Path | None = None
+        self._artifacts: dict[str, Any] | None = None
 
-    async def _ckpt(self) -> Path:
+    async def _ckpt_or_onnx(self) -> dict[str, Any]:
         if self.ckpt_path and self.ckpt_path.is_file():
-            return self.ckpt_path
-        if self._ckpt_resolved and self._ckpt_resolved.is_file():
-            return self._ckpt_resolved
-        self._ckpt_resolved = await asyncio.to_thread(ensure_model_ckpt)
-        return self._ckpt_resolved
+            return {"backend": "torch_fp32", "onnx_path": None, "meta_path": None, "ckpt_path": self.ckpt_path}
+        if self._artifacts is not None:
+            return self._artifacts
+        self._artifacts = await asyncio.to_thread(resolve_model_artifacts)
+        return self._artifacts
 
     async def get_or_encode(
         self,
@@ -646,7 +679,7 @@ class GigaAMRunner:
             to_compute.append({"sha": sha, "wav_path": dst_wav, "env": env, "dec": dec})
 
         if to_compute:
-            ckpt = await self._ckpt()
+            artifacts = await self._ckpt_or_onnx()
             tmp_dir = work_dir / f"emb_batch_{uuid.uuid4().hex[:8]}"
             tmp_dir.mkdir(parents=True, exist_ok=True)
             try:
@@ -654,7 +687,7 @@ class GigaAMRunner:
                     if cancel_check and await cancel_check():
                         raise asyncio.CancelledError("job cancelled during embedding")
                     chunk = to_compute[start:start + self.batch_size]
-                    batch = await self._run_one_batch(ckpt, chunk, tmp_dir)
+                    batch = await self._run_one_batch(artifacts, chunk, tmp_dir)
                     for item in chunk:
                         sha = item["sha"]
                         npz_path = Path(batch["paths"][sha])
@@ -690,7 +723,7 @@ class GigaAMRunner:
         return out
 
     async def _run_one_batch(
-        self, ckpt: Path, chunk: list[dict[str, Any]], tmp_dir: Path
+        self, artifacts: dict[str, Any], chunk: list[dict[str, Any]], tmp_dir: Path
     ) -> dict[str, Any]:
         batch_id = uuid.uuid4().hex[:8]
         manifest_path = tmp_dir / f"manifest_{batch_id}.json"
@@ -700,7 +733,13 @@ class GigaAMRunner:
             for item in chunk
         }
         spec = {
-            "ckpt_path": str(ckpt),
+            "backend": artifacts.get("backend"),
+            "tcpp_lib_dir": str(artifacts["tcpp_lib_dir"]) if artifacts.get("tcpp_lib_dir") else None,
+            "tcpp_model_path": str(artifacts["tcpp_model_path"]) if artifacts.get("tcpp_model_path") else None,
+            "tcpp_device_index": artifacts.get("tcpp_device_index", 0),
+            "ckpt_path": str(artifacts["ckpt_path"]) if artifacts.get("ckpt_path") else None,
+            "onnx_path": str(artifacts["onnx_path"]) if artifacts.get("onnx_path") else None,
+            "meta_path": str(artifacts["meta_path"]) if artifacts.get("meta_path") else None,
             "threads": self.threads,
             "result_json": str(result_json),
             "files": [
@@ -715,6 +754,10 @@ class GigaAMRunner:
         env["PYTHONPATH"] = parent_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         env["OMP_NUM_THREADS"] = str(self.threads)
         env["MKL_NUM_THREADS"] = str(self.threads)
+        if artifacts.get("backend") == "tcpp_vulkan" and artifacts.get("tcpp_lib_dir"):
+            ld = str(artifacts["tcpp_lib_dir"])
+            env["LD_LIBRARY_PATH"] = ld + (os.pathsep + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+            env["TRANSCRIBE_ENCODE_ONLY"] = "1"
 
         cmd = [sys.executable, "-m", "app.services.replacement.gigaam_encode_subproc", "--manifest", str(manifest_path)]
         if shutil.which("nice"):
