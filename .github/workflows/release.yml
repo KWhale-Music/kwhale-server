@@ -164,22 +164,24 @@ jobs:
             CHANNEL_TAG="beta"
             PRE_FLAG="--prerelease"
           fi
-          NOTES="Prebuilt Docker images (GHCR):
-- \`ghcr.io/kwhale-music/kwhale-server:${TAG}\` (alias \`:${CHANNEL_TAG}\`)
-- \`ghcr.io/kwhale-music/kwhale-dsp:${TAG}\` (alias \`:${CHANNEL_TAG}\`)
-- \`ghcr.io/kwhale-music/kwhale-replacement:${TAG}\` (alias \`:${CHANNEL_TAG}\`)
-
-Update with CLI:
-\`\`\`bash
-kwhale update --check
-kwhale update
-\`\`\`"
+          {
+            echo "Prebuilt Docker images (GHCR):"
+            echo "- \`ghcr.io/kwhale-music/kwhale-server:${TAG}\` (alias \`:${CHANNEL_TAG}\`)"
+            echo "- \`ghcr.io/kwhale-music/kwhale-dsp:${TAG}\` (alias \`:${CHANNEL_TAG}\`)"
+            echo "- \`ghcr.io/kwhale-music/kwhale-replacement:${TAG}\` (alias \`:${CHANNEL_TAG}\`)"
+            echo ""
+            echo "Update with CLI:"
+            echo "\`\`\`bash"
+            echo "kwhale update --check"
+            echo "kwhale update"
+            echo "\`\`\`"
+          } > release-notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/kwhale-linux-x86_64 dist/SHA256SUMS --clobber
           else
             gh release create "$TAG" dist/kwhale-linux-x86_64 dist/SHA256SUMS \
               --title "$TAG" \
-              --notes "$NOTES" \
+              --notes-file release-notes.md \
               --generate-notes \
               $PRE_FLAG
           fi
