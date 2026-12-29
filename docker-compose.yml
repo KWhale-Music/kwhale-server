@@ -19,7 +19,7 @@ services:
     restart: unless-stopped
 
   api:
-    image: kwhale-server-rs:latest
+    image: ${KWHALE_SERVER_IMAGE:-ghcr.io/kwhale-music/kwhale-server:${KWHALE_IMAGE_TAG:-latest}}
     user: "${KWHALE_CONTAINER_USER:-10001:10001}"
     build:
       context: .
@@ -77,7 +77,7 @@ services:
     restart: unless-stopped
 
   indexer:
-    image: kwhale-server-rs:latest
+    image: ${KWHALE_SERVER_IMAGE:-ghcr.io/kwhale-music/kwhale-server:${KWHALE_IMAGE_TAG:-latest}}
     user: "${KWHALE_CONTAINER_USER:-10001:10001}"
     depends_on:
       api:
@@ -102,7 +102,7 @@ services:
     restart: unless-stopped
 
   downloader:
-    image: kwhale-server-rs:latest
+    image: ${KWHALE_SERVER_IMAGE:-ghcr.io/kwhale-music/kwhale-server:${KWHALE_IMAGE_TAG:-latest}}
     user: "${KWHALE_CONTAINER_USER:-10001:10001}"
     depends_on:
       postgres:
@@ -128,7 +128,7 @@ services:
     restart: unless-stopped
 
   dsp:
-    image: kwhale-dsp:latest
+    image: ${KWHALE_DSP_IMAGE:-ghcr.io/kwhale-music/kwhale-dsp:${KWHALE_IMAGE_TAG:-latest}}
     build:
       context: ./server-rs/dsp
       dockerfile: Dockerfile.dsp
@@ -179,7 +179,7 @@ services:
 
   replacement:
     profiles: ["replacement"]
-    image: kwhale-replacement-rs:latest
+    image: ${KWHALE_REPLACEMENT_IMAGE:-ghcr.io/kwhale-music/kwhale-replacement:${KWHALE_IMAGE_TAG:-latest}}
     user: "${KWHALE_CONTAINER_USER:-10001:10001}"
     build:
       context: .

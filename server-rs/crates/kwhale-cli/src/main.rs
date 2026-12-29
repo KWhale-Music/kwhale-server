@@ -5,7 +5,6 @@ use clap::{Parser, Subcommand};
 use kwhale_cli::adopt::{AdoptOptions, cmd_adopt};
 use kwhale_cli::compose::{
     cmd_down, cmd_health, cmd_logs, cmd_migrate, cmd_restart, cmd_status, cmd_uninstall, cmd_up,
-    cmd_update,
 };
 use kwhale_cli::doctor::cmd_doctor;
 use kwhale_cli::dr::{RestoreOptions, cmd_backup, cmd_restore};
@@ -17,6 +16,7 @@ use kwhale_cli::models::{
 };
 use kwhale_cli::render::{ApplyOptions, cmd_apply, cmd_render};
 use kwhale_cli::slskd_share::cmd_sync_slskd_share;
+use kwhale_cli::updater::{UpdateOptions, cmd_update_versioned};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -141,8 +141,23 @@ enum Command {
         #[arg(long)]
         skip_health_wait: bool,
     },
-    /// Update KWhale images/stack safely with pre-backup.
+    /// Check or apply SemVer updates for KWhale server (GHCR / git tags) and Android APK.
     Update {
+        /// Only check for newer releases without downloading or applying.
+        #[arg(long)]
+        check: bool,
+        /// Target component to update (`all`, `server`, or `apk`).
+        #[arg(long, default_value = "all")]
+        only: String,
+        /// Override release channel (`stable` or `beta`).
+        #[arg(long)]
+        channel: Option<String>,
+        /// Override server update mode (`image` or `source`).
+        #[arg(long)]
+        mode: Option<String>,
+        /// Pin/rollback server to an explicit release tag (e.g. `v3.0.0-beta.1`).
+        #[arg(long)]
+        version: Option<String>,
         #[arg(long)]
         no_backup: bool,
         #[arg(long)]
@@ -306,10 +321,30 @@ async fn main() -> Result<()> {
             .await
         }
         Command::Update {
+            check,
+            only,
+            channel,
+            mode,
+            version,
             no_backup,
             no_build,
-            yes: _,
-        } => cmd_update(dir, no_backup, no_build).await,
+            yes,
+        } => {
+            cmd_update_versioned(
+                dir,
+                &UpdateOptions {
+                    check_only: check,
+                    only,
+                    channel_override: channel,
+                    mode_override: mode,
+                    version_pin: version,
+                    no_backup,
+                    no_build,
+                    yes,
+                },
+            )
+            .await
+        }
         Command::Uninstall {
             purge_data,
             yes,

@@ -30,6 +30,7 @@ pub struct KwhaleConfig {
     pub replacement: ReplacementConfig,
     pub models: ModelsConfig,
     pub systemd: SystemdConfig,
+    pub updates: UpdatesConfig,
     pub extra_env: BTreeMap<String, String>,
 }
 
@@ -216,6 +217,23 @@ pub struct SystemdConfig {
     pub backup_retention_days: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    pub enabled: bool,
+    /// `"image"` pulls prebuilt GHCR images; `"source"` checks out git tags and builds locally.
+    pub mode: String,
+    /// `"stable"` ignores prereleases; `"beta"` includes prereleases (`vX.Y.Z-beta.N`).
+    pub channel: String,
+    pub server_repo: String,
+    pub image_registry: String,
+    pub image_tag: String,
+    pub apk_repo: String,
+    pub apk_enabled: bool,
+    pub apk_channel: String,
+    pub github_token_env: String,
+}
+
 impl Default for ProjectConfig {
     fn default() -> Self {
         Self {
@@ -394,9 +412,26 @@ impl Default for SystemdConfig {
             enabled: true,
             backup_schedule: "*-*-* 03:30:00".to_owned(),
             health_schedule: "*:0/5".to_owned(),
-            update_schedule: "Sun *-*-* 05:00:00".to_owned(),
+            update_schedule: "hourly".to_owned(),
             sync_slskd_share_schedule: "*-*-* 04:15:00".to_owned(),
             backup_retention_days: 14,
+        }
+    }
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: "image".to_owned(),
+            channel: "stable".to_owned(),
+            server_repo: "KWhale-Music/kwhale-server".to_owned(),
+            image_registry: "ghcr.io/kwhale-music".to_owned(),
+            image_tag: "latest".to_owned(),
+            apk_repo: "KWhale-Music/kwhale-android".to_owned(),
+            apk_enabled: true,
+            apk_channel: "stable".to_owned(),
+            github_token_env: "GITHUB_TOKEN".to_owned(),
         }
     }
 }
@@ -570,6 +605,27 @@ impl KwhaleConfig {
             }
         }
 
+        if !matches!(self.updates.mode.as_str(), "image" | "source") {
+            bail!(
+                "invalid updates.mode='{}' (expected 'image' or 'source')",
+                self.updates.mode
+            );
+        }
+        if !matches!(self.updates.channel.as_str(), "stable" | "beta") {
+            bail!(
+                "invalid updates.channel='{}' (expected 'stable' or 'beta')",
+                self.updates.channel
+            );
+        }
+        if !matches!(self.updates.apk_channel.as_str(), "stable" | "beta") {
+            bail!(
+                "invalid updates.apk_channel='{}' (expected 'stable' or 'beta')",
+                self.updates.apk_channel
+            );
+        }
+        validate_repo_slug("updates.server_repo", &self.updates.server_repo)?;
+        validate_repo_slug("updates.apk_repo", &self.updates.apk_repo)?;
+
         // Secret invariants
         if is_placeholder_secret(&self.secrets.jwt_secret) {
             bail!("secrets.jwt_secret is missing or uses a placeholder");
@@ -629,6 +685,22 @@ impl KwhaleConfig {
             && self.replacement.manage_slskd
             && self.external.external_slskd_url.trim().is_empty()
     }
+}
+
+fn validate_repo_slug(field: &str, raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        bail!("invalid {field}='{raw}' (expected 'owner/repo')");
+    };
+    if owner.is_empty()
+        || repo.is_empty()
+        || repo.contains('/')
+        || owner.contains(char::is_whitespace)
+        || repo.contains(char::is_whitespace)
+    {
+        bail!("invalid {field}='{raw}' (expected 'owner/repo')");
+    }
+    Ok(())
 }
 
 fn validate_http_url(field: &str, raw: &str) -> Result<()> {

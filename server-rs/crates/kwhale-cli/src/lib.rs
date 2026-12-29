@@ -10,3 +10,4 @@ pub mod init;
 pub mod models;
 pub mod render;
 pub mod slskd_share;
+pub mod updater;

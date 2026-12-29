@@ -321,6 +321,7 @@ pub fn render_dotenv(cfg: &KwhaleConfig) -> String {
     ));
     lines.push(format!("RUST_API_PORT={}", cfg.project.api_port));
     lines.push(format!("RUST_POSTGRES_PORT={}", cfg.project.postgres_port));
+    lines.push(format!("KWHALE_IMAGE_TAG={}", cfg.updates.image_tag));
 
     if !cfg.runtime.pip_proxy.is_empty() {
         lines.push(format!("PIP_PROXY={}", cfg.runtime.pip_proxy));
@@ -423,6 +424,36 @@ pub fn render_compose(cfg: &KwhaleConfig) -> String {
     } else {
         "0"
     };
+    let use_registry_images =
+        is_rust && cfg.updates.mode == "image" && !cfg.project.local_connectors;
+    let reg = cfg.updates.image_registry.trim_end_matches('/');
+    let server_image = if use_registry_images {
+        format!("{reg}/kwhale-server:${{KWHALE_IMAGE_TAG:-latest}}")
+    } else {
+        format!("kwhale-server-{}:latest", cfg.project.stack)
+    };
+    let dsp_image = if use_registry_images {
+        format!("{reg}/kwhale-dsp:${{KWHALE_IMAGE_TAG:-latest}}")
+    } else {
+        "kwhale-dsp:latest".to_owned()
+    };
+    let replacement_image = if use_registry_images {
+        format!("{reg}/kwhale-replacement:${{KWHALE_IMAGE_TAG:-latest}}")
+    } else {
+        format!("kwhale-replacement-{}:latest", cfg.project.stack)
+    };
+    let server_build_block = if use_registry_images {
+        String::new()
+    } else {
+        format!(
+            "    build:\n      context: {server_ctx}\n      dockerfile: {server_dockerfile}\n      args:\n        LOCAL_CONNECTORS: \"{local_conn_flag}\"\n"
+        )
+    };
+    let dsp_build_block = if use_registry_images {
+        String::new()
+    } else {
+        "    build:\n      context: ./server-rs/dsp\n      dockerfile: Dockerfile.dsp\n".to_owned()
+    };
     let pg_volume = if is_rust && cfg.project.name != "kwhale" {
         format!("{}_pgdata", cfg.project.name.replace('-', "_"))
     } else {
@@ -455,13 +486,8 @@ services:
     restart: unless-stopped
 
   api:
-    image: kwhale-server-{stack}:latest
-    build:
-      context: {server_ctx}
-      dockerfile: {server_dockerfile}
-      args:
-        LOCAL_CONNECTORS: \"{local_conn_flag}\"
-    depends_on:
+    image: {server_image}
+{server_build_block}    depends_on:
       postgres:
         condition: service_healthy
     ports:
@@ -495,13 +521,8 @@ services:
     restart: unless-stopped
 
   downloader:
-    image: kwhale-server-{stack}:latest
-    build:
-      context: {server_ctx}
-      dockerfile: {server_dockerfile}
-      args:
-        LOCAL_CONNECTORS: \"{local_conn_flag}\"
-    depends_on:
+    image: {server_image}
+{server_build_block}    depends_on:
       postgres:
         condition: service_healthy
     env_file:
@@ -521,13 +542,8 @@ services:
     restart: unless-stopped
 
   indexer:
-    image: kwhale-server-{stack}:latest
-    build:
-      context: {server_ctx}
-      dockerfile: {server_dockerfile}
-      args:
-        LOCAL_CONNECTORS: \"{local_conn_flag}\"
-    depends_on:
+    image: {server_image}
+{server_build_block}    depends_on:
       api:
         condition: service_healthy
     env_file:
@@ -550,10 +566,8 @@ services:
         pg_user = cfg.database.user,
         pg_db = cfg.database.name,
         pg_volume = pg_volume,
-        stack = cfg.project.stack,
-        server_ctx = server_ctx,
-        server_dockerfile = server_dockerfile,
-        local_conn_flag = local_conn_flag,
+        server_image = server_image,
+        server_build_block = server_build_block,
         bind_host = cfg.project.bind_host,
         api_port = cfg.project.api_port,
         data = data,
@@ -572,11 +586,8 @@ services:
         out.push_str(&format!(
             "
   dsp:
-    image: kwhale-dsp:latest
-    build:
-      context: ./server-rs/dsp
-      dockerfile: Dockerfile.dsp
-    depends_on:
+    image: {dsp_image}
+{dsp_build_block}    depends_on:
       postgres:
         condition: service_healthy
     environment:
@@ -588,6 +599,8 @@ services:
     pids_limit: 128
     restart: unless-stopped
 ",
+            dsp_image = dsp_image,
+            dsp_build_block = dsp_build_block,
             pg_user = cfg.database.user,
             pg_db = cfg.database.name,
             data = data,
@@ -641,18 +654,19 @@ services:
         profile.recommended_tcpp_image.as_str()
     };
 
+    let replacement_build_block = if use_registry_images {
+        String::new()
+    } else {
+        format!(
+            "    build:\n      context: {server_ctx}\n      dockerfile: {replacement_dockerfile}\n      args:\n        LOCAL_CONNECTORS: \"{local_conn_flag}\"\n        TCPP_IMAGE: \"{tcpp_image}\"\n"
+        )
+    };
     out.push_str(&format!(
         "
   replacement:
     profiles: [\"replacement\"]
-    image: kwhale-replacement-{stack}:latest
-    build:
-      context: {server_ctx}
-      dockerfile: {replacement_dockerfile}
-      args:
-        LOCAL_CONNECTORS: \"{local_conn_flag}\"
-        TCPP_IMAGE: \"{tcpp_image}\"
-    depends_on:
+    image: {replacement_image}
+{replacement_build_block}    depends_on:
       postgres:
         condition: service_healthy
     env_file:
@@ -689,11 +703,8 @@ services:
 volumes:
   {pg_volume}:
 ",
-        stack = cfg.project.stack,
-        server_ctx = server_ctx,
-        replacement_dockerfile = replacement_dockerfile,
-        local_conn_flag = local_conn_flag,
-        tcpp_image = tcpp_image,
+        replacement_image = replacement_image,
+        replacement_build_block = replacement_build_block,
         pg_user = cfg.database.user,
         pg_db = cfg.database.name,
         slskd_url = if cfg.manages_slskd_container() {
