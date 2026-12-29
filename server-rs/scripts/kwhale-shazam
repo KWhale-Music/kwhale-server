@@ -1,0 +1,193 @@
+#!/opt/kwhale-shazam-venv/bin/python3
+"""Lightweight Shazam audio recognition helper for KWhale v3 Rust backend.
+
+Slices a 15-second mid-track sample via ffmpeg (~35% offset) and recognizes it
+via `shazamio`, supporting HTTP/HTTPS/SOCKS5 proxies via `SHAZAM_PROXY` or
+`SOURCE_PROXY_DEFAULT`. Outputs one JSON object on stdout and errors on stderr.
+"""
+import asyncio
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+
+def _probe_duration(path: str) -> float:
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                path,
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        return max(0.0, float(out.decode().strip() or "0"))
+    except Exception:
+        return 0.0
+
+
+def _slice_sample(src: str, dst: str, dur: float) -> None:
+    start = 0.0
+    if dur > 35.0:
+        start = round(dur * 0.35, 2)
+    elif dur > 20.0:
+        start = round((dur - 15.0) * 0.5, 2)
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-ss",
+        str(start),
+        "-t",
+        "15",
+        "-i",
+        src,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        dst,
+    ]
+    subprocess.run(cmd, check=True, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def _split_artists(raw: str) -> list[str]:
+    if not raw:
+        return []
+    parts = re.split(r"\s*(?:,|;|&|\bfeat\.?\b|\bft\.?\b|\bпри\s+уч\.?\b)\s*", raw, flags=re.IGNORECASE)
+    out = []
+    seen = set()
+    for p in parts:
+        clean = p.strip()
+        if clean and clean.lower() not in seen:
+            seen.add(clean.lower())
+            out.append(clean)
+    return out
+
+
+async def _recognize(sample_path: str, duration_sec: float) -> dict:
+    from shazamio import Shazam
+    from shazamio.client import HTTPClient
+    from aiohttp_retry import RetryClient
+    import aiohttp
+
+    proxy = (os.environ.get("SHAZAM_PROXY") or os.environ.get("SOURCE_PROXY_DEFAULT") or "").strip()
+    if proxy.lower() in ("direct", "none", "off", "false", "0"):
+        proxy = ""
+
+    class _SocksHTTPClient(HTTPClient):
+        def __init__(self, proxy_url: str) -> None:
+            super().__init__()
+            self._proxy_url = proxy_url
+
+        def _ensure_client(self):
+            if self._retry_client is None:
+                rdns = self._proxy_url.lower().startswith("socks5h://")
+                norm = f"socks5://{self._proxy_url[10:]}" if rdns else self._proxy_url
+                connector = ProxyConnector.from_url(norm, rdns=rdns)
+                session = aiohttp.ClientSession(connector=connector)
+                self._retry_client = RetryClient(
+                    client_session=session,
+                    retry_options=self.retry_options,
+                    raise_for_status=False,
+                    trace_configs=[self.trace_config],
+                )
+                self._loop = asyncio.get_running_loop()
+            return self._retry_client
+
+    if proxy.lower().startswith(("socks4://", "socks5://", "socks5h://")):
+        from aiohttp_socks import ProxyConnector
+        async with _SocksHTTPClient(proxy) as http_client:
+            shazam = Shazam(http_client=http_client)
+            res = await shazam.recognize(sample_path)
+    else:
+        async with HTTPClient() as http_client:
+            shazam = Shazam(http_client=http_client)
+            res = await shazam.recognize(sample_path, proxy=proxy or None)
+
+    track = (res or {}).get("track") or {}
+    if not track or not track.get("title"):
+        return {}
+
+    title = str(track.get("title") or "").strip()
+    subtitle = str(track.get("subtitle") or "").strip()
+    artists = _split_artists(subtitle)
+    album = None
+    year = None
+    for sec in track.get("sections") or []:
+        if sec.get("type") == "SONG":
+            for md in sec.get("metadata") or []:
+                m_title = str(md.get("title") or "").lower()
+                text = str(md.get("text") or "").strip()
+                if m_title in ("album", "альбом") and text:
+                    album = text
+                elif m_title in ("released", "год выпуска", "year") and text:
+                    m = re.search(r"(19\d{2}|20\d{2})", text)
+                    if m:
+                        year = int(m.group(1))
+    genres = track.get("genres") or {}
+    genre = str(genres.get("primary") or "").strip() or None
+    images = track.get("images") or {}
+    cover_url = images.get("coverarthq") or images.get("coverart") or None
+    isrc = str(track.get("isrc") or "").strip().upper() or None
+
+    return {
+        "title": title,
+        "artist": subtitle or (", ".join(artists) if artists else None),
+        "artists": artists,
+        "album": album,
+        "year": year,
+        "genre": genre,
+        "isrc": isrc,
+        "cover_url": cover_url,
+        "duration_sec": int(round(duration_sec)) if duration_sec > 0 else None,
+    }
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print("Usage: kwhale-shazam <audio-file>", file=sys.stderr)
+        return 0 if len(sys.argv) >= 2 else 2
+
+    src = sys.argv[1]
+    if not os.path.isfile(src):
+        print(f"kwhale-shazam: file not found: {src}", file=sys.stderr)
+        return 1
+
+    dur = _probe_duration(src)
+    fd, tmp_wav = tempfile.mkstemp(prefix="kwhale-shazam-", suffix=".wav")
+    os.close(fd)
+    try:
+        _slice_sample(src, tmp_wav, dur)
+        data = asyncio.run(_recognize(tmp_wav, dur))
+        if not data:
+            print("kwhale-shazam: no match", file=sys.stderr)
+            return 3
+        print(json.dumps(data, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(f"kwhale-shazam error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        try:
+            os.remove(tmp_wav)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

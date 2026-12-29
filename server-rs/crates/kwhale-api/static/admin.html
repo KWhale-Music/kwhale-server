@@ -1,0 +1,2697 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KWhale · Админ-панель</title>
+<link rel="icon" type="image/png" href="/share/static/favicon.png">
+<style>
+:root, [data-theme="dark"] {
+  color-scheme: dark;
+  --brand: #1A6BFF;
+  --brand-hover: #2E7BFF;
+  --brand-tint: rgba(26, 107, 255, 0.16);
+  --brand-text: #60A5FA;
+  --bg-sidebar: #0B0F17;
+  --bg-canvas: #0E131D;
+  --bg-card: #151B26;
+  --bg-elevated: #19202D;
+  --bg-hover: #1B2332;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --text-primary: #F1F5F9;
+  --text-secondary: #8B98AB;
+  --text-muted: #64748B;
+  --ok: #22C55E;
+  --lime: #84CC16;
+  --warn: #F59E0B;
+  --err: #EF4444;
+  --pill-info-bg: rgba(26, 107, 255, 0.18);
+  --pill-info-fg: #60A5FA;
+  --pill-ok-bg: rgba(34, 197, 94, 0.16);
+  --pill-ok-fg: #4ADE80;
+  --pill-warn-bg: rgba(245, 158, 11, 0.16);
+  --pill-warn-fg: #FBBF24;
+  --pill-err-bg: rgba(239, 68, 68, 0.16);
+  --pill-err-fg: #F87171;
+  --pill-muted-bg: rgba(148, 163, 184, 0.14);
+  --pill-muted-fg: #94A3B8;
+  --shadow-pop: 0 18px 44px rgba(0, 0, 0, 0.45);
+  --grid-line: rgba(255, 255, 255, 0.07);
+}
+[data-theme="light"] {
+  color-scheme: light;
+  --brand: #1A6BFF;
+  --brand-hover: #1558D6;
+  --brand-tint: #EFF6FF;
+  --brand-text: #1A6BFF;
+  --bg-sidebar: #F8FAFC;
+  --bg-canvas: #FFFFFF;
+  --bg-card: #FFFFFF;
+  --bg-elevated: #F1F5F9;
+  --bg-hover: #F1F5F9;
+  --border: #E2E8F0;
+  --border-strong: #CBD5E1;
+  --text-primary: #0F172A;
+  --text-secondary: #475569;
+  --text-muted: #64748B;
+  --pill-info-bg: #EFF6FF;
+  --pill-info-fg: #1D4ED8;
+  --pill-ok-bg: #DCFCE7;
+  --pill-ok-fg: #15803D;
+  --pill-warn-bg: #FEF3C7;
+  --pill-warn-fg: #B45309;
+  --pill-err-bg: #FEE2E2;
+  --pill-err-fg: #B91C1C;
+  --pill-muted-bg: #F1F5F9;
+  --pill-muted-fg: #475569;
+  --shadow-pop: 0 14px 36px rgba(15, 23, 42, 0.14);
+  --grid-line: #E2E8F0;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font: 13.5px/1.45 'Inter', 'Roboto', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+.hidden { display: none !important; }
+.tnum { font-variant-numeric: tabular-nums; }
+.dim { color: var(--text-secondary); font-size: 12.5px; }
+.muted { color: var(--text-muted); font-size: 12px; }
+.mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, monospace; font-size: 12px; }
+.truncate { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ── Login ────────────────────────────────────────────────────────────────── */
+.login-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: radial-gradient(ellipse 70% 420px at 50% 0%, rgba(26, 107, 255, 0.16), transparent 70%), var(--bg-canvas);
+}
+.login-card {
+  width: 100%;
+  max-width: 390px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 28px 26px;
+  box-shadow: var(--shadow-pop);
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+  font-size: 17px;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+  text-decoration: none;
+}
+.brand-badge {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: var(--brand);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.brand-badge img { width: 18px; height: 18px; display: block; }
+.login-card h1 { margin: 18px 0 4px; font-size: 21px; letter-spacing: -0.02em; }
+.login-card .sub { margin: 0 0 20px; color: var(--text-secondary); font-size: 13px; }
+.field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; font-size: 12.5px; color: var(--text-secondary); }
+.field > span { font-weight: 500; }
+
+/* ── Controls ─────────────────────────────────────────────────────────────── */
+input[type="text"], input[type="email"], input[type="password"], input[type="number"], input[type="url"], select, textarea {
+  font: inherit;
+  font-size: 13.5px;
+  color: var(--text-primary);
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 8px 11px;
+  outline: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+input:focus, select:focus, textarea:focus {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px var(--brand-tint);
+}
+textarea { resize: vertical; }
+button, .btn {
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  border-radius: 10px;
+  padding: 8px 14px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+button:disabled { opacity: 0.45; cursor: default; }
+.btn-primary { background: var(--brand); color: #fff; }
+.btn-primary:hover:not(:disabled) { background: var(--brand-hover); }
+.btn-secondary { background: var(--bg-card); color: var(--text-primary); border-color: var(--border-strong); }
+.btn-secondary:hover:not(:disabled) { background: var(--bg-hover); }
+.btn-ghost { background: transparent; color: var(--text-secondary); border-color: transparent; }
+.btn-ghost:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
+.btn-danger { background: var(--pill-err-bg); color: var(--pill-err-fg); border-color: transparent; }
+.btn-danger:hover:not(:disabled) { opacity: 0.9; }
+.btn-sm { padding: 5px 10px; font-size: 12.5px; border-radius: 8px; }
+.icon-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-secondary);
+  border: 1px solid transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.icon-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+.icon-btn svg { width: 18px; height: 18px; display: block; }
+
+/* ── App Shell ────────────────────────────────────────────────────────────── */
+.shell {
+  display: grid;
+  grid-template-columns: 228px 1fr;
+  min-height: 100vh;
+}
+.sidebar {
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  padding: 14px 12px;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  z-index: 30;
+}
+.sidebar-brand {
+  padding: 4px 10px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.nav { display: flex; flex-direction: column; gap: 3px; }
+.nav button {
+  width: 100%;
+  justify-content: flex-start;
+  background: transparent;
+  color: var(--text-secondary);
+  font-weight: 500;
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 13.5px;
+  gap: 10px;
+}
+.nav button svg { width: 18px; height: 18px; flex-shrink: 0; opacity: 0.85; }
+.nav button:hover { background: var(--bg-hover); color: var(--text-primary); }
+.nav button.active {
+  background: var(--brand-tint);
+  color: var(--brand-text);
+  font-weight: 600;
+}
+.nav button.active svg { opacity: 1; color: var(--brand-text); }
+.nav-badge {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--pill-err-bg);
+  color: var(--pill-err-fg);
+  font-variant-numeric: tabular-nums;
+}
+.nav-badge.info { background: var(--pill-info-bg); color: var(--pill-info-fg); }
+
+.main-area {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.topbar {
+  height: 58px;
+  padding: 0 24px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-canvas);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+.menu-toggle { display: none; }
+.global-search {
+  flex: 1;
+  max-width: 440px;
+  position: relative;
+}
+.global-search svg {
+  position: absolute;
+  left: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 16px;
+  height: 16px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+.global-search input {
+  width: 100%;
+  padding-left: 34px;
+  background: var(--bg-elevated);
+  border-color: transparent;
+  height: 36px;
+  border-radius: 10px;
+}
+.global-search input:focus { background: var(--bg-card); border-color: var(--brand); }
+.topbar-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.user-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 4px 6px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--brand-tint);
+  color: var(--brand-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 11px;
+}
+
+.content {
+  padding: 24px 28px 40px;
+  max-width: 1440px;
+  width: 100%;
+}
+.page-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 18px;
+  flex-wrap: wrap;
+}
+.page-title {
+  margin: 0;
+  font-size: 26px;
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.row-nowrap { display: flex; align-items: center; gap: 10px; flex-wrap: nowrap; }
+.card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 18px 20px;
+}
+.card h2 { margin: 0 0 8px; font-size: 16px; font-weight: 700; letter-spacing: -0.015em; }
+.card h3 { margin: 0 0 6px; font-size: 14.5px; font-weight: 600; }
+.grid-auto { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
+.grid-kpi { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+
+/* ── Pills & Badges ───────────────────────────────────────────────────────── */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--pill-muted-bg);
+  color: var(--pill-muted-fg);
+}
+.pill.info { background: var(--pill-info-bg); color: var(--pill-info-fg); }
+.pill.ok { background: var(--pill-ok-bg); color: var(--pill-ok-fg); }
+.pill.warn { background: var(--pill-warn-bg); color: var(--pill-warn-fg); }
+.pill.err { background: var(--pill-err-bg); color: var(--pill-err-fg); }
+
+.msg { font-size: 12.5px; color: var(--text-secondary); margin-top: 8px; min-height: 16px; }
+.msg.ok { color: var(--ok); }
+.msg.err { color: var(--err); }
+
+/* ── Tables ───────────────────────────────────────────────────────────────── */
+.table-wrap { width: 100%; overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th {
+  text-align: left;
+  padding: 10px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+td {
+  padding: 11px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+tbody tr:last-child td { border-bottom: 0; }
+tbody tr:hover { background: var(--bg-hover); }
+tbody tr.selected { background: var(--brand-tint); }
+.thumb {
+  width: 38px;
+  height: 38px;
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+}
+.thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.thumb-lg { width: 72px; height: 72px; border-radius: 12px; }
+.thumb-sm { width: 42px; height: 42px; border-radius: 8px; }
+
+/* ── Dropdown menus ───────────────────────────────────────────────────────── */
+.menu-anchor { position: relative; display: inline-flex; }
+.dropdown {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  min-width: 210px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 5px;
+  box-shadow: var(--shadow-pop);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.dropdown.left { right: auto; left: 0; }
+.dropdown button {
+  width: 100%;
+  justify-content: flex-start;
+  background: transparent;
+  color: var(--text-primary);
+  font-weight: 500;
+  font-size: 13px;
+  padding: 7px 10px;
+  border-radius: 8px;
+}
+.dropdown button:hover { background: var(--bg-hover); }
+.dropdown button.danger { color: var(--pill-err-fg); }
+.dropdown .sep { height: 1px; background: var(--border); margin: 4px 6px; }
+
+/* ── Quality KPI Strip (Reference 3) ──────────────────────────────────────── */
+.kpi-strip {
+  display: grid;
+  grid-template-columns: auto auto auto 1fr;
+  align-items: center;
+  gap: 28px;
+  padding: 18px 22px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  margin-bottom: 16px;
+}
+.kpi-block {
+  padding-right: 28px;
+  border-right: 1px solid var(--border);
+}
+.kpi-label { font-size: 12.5px; color: var(--text-secondary); margin-bottom: 4px; }
+.kpi-value { font-size: 29px; line-height: 1.1; font-weight: 700; letter-spacing: -0.025em; font-variant-numeric: tabular-nums; }
+.dist-wrap { display: flex; align-items: center; gap: 22px; min-width: 0; }
+.dist-main { flex: 1; min-width: 160px; }
+.seg-bar {
+  height: 11px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+  display: flex;
+  margin-top: 10px;
+}
+.seg-bar span { height: 100%; display: block; transition: width 220ms ease; }
+.dist-legend { display: grid; grid-template-columns: auto auto; gap: 4px 16px; font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
+.dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; margin-right: 6px; }
+.scan-bar {
+  height: 6px;
+  background: var(--bg-elevated);
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: 8px;
+}
+.scan-bar > div { height: 100%; background: var(--brand); border-radius: 999px; transition: width 250ms ease; }
+
+/* ── Filter Chips & Toolbar ───────────────────────────────────────────────── */
+.chips { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+.chip {
+  padding: 6px 14px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 500;
+  background: transparent;
+  color: var(--text-secondary);
+  border: 1px solid transparent;
+}
+.chip:hover { background: var(--bg-hover); color: var(--text-primary); }
+.chip.active { background: var(--brand); color: #fff; font-weight: 600; }
+.toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+.toolbar-search { position: relative; flex: 1; min-width: 240px; }
+.toolbar-search svg { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); width: 16px; height: 16px; color: var(--text-muted); pointer-events: none; }
+.toolbar-search input { width: 100%; padding-left: 36px; height: 38px; }
+.filter-drawer {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px 12px;
+  align-items: end;
+}
+.bulk-bar {
+  background: var(--brand-tint);
+  border: 1px solid var(--brand);
+  border-radius: 12px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* ── Sub-tabs (Reference 2: Censorship) ───────────────────────────────────── */
+.subtabs {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 18px;
+}
+.subtabs button {
+  border-radius: 0;
+  padding: 10px 2px 12px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-weight: 600;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+.subtabs button:hover { color: var(--text-primary); }
+.subtabs button.active { color: var(--brand-text); border-bottom-color: var(--brand); }
+
+/* ── Master-Detail Split View (Reference 2) ───────────────────────────────── */
+.split-view {
+  display: grid;
+  grid-template-columns: 340px minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+.job-list-col {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 200px);
+}
+.job-list-head {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.job-list-scroll { overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+.job-card {
+  width: 100%;
+  text-align: left;
+  padding: 10px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-weight: 400;
+}
+.job-card:hover { background: var(--bg-hover); }
+.job-card.active { background: var(--brand-tint); border-color: rgba(26, 107, 255, 0.28); }
+.job-card-body { min-width: 0; flex: 1; }
+.job-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.job-card-title { font-weight: 600; font-size: 13.5px; color: var(--text-primary); }
+.job-detail-col {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 20px 22px;
+  min-width: 0;
+}
+.detail-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--border);
+}
+.detail-title { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -0.02em; }
+.curve-card { padding: 16px 0; border-bottom: 1px solid var(--border); }
+.curve-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.curve-head h3 { margin: 0; font-size: 14.5px; font-weight: 700; }
+
+/* ── Accordions ───────────────────────────────────────────────────────────── */
+.accordion { border-top: 1px solid var(--border); }
+.accordion > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 13px 2px;
+  font-weight: 600;
+  font-size: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--text-primary);
+}
+.accordion > summary::-webkit-details-marker { display: none; }
+.accordion > summary::after {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-right: 1.8px solid var(--text-secondary);
+  border-bottom: 1.8px solid var(--text-secondary);
+  transform: rotate(45deg);
+  transition: transform 150ms ease;
+  margin-right: 4px;
+}
+.accordion[open] > summary::after { transform: rotate(-135deg); }
+.accordion-body { padding: 4px 0 14px; }
+
+/* ── Code/Token Box & Uploader ────────────────────────────────────────────── */
+pre.code-box {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow-x: auto;
+  font: 12px/1.45 ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  color: var(--text-primary);
+}
+.file-pick { position: relative; display: inline-flex; overflow: hidden; }
+.file-pick input[type="file"] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+
+/* ── Modals & Toasts ──────────────────────────────────────────────────────── */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(2, 6, 23, 0.62);
+  backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 100;
+}
+.modal {
+  width: 100%;
+  max-width: 440px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  padding: 22px;
+  box-shadow: var(--shadow-pop);
+}
+.modal.wide { max-width: 920px; }
+.modal h3 { margin: 0 0 8px; font-size: 17px; }
+.modal p { margin: 0 0 16px; color: var(--text-secondary); font-size: 13.5px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+
+.toasts {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 120;
+  max-width: min(380px, calc(100vw - 32px));
+}
+.toast {
+  background: var(--bg-card);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--brand);
+  border-radius: 11px;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: var(--shadow-pop);
+}
+.toast.ok { border-left-color: var(--ok); }
+.toast.err { border-left-color: var(--err); }
+
+/* ── Responsive ───────────────────────────────────────────────────────────── */
+@media (max-width: 1120px) {
+  .kpi-strip { grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .kpi-block { padding-right: 0; border-right: 0; }
+  .dist-wrap { grid-column: 1 / -1; flex-wrap: wrap; }
+  .split-view { grid-template-columns: 1fr; }
+  .job-list-col { max-height: 360px; }
+}
+@media (max-width: 860px) {
+  .shell { grid-template-columns: 1fr; }
+  .sidebar {
+    position: fixed;
+    left: -260px;
+    width: 244px;
+    transition: left 180ms ease;
+    box-shadow: var(--shadow-pop);
+  }
+  .sidebar.open { left: 0; }
+  .menu-toggle { display: inline-flex; }
+  .content { padding: 18px 14px 36px; }
+  .topbar { padding: 0 14px; }
+  .global-search { display: none; }
+}
+</style>
+</head>
+<body>
+
+<section id="loginScreen" class="login-screen">
+  <form id="loginForm" class="login-card">
+    <div class="brand">
+      <span class="brand-badge"><img src="/share/static/kwhale-mark.png" alt=""></span>
+      <span>KWhale</span>
+    </div>
+    <h1>Вход администратора</h1>
+    <p class="sub">Управление библиотекой, источниками, заменами и виджетами</p>
+    <label class="field"><span>Email</span><input id="loginEmail" type="email" autocomplete="username" required placeholder="admin@example.org"></label>
+    <label class="field"><span>Пароль</span><input id="loginPass" type="password" autocomplete="current-password" required></label>
+    <button type="submit" class="btn-primary" style="width:100%;height:42px;margin-top:4px">Войти</button>
+    <div id="loginMsg" class="msg"></div>
+  </form>
+</section>
+
+<div id="shell" class="shell hidden">
+  <aside id="sidebar" class="sidebar">
+    <div class="sidebar-brand">
+      <div class="brand">
+        <span class="brand-badge"><img src="/share/static/kwhale-mark.png" alt=""></span>
+        <span>KWhale</span>
+      </div>
+      <button id="closeSidebar" class="icon-btn menu-toggle" type="button" aria-label="Закрыть меню">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <nav id="tabs" class="nav" aria-label="Навигация">
+      <button type="button" data-tab="sources"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 12a8 8 0 1 0 16 0A8 8 0 0 0 4 12Z"/><path d="M4 12h16M12 4a12 12 0 0 1 0 16M12 4a12 12 0 0 0 0 16"/></svg><span>Источники</span></button>
+      <button type="button" data-tab="invites"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 8v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/><path d="m3 8 9 6 9-6"/></svg><span>Инвайты</span></button>
+      <button type="button" data-tab="users"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg><span>Пользователи</span></button>
+      <button type="button" data-tab="quality"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg><span>Треки и качество</span><span id="missingBadge" class="nav-badge info hidden">0</span></button>
+      <button type="button" data-tab="censorship"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg><span>Цензура</span><span id="censorshipBadge" class="nav-badge hidden">0</span></button>
+      <button type="button" data-tab="recommendations"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m12 3 1.9 5.8h6.1l-4.9 3.6 1.9 5.8-5-3.6-5 3.6 1.9-5.8-4.9-3.6h6.1Z"/></svg><span>Рекомендации</span></button>
+      <button type="button" data-tab="embeds"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/></svg><span>Интеграции</span></button>
+      <button type="button" data-tab="status"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg><span>Статус</span></button>
+    </nav>
+  </aside>
+
+  <div class="main-area">
+    <header class="topbar">
+      <button id="openSidebar" class="icon-btn menu-toggle" type="button" aria-label="Открыть меню">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+      </button>
+      <div class="global-search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="globalSearch" type="text" placeholder="Поиск по трекам, исполнителям, альбомам или #ID…">
+      </div>
+      <div class="topbar-right">
+        <button id="themeToggle" class="icon-btn" type="button" title="Переключить тему" aria-label="Переключить тему">
+          <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2m-7.07-14.93 1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2m-14.93 7.07 1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
+        </button>
+        <div class="user-pill"><span id="whoAvatar" class="avatar">A</span><span id="whoLabel">Администратор</span></div>
+        <button id="logoutBtn" class="btn-ghost btn-sm" type="button">Выйти</button>
+      </div>
+    </header>
+
+    <main class="content">
+      <!-- 1. Sources -->
+      <section id="tab-sources" class="hidden">
+        <div class="page-head">
+          <h1 class="page-title">Источники</h1>
+          <button id="srcRefresh" class="btn-secondary" type="button">Обновить</button>
+        </div>
+        <div id="priorityCards" class="grid-auto" style="margin-bottom:16px"></div>
+        <div id="sourcesGrid" class="grid-auto"><p class="dim">Загрузка…</p></div>
+      </section>
+
+      <!-- 2. Invites -->
+      <section id="tab-invites" class="hidden">
+        <div class="page-head">
+          <h1 class="page-title">Инвайты</h1>
+          <button id="newInviteBtn" class="btn-primary" type="button">Создать инвайт</button>
+        </div>
+        <div id="inviteTokenBox" class="card hidden" style="margin-bottom:16px"></div>
+        <div class="card" style="padding:4px 0">
+          <div id="invitesTable" class="table-wrap"><p class="dim" style="padding:16px">Загрузка…</p></div>
+        </div>
+      </section>
+
+      <!-- 3. Users -->
+      <section id="tab-users" class="hidden">
+        <div class="page-head">
+          <h1 class="page-title">Пользователи</h1>
+        </div>
+        <p class="dim" style="margin:-10px 0 14px">Регистрация новых пользователей идёт только по инвайтам. Здесь можно менять email, имя, роль, сбрасывать пароль и отзывать сессии.</p>
+        <div id="usersMsg" class="msg" style="margin-bottom:8px"></div>
+        <div class="card" style="padding:4px 0">
+          <div id="usersTable" class="table-wrap"><p class="dim" style="padding:16px">Загрузка…</p></div>
+        </div>
+      </section>
+
+      <!-- 4. Quality (Reference 3) -->
+      <section id="tab-quality" class="hidden">
+        <div class="page-head">
+          <h1 class="page-title">Треки и качество</h1>
+          <div class="row">
+            <button id="qScanBtn" class="btn-primary" type="button">Сканировать</button>
+            <div class="menu-anchor">
+              <button id="qMoreBtn" class="icon-btn" type="button" aria-label="Другие действия">
+                <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
+              </button>
+              <div id="qMoreMenu" class="dropdown hidden">
+                <button id="qScanForceBtn" type="button">Пересканировать заново</button>
+                <button id="qReconcileBtn" type="button">Докачать пропуски</button>
+                <button id="qAutoUpgradeBtn" type="button">Авто-улучшить (40)</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="qScanBanner" class="card hidden" style="margin-bottom:14px;padding:12px 16px">
+          <div class="row" style="justify-content:space-between">
+            <span id="qScanStatus" class="tnum" style="font-weight:600"></span>
+            <span id="qScanPct" class="dim tnum"></span>
+          </div>
+          <div class="scan-bar"><div id="qScanFill" style="width:0%"></div></div>
+        </div>
+
+        <div id="qKpiStrip" class="kpi-strip">
+          <div class="kpi-block"><div class="kpi-label">Всего треков</div><div class="kpi-value">—</div></div>
+          <div class="kpi-block"><div class="kpi-label">Скачанные</div><div class="kpi-value">—</div></div>
+          <div class="kpi-block"><div class="kpi-label">Ошибки</div><div class="kpi-value">—</div></div>
+          <div class="dist-wrap"><span class="dim">Загрузка статистики…</span></div>
+        </div>
+
+        <div id="qChips" class="chips">
+          <button type="button" class="chip active" data-chip="all">Все</button>
+          <button type="button" class="chip" data-chip="failed">Ошибки <span id="qFailedCount" class="tnum"></span></button>
+          <button type="button" class="chip" data-chip="upgrade">Можно лучше</button>
+          <button type="button" class="chip" data-chip="pending">В очереди <span id="qPendingCount" class="tnum"></span></button>
+          <div class="menu-anchor">
+            <button id="qExtraChipsBtn" type="button" class="chip">Ещё ▾</button>
+            <div id="qExtraChipsMenu" class="dropdown left hidden">
+              <button type="button" data-chip="local">Скачанные</button>
+              <button type="button" data-chip="missing">Не скачаны <span id="qMissingCount"></span></button>
+              <button type="button" data-chip="corrupt">Битые файлы</button>
+              <button type="button" data-chip="duplicates">Дубли файлов</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <div class="toolbar-search">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input id="qSearch" type="text" placeholder="Поиск по трекам, исполнителям, альбомам или #ID…">
+          </div>
+          <button id="qToggleFilters" class="btn-secondary" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
+            Фильтры
+          </button>
+          <select id="qDays" title="Период статистики">
+            <option value="7">7 дней</option>
+            <option value="30" selected>30 дней</option>
+            <option value="90">90 дней</option>
+            <option value="180">180 дней</option>
+            <option value="0">Всё время</option>
+          </select>
+        </div>
+
+        <div id="qFilterDrawer" class="filter-drawer hidden">
+          <label class="field" style="margin:0"><span>Статус наличия</span>
+            <select id="qPresence">
+              <option value="all">Все статусы</option>
+              <option value="local">Есть локальный файл</option>
+              <option value="missing">Не скачаны</option>
+              <option value="failed">Ошибки загрузки</option>
+              <option value="pending">В очереди</option>
+            </select>
+          </label>
+          <label class="field" style="margin:0"><span>Источник</span>
+            <select id="qConnector">
+              <option value="">Любой источник</option>
+              <option value="yandex">Яндекс Музыка</option>
+              <option value="icm">Звук (ICM)</option>
+              <option value="deezer">Deezer</option>
+              <option value="vk">VK Музыка</option>
+              <option value="soundcloud">SoundCloud</option>
+              <option value="ytmusic">YouTube Music</option>
+              <option value="local">Только локальные</option>
+              <option value="none">Без источников</option>
+            </select>
+          </label>
+          <label class="field" style="margin:0"><span>Кодек</span>
+            <select id="qCodec">
+              <option value="">Любой кодек</option>
+              <option value="flac">FLAC</option>
+              <option value="alac">ALAC</option>
+              <option value="aac">AAC</option>
+              <option value="mp3">MP3</option>
+              <option value="opus">Opus</option>
+              <option value="vorbis">Vorbis</option>
+            </select>
+          </label>
+          <label class="field" style="margin:0"><span>Качество</span>
+            <select id="qFilter">
+              <option value="all">Любое качество</option>
+              <option value="upgrade">Можно лучше</option>
+              <option value="corrupt">Битые (ошибка чтения)</option>
+              <option value="redownloadable">Доступны для перекачки</option>
+              <option value="duplicates">Дубли (&gt;1 файла)</option>
+              <option value="low">Ниже 192 kbps</option>
+              <option value="gte320">От 320 kbps</option>
+              <option value="lossless">Только lossless</option>
+              <option value="lossy">Без lossless</option>
+              <option value="unknown">Не измерено</option>
+              <option value="played">Слушали за период</option>
+              <option value="unplayed">Не слушали за период</option>
+            </select>
+          </label>
+          <label class="field" style="margin:0"><span>Сортировка</span>
+            <select id="qSort">
+              <option value="worst">Проблемные сначала</option>
+              <option value="can_upgrade_desc">Перекачиваемые сверху</option>
+              <option value="best_tier_desc">Лучший источник</option>
+              <option value="bitrate_asc">Битрейт ↑</option>
+              <option value="bitrate_desc">Битрейт ↓</option>
+              <option value="plays_desc">Чаще слушают</option>
+              <option value="downloaded_desc">Свежие загрузки</option>
+              <option value="title">По названию</option>
+            </select>
+          </label>
+          <label class="field" style="margin:0"><span>На странице</span>
+            <select id="qLimit">
+              <option value="25">25</option>
+              <option value="50" selected>50</option>
+              <option value="100">100</option>
+              <option value="200">200</option>
+            </select>
+          </label>
+          <div class="row">
+            <button id="qApplyBtn" class="btn-primary btn-sm" type="button">Применить</button>
+            <button id="qResetBtn" class="btn-ghost btn-sm" type="button">Сбросить</button>
+          </div>
+        </div>
+
+        <div id="qBulkBar" class="bulk-bar hidden">
+          <strong id="qBulkCount" class="tnum">Выбрано: 0</strong>
+          <select id="qBulkConnector">
+            <option value="">Авто (лучший источник)</option>
+            <option value="__rescan__">Поиск по всем заново</option>
+            <option value="yandex">Яндекс Музыка</option>
+            <option value="icm">Звук (ICM)</option>
+            <option value="deezer">Deezer</option>
+            <option value="vk">VK Музыка</option>
+            <option value="soundcloud">SoundCloud</option>
+            <option value="ytmusic">YouTube Music</option>
+          </select>
+          <label class="row" style="gap:5px;font-size:12.5px"><input id="qAllowFallback" type="checkbox" checked> fallback при ошибке</label>
+          <label class="row" style="gap:5px;font-size:12.5px"><input id="qResetUnavail" type="checkbox"> сбросить недоступные</label>
+          <button id="qBulkRedownloadBtn" class="btn-primary btn-sm" type="button">Перекачать выбранные</button>
+          <button id="qBulkDeleteBtn" class="btn-danger btn-sm" type="button">Удалить выбранные</button>
+        </div>
+
+        <div id="qMsg" class="msg" style="margin:0 0 8px"></div>
+        <div class="card" style="padding:4px 0">
+          <div id="qTable" class="table-wrap"><p class="dim" style="padding:16px">Загрузка…</p></div>
+        </div>
+        <div class="row" style="justify-content:space-between;margin-top:12px">
+          <span class="muted">Lossless определяется по кодеку файла (FLAC/ALAC), удаление обратимо (<code>_orphaned/quality/</code>).</span>
+          <div id="qPager" class="row"></div>
+        </div>
+      </section>
+
+      <!-- 5. Censorship & Replacements (Reference 2) -->
+      <section id="tab-censorship" class="hidden">
+        <div class="page-head" style="margin-bottom:10px">
+          <h1 class="page-title">Цензура</h1>
+        </div>
+        <div class="subtabs" role="tablist">
+          <button type="button" class="active" data-csub="jobs">Замены</button>
+          <button type="button" data-csub="soulseek">Soulseek</button>
+          <button type="button" data-csub="reports">Жалобы</button>
+        </div>
+
+        <!-- Sub-tab: Jobs (master-detail) -->
+        <div id="csub-jobs">
+          <div id="rMetrics" class="row" style="margin-bottom:12px;gap:6px"></div>
+          <div class="split-view">
+            <div class="job-list-col">
+              <div class="job-list-head">
+                <select id="rState" style="padding:5px 8px;font-size:12.5px">
+                  <option value="">В работе / все</option>
+                  <option value="review">На проверке (review)</option>
+                  <option value="queued">В очереди (queued)</option>
+                  <option value="collecting">Сбор (collecting)</option>
+                  <option value="downloading">Загрузка (downloading)</option>
+                  <option value="applying">Применение (applying)</option>
+                  <option value="applied">Авто-замены (applied)</option>
+                  <option value="not_found">Не найдено (not_found)</option>
+                  <option value="failed">Ошибка (failed)</option>
+                  <option value="cancelled">Отменено (cancelled)</option>
+                </select>
+                <div class="menu-anchor">
+                  <button id="rFilterBtn" class="btn-secondary btn-sm" type="button">Фильтры</button>
+                  <div id="rFilterPop" class="dropdown hidden" style="padding:10px;min-width:240px">
+                    <label class="field" style="margin:0 0 8px"><span>Тип джоба</span>
+                      <select id="rKind">
+                        <option value="">Все типы</option>
+                        <option value="censored">Цензура</option>
+                        <option value="wrong_metadata">Метаданные (wrong_metadata)</option>
+                        <option value="wrong_version">Версия / качество</option>
+                        <option value="quality_scan">Ночной quality_scan</option>
+                      </select>
+                    </label>
+                    <button id="rRefreshBtn" class="btn-primary btn-sm" type="button">Обновить список</button>
+                  </div>
+                </div>
+              </div>
+              <div id="rJobsList" class="job-list-scroll"><p class="dim" style="padding:16px">Загрузка…</p></div>
+            </div>
+            <div id="rJobDetail" class="job-detail-col">
+              <p class="dim">Выберите задачу из списка слева для просмотра кривой сходства, кандидатов и метаданных.</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-tab: Soulseek -->
+        <div id="csub-soulseek" class="hidden">
+          <div class="card">
+            <div class="row" style="justify-content:space-between;margin-bottom:12px">
+              <h2>Диагностический поиск Soulseek</h2>
+              <div class="row">
+                <button id="slskReconnectBtn" class="btn-secondary btn-sm" type="button">Переподключить Soulseek</button>
+                <button id="slskHardBtn" class="btn-secondary btn-sm" type="button">Перезапустить slskd</button>
+              </div>
+            </div>
+            <div class="row">
+              <input id="slskQuery" type="text" placeholder="Артист Название трека" style="flex:1;min-width:240px">
+              <button id="slskSearchBtn" class="btn-primary" type="button">Искать в Soulseek</button>
+            </div>
+            <div id="slskResults" style="margin-top:14px"></div>
+          </div>
+        </div>
+
+        <!-- Sub-tab: Reports -->
+        <div id="csub-reports" class="hidden">
+          <div class="card" style="padding:16px 0 4px">
+            <div class="row" style="justify-content:space-between;padding:0 18px 12px">
+              <div>
+                <h2 style="margin:0">Жалобы на цензуру</h2>
+                <div class="muted">Загрузка замены переносит старые копии в <code>_orphaned/versions/</code> и снимает открытые жалобы.</div>
+              </div>
+              <div class="row">
+                <select id="cStatus">
+                  <option value="pending" selected>Ожидают проверки</option>
+                  <option value="resolved">Исправлены</option>
+                  <option value="rejected">Отклонены</option>
+                  <option value="all">Все</option>
+                </select>
+                <button id="cRefreshBtn" class="btn-secondary btn-sm" type="button">Обновить</button>
+              </div>
+            </div>
+            <div id="censorshipMsg" class="msg" style="padding:0 18px"></div>
+            <div id="censorshipList" class="table-wrap"><p class="dim" style="padding:16px">Загрузка…</p></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. Recommendations -->
+      <section id="tab-recommendations" class="hidden">
+        <div class="page-head">
+          <h1 class="page-title">Рекомендации</h1>
+          <div class="row">
+            <button id="recRefreshBtn" class="btn-primary" type="button">Пересчитать профили</button>
+            <button id="recWeeklyBtn" class="btn-secondary" type="button">Запустить Weekly Releases</button>
+          </div>
+        </div>
+        <div id="recActionMsg" class="msg" style="margin:0 0 12px"></div>
+        <div id="recsBody"><p class="dim">Загрузка…</p></div>
+      </section>
+
+      <!-- 7. Embeds -->
+      <section id="tab-embeds" class="hidden">
+        <div class="page-head">
+          <h1 class="page-title">Интеграции</h1>
+          <button id="eRefreshBtn" class="btn-secondary" type="button">Обновить</button>
+        </div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="row">
+            <label class="field" style="flex:1;min-width:260px;margin:0">
+              <span>Публичный Edge URL (для <code>&lt;iframe&gt;</code> и прогрева кэша)</span>
+              <input id="eEdgeBaseUrl" type="url" placeholder="https://music.example.org (пусто = текущий хост)">
+            </label>
+            <button id="eSaveEdgeUrl" class="btn-secondary" type="button" style="align-self:flex-end">Сохранить</button>
+          </div>
+        </div>
+        <div class="grid-auto" style="grid-template-columns:repeat(auto-fit,minmax(380px,1fr));margin-bottom:16px">
+          <div class="card">
+            <h2>Выпустить виджет</h2>
+            <div class="row" style="margin-bottom:10px">
+              <select id="eKind"><option value="track">Трек</option><option value="album">Альбом</option><option value="artist">Исполнитель</option></select>
+              <input id="eSearchQuery" type="text" placeholder="Название, артист или ID…" style="flex:1;min-width:160px">
+              <button id="eSearchBtn" class="btn-secondary" type="button">Найти</button>
+            </div>
+            <div id="eSearchResults" style="max-height:210px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;margin-bottom:12px"></div>
+            <form id="eCreateForm" style="border-top:1px solid var(--border);padding-top:12px">
+              <div id="eSelectedBox" class="dim" style="margin-bottom:10px">Выберите сущность выше или введите ID.</div>
+              <div class="row">
+                <label class="field" style="width:110px"><span>ID</span><input id="eEntityId" type="number" min="1" required placeholder="ID"></label>
+                <label class="field" style="flex:1;min-width:180px"><span>Заголовок (необяз.)</span><input id="eTitleOverride" type="text" placeholder="Из базы"></label>
+              </div>
+              <div class="row">
+                <label class="field" style="flex:1"><span>Тема</span>
+                  <select id="eTheme"><option value="auto">Системная</option><option value="dark">Тёмная</option><option value="light">Светлая</option></select>
+                </label>
+                <label class="field" style="flex:1"><span>Формат</span>
+                  <select id="eLayout"><option value="auto">Авто</option><option value="compact">Компактный (180px)</option><option value="full">С треклистом (400px)</option></select>
+                </label>
+              </div>
+              <label class="field"><span>Разрешённые домены (<code>frame-ancestors</code>)</span><input id="eAllowedOrigins" type="text" placeholder="example.com, *.blog.ru (пусто = везде)"></label>
+              <button type="submit" class="btn-primary">Выпустить и прогреть кэш</button>
+              <div id="eCreateMsg" class="msg"></div>
+            </form>
+          </div>
+          <div class="card">
+            <h2>Превью и HTML-код</h2>
+            <p id="ePreviewMeta" class="dim" style="margin:0 0 10px">Выберите или создайте интеграцию для предпросмотра.</p>
+            <div id="ePreviewWrap" style="min-height:184px;display:flex;align-items:center;justify-content:center;background:var(--bg-canvas);border:1px dashed var(--border-strong);border-radius:14px;padding:12px;margin-bottom:12px">
+              <span class="muted">Нет выбранной интеграции</span>
+            </div>
+            <label class="field"><span>Код вставки <code>&lt;iframe&gt;</code></span><textarea id="eSnippet" rows="3" readonly class="mono"></textarea></label>
+            <div class="row">
+              <button id="eCopySnippet" class="btn-primary btn-sm" type="button">Скопировать код</button>
+              <button id="eOpenNewTab" class="btn-secondary btn-sm" type="button">Открыть URL</button>
+            </div>
+          </div>
+        </div>
+        <div class="card" style="padding:4px 0">
+          <div id="embedsTable" class="table-wrap"><p class="dim" style="padding:16px">Загрузка…</p></div>
+        </div>
+      </section>
+
+      <!-- 8. Status -->
+      <section id="tab-status" class="hidden">
+        <div class="page-head">
+          <h1 class="page-title">Статус</h1>
+          <button id="statusRefreshBtn" class="btn-secondary" type="button">Обновить</button>
+        </div>
+        <div id="statusBody"><p class="dim">Загрузка…</p></div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div id="modalRoot" class="modal-backdrop hidden"></div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+
+<script>
+const TOKEN_KEY = "kwhale_admin_token";
+const REFRESH_KEY = "kwhale_admin_refresh";
+const THEME_KEY = "kwhale_admin_theme";
+const EMBED_EDGE_KEY = "kwhale_admin_edge_base_url";
+
+let token = localStorage.getItem(TOKEN_KEY) || "";
+let refreshToken = localStorage.getItem(REFRESH_KEY) || "";
+let refreshing = null;
+let activeTab = "quality";
+
+const STATUS_RU = {
+  connected: "подключён", expired: "сессия истекла", error: "ошибка",
+  disabled: "выключен", missing_key: "нет ключа в .env", disconnected: "не подключён",
+};
+const JOB_STATE_META = {
+  review: { cls: "info", label: "На проверке" },
+  queued: { cls: "muted", label: "В очереди" },
+  collecting: { cls: "info", label: "Сбор" },
+  downloading: { cls: "info", label: "Загрузка" },
+  applying: { cls: "warn", label: "Применение" },
+  applied: { cls: "ok", label: "Готово" },
+  not_found: { cls: "muted", label: "Не найдено" },
+  failed: { cls: "err", label: "Ошибка" },
+  cancelled: { cls: "muted", label: "Отклонено" },
+};
+const NOTE_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`;
+
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+}
+function fmtNum(n) { return Number(n || 0).toLocaleString("ru-RU"); }
+function fmtDateShort(v) {
+  if (!v) return "—";
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) return String(v).slice(0, 10);
+  return d.toLocaleString("ru-RU", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+function fmtRelTime(v) {
+  if (!v) return "";
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) return "";
+  const diff = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+  if (diff < 60) return `${diff} с назад`;
+  if (diff < 3600) return `${Math.floor(diff / 60)} мин назад`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} ч назад`;
+  return `${Math.floor(diff / 86400)} д назад`;
+}
+function fmtDur(sec) {
+  if (!Number.isFinite(Number(sec)) || Number(sec) <= 0) return "—";
+  const s = Math.floor(Number(sec));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+function thumbHtml(imageId, cls = "") {
+  if (imageId) {
+    return `<span class="thumb ${cls}"><img src="/v1/images/${esc(imageId)}?size=xs" alt="" loading="lazy" onerror="this.remove()"></span>`;
+  }
+  return `<span class="thumb ${cls}">${NOTE_SVG}</span>`;
+}
+function toast(text, kind = "info") {
+  const root = document.getElementById("toasts");
+  const node = document.createElement("div");
+  node.className = `toast ${kind}`;
+  node.textContent = text;
+  root.append(node);
+  setTimeout(() => { node.remove(); }, 3400);
+}
+function closeMenus() {
+  document.querySelectorAll(".dropdown").forEach(m => m.classList.add("hidden"));
+}
+document.addEventListener("click", (ev) => {
+  if (!ev.target.closest(".menu-anchor")) closeMenus();
+});
+
+// ── Theme ──────────────────────────────────────────────────────────────────
+function applyTheme(t) {
+  const eff = t === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", eff);
+  localStorage.setItem(THEME_KEY, eff);
+  const icon = document.getElementById("themeIcon");
+  if (icon) {
+    icon.innerHTML = eff === "dark"
+      ? `<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2m-7.07-14.93 1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2m-14.93 7.07 1.41-1.41m11.32-11.32 1.41-1.41"/>`
+      : `<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/>`;
+  }
+}
+applyTheme(localStorage.getItem(THEME_KEY) || "dark");
+document.getElementById("themeToggle").addEventListener("click", () => {
+  const cur = document.documentElement.getAttribute("data-theme");
+  applyTheme(cur === "dark" ? "light" : "dark");
+});
+
+// ── Modals (replacing native alert/confirm/prompt) ─────────────────────────
+function openModal(html, wide = false) {
+  const root = document.getElementById("modalRoot");
+  root.innerHTML = `<div class="modal ${wide ? "wide" : ""}">${html}</div>`;
+  root.classList.remove("hidden");
+  return root;
+}
+function closeModal() {
+  const root = document.getElementById("modalRoot");
+  root.classList.add("hidden");
+  root.innerHTML = "";
+}
+function showConfirm({ title, body, confirmText = "Подтвердить", danger = false }) {
+  return new Promise(resolve => {
+    const root = openModal(`
+      <h3>${esc(title)}</h3>
+      <p>${esc(body)}</p>
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary" data-m="cancel">Отмена</button>
+        <button type="button" class="${danger ? "btn-danger" : "btn-primary"}" data-m="ok">${esc(confirmText)}</button>
+      </div>`);
+    const finish = (v) => { closeModal(); resolve(v); };
+    root.querySelector('[data-m="cancel"]').addEventListener("click", () => finish(false));
+    root.querySelector('[data-m="ok"]').addEventListener("click", () => finish(true));
+    root.onclick = (ev) => { if (ev.target === root) finish(false); };
+  });
+}
+function showPrompt({ title, body = "", value = "", placeholder = "", password = false, confirmText = "Сохранить" }) {
+  return new Promise(resolve => {
+    const root = openModal(`
+      <h3>${esc(title)}</h3>
+      ${body ? `<p>${esc(body)}</p>` : ""}
+      <input id="mPromptIn" type="${password ? "password" : "text"}" value="${esc(value)}" placeholder="${esc(placeholder)}" style="width:100%">
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary" data-m="cancel">Отмена</button>
+        <button type="button" class="btn-primary" data-m="ok">${esc(confirmText)}</button>
+      </div>`);
+    const input = root.querySelector("#mPromptIn");
+    input.focus();
+    const finish = (v) => { closeModal(); resolve(v); };
+    root.querySelector('[data-m="cancel"]').addEventListener("click", () => finish(null));
+    root.querySelector('[data-m="ok"]').addEventListener("click", () => finish(input.value));
+    input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") finish(input.value); if (ev.key === "Escape") finish(null); });
+    root.onclick = (ev) => { if (ev.target === root) finish(null); };
+  });
+}
+function showImageLightbox(url, caption = "") {
+  const root = openModal(`
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <h3 style="margin:0">${esc(caption || "Спектрограмма")}</h3>
+      <button type="button" class="btn-secondary btn-sm" data-m="close">Закрыть</button>
+    </div>
+    <img src="${esc(url)}" alt="" style="width:100%;border-radius:10px;border:1px solid var(--border);display:block">`, true);
+  root.querySelector('[data-m="close"]').addEventListener("click", closeModal);
+  root.onclick = (ev) => { if (ev.target === root) closeModal(); };
+}
+
+// ── API Client ─────────────────────────────────────────────────────────────
+async function refreshSession() {
+  if (!refreshToken) return false;
+  if (refreshing) return refreshing;
+  refreshing = (async () => {
+    try {
+      const r = await fetch("/v1/auth/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refreshToken }),
+      });
+      if (!r.ok) return false;
+      const auth = await r.json();
+      token = auth.accessToken || "";
+      refreshToken = auth.refreshToken || refreshToken;
+      localStorage.setItem(TOKEN_KEY, token);
+      localStorage.setItem(REFRESH_KEY, refreshToken);
+      return !!token;
+    } catch { return false; }
+  })();
+  try { return await refreshing; } finally { refreshing = null; }
+}
+async function api(path, opts = {}, retried = false) {
+  const headers = { ...(opts.headers || {}) };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (opts.body && !(opts.body instanceof FormData)) headers["Content-Type"] = "application/json";
+  const r = await fetch(path, { ...opts, headers });
+  if (r.status === 401) {
+    if (!retried && await refreshSession()) return api(path, opts, true);
+    logout();
+    throw new Error("Требуется вход");
+  }
+  if (!r.ok) {
+    let msg = `HTTP ${r.status}`;
+    try { const j = await r.json(); msg = j.detail || j.title || j.error?.message || msg; } catch {}
+    throw new Error(msg);
+  }
+  if (r.status === 204) return null;
+  return r.json();
+}
+function el(tag, attrs = {}, children = []) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") n.className = v;
+    else if (k === "text") n.textContent = v;
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v);
+  }
+  for (const c of children) n.append(c);
+  return n;
+}
+
+// ── Auth & Navigation ──────────────────────────────────────────────────────
+function logout() {
+  token = "";
+  refreshToken = "";
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(REFRESH_KEY);
+  if (Q.jobTimer) { clearInterval(Q.jobTimer); Q.jobTimer = null; }
+  if (Q.scanTimer) { clearInterval(Q.scanTimer); Q.scanTimer = null; }
+  document.getElementById("loginScreen").classList.remove("hidden");
+  document.getElementById("shell").classList.add("hidden");
+}
+async function showAdmin(me) {
+  document.getElementById("loginScreen").classList.add("hidden");
+  document.getElementById("shell").classList.remove("hidden");
+  const label = me.displayName || me.email || "Администратор";
+  document.getElementById("whoLabel").textContent = label;
+  document.getElementById("whoAvatar").textContent = label.slice(0, 1).toUpperCase();
+  refreshCensorshipBadge();
+  await loadTab("quality");
+}
+document.getElementById("loginForm").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const msg = document.getElementById("loginMsg");
+  msg.className = "msg";
+  msg.textContent = "";
+  try {
+    const r = await fetch("/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: document.getElementById("loginEmail").value,
+        password: document.getElementById("loginPass").value,
+      }),
+    });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.detail || `HTTP ${r.status}`); }
+    const auth = await r.json();
+    token = auth.accessToken;
+    refreshToken = auth.refreshToken || "";
+    localStorage.setItem(TOKEN_KEY, token);
+    if (refreshToken) localStorage.setItem(REFRESH_KEY, refreshToken);
+    const me = await api("/admin/api/me");
+    if (me.role !== "admin") { logout(); throw new Error("Нужна роль admin"); }
+    await showAdmin(me);
+  } catch (e) { msg.className = "msg err"; msg.textContent = e.message; }
+});
+document.getElementById("logoutBtn").addEventListener("click", logout);
+document.getElementById("openSidebar").addEventListener("click", () => document.getElementById("sidebar").classList.add("open"));
+document.getElementById("closeSidebar").addEventListener("click", () => document.getElementById("sidebar").classList.remove("open"));
+document.querySelectorAll("#tabs button").forEach(btn => btn.addEventListener("click", () => {
+  document.getElementById("sidebar").classList.remove("open");
+  loadTab(btn.dataset.tab);
+}));
+document.getElementById("globalSearch").addEventListener("keydown", (ev) => {
+  if (ev.key !== "Enter") return;
+  Q.query = ev.target.value.trim();
+  Q.offset = 0;
+  loadTab("quality");
+});
+
+async function loadTab(name) {
+  activeTab = name;
+  closeMenus();
+  document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
+  for (const id of ["sources", "invites", "users", "quality", "censorship", "recommendations", "embeds", "status"]) {
+    document.getElementById(`tab-${id}`).classList.toggle("hidden", id !== name);
+  }
+  if (name !== "quality" && Q.jobTimer) { clearInterval(Q.jobTimer); Q.jobTimer = null; }
+  if (name === "sources") await loadSources();
+  if (name === "invites") await loadInvites();
+  if (name === "users") await loadUsers();
+  if (name === "quality") await loadQuality();
+  if (name === "censorship") await loadCensorshipTab();
+  if (name === "recommendations") await loadRecommendations();
+  if (name === "embeds") await loadEmbeds();
+  if (name === "status") await loadStatus();
+}
+
+function updateCensorshipBadge(count) {
+  const b = document.getElementById("censorshipBadge");
+  if (!b) return;
+  const n = Number(count || 0);
+  b.textContent = String(n);
+  b.classList.toggle("hidden", n <= 0);
+}
+async function refreshCensorshipBadge() {
+  try {
+    const data = await api("/admin/api/censorship?status=pending");
+    updateCensorshipBadge(data.pendingCount ?? (data.items || []).length);
+  } catch {}
+}
+
+async function uploadTrackReplacement(endpoint, onSuccess) {
+  const picker = document.createElement("input");
+  picker.type = "file";
+  picker.accept = ".mp3,.flac,.m4a,.aac,.ogg,.opus,.wav,.alac,.wma,audio/*";
+  picker.addEventListener("change", async () => {
+    const file = picker.files?.[0];
+    if (!file) return;
+    toast(`Загрузка ${file.name}…`);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await api(endpoint, { method: "POST", body: fd });
+      const info = res.codec ? `${res.codec.toUpperCase()} ${res.bitrateKbps || "?"} kbps` : "готово";
+      toast(`Файл заменён (${info})`, "ok");
+      await onSuccess(res);
+    } catch (e) { toast(e.message, "err"); }
+  });
+  picker.click();
+}
+
+// ── 1. Sources ─────────────────────────────────────────────────────────────
+async function loadSources() {
+  const prio = document.getElementById("priorityCards");
+  const root = document.getElementById("sourcesGrid");
+  root.innerHTML = `<p class="dim">Загрузка…</p>`;
+  prio.innerHTML = "";
+  try {
+    const [data, priority, proxyCfg] = await Promise.all([
+      api("/admin/api/sources"),
+      api("/admin/api/metadata-priority"),
+      api("/admin/api/proxy"),
+    ]);
+    prio.append(renderProxyCard(proxyCfg), renderPriorityCard(priority.items));
+    root.innerHTML = "";
+    for (const s of data.items) root.append(renderSourceCard(s));
+  } catch (e) { root.innerHTML = `<p class="msg err">${esc(e.message)}</p>`; }
+}
+document.getElementById("srcRefresh").addEventListener("click", loadSources);
+
+function renderProxyCard(cfg) {
+  const card = el("div", { class: "card" });
+  card.append(el("h2", { text: "Сеть и прокси" }));
+  card.append(el("p", { class: "dim", text: "Модульная маршрутизация без рестарта. Выключите, если на хосте системный VPN." }));
+  const cb = el("input", { type: "checkbox" });
+  cb.checked = !!cfg.enabled;
+  const defIn = el("input", { type: "text", placeholder: "socks5h://singbox:2080", value: cfg.defaultProxy || "" });
+  const ovStr = Object.entries(cfg.overrides || {}).map(([k, v]) => `${k}=${v}`).join(", ");
+  const ovIn = el("input", { type: "text", placeholder: "deezer=socks5h://127.0.0.1:1080, yandex=direct", value: ovStr });
+  const msg = el("div", { class: "msg" });
+  const btn = el("button", { class: "btn-primary btn-sm", type: "button", text: "Применить без рестарта" });
+  btn.addEventListener("click", async () => {
+    try {
+      const overrides = {};
+      for (const part of ovIn.value.split(",")) {
+        const [k, ...rest] = part.split("=");
+        if (k && rest.length) overrides[k.trim()] = rest.join("=").trim();
+      }
+      await api("/admin/api/proxy", { method: "PUT", body: JSON.stringify({ enabled: cb.checked, defaultProxy: defIn.value.trim(), overrides }) });
+      msg.className = "msg ok"; msg.textContent = "Маршрутизация обновлена";
+      toast("Настройки прокси применены", "ok");
+      setTimeout(loadSources, 350);
+    } catch (e) { msg.className = "msg err"; msg.textContent = e.message; }
+  });
+  card.append(
+    el("label", { class: "row", style: "margin:10px 0" }, [cb, document.createTextNode("Использовать прокси-маршрутизацию")]),
+    el("label", { class: "field" }, [el("span", { text: "Прокси по умолчанию" }), defIn]),
+    el("label", { class: "field" }, [el("span", { text: "Оверрайды (source=proxy|direct)" }), ovIn]),
+    el("div", { class: "row" }, [btn]),
+    msg
+  );
+  return card;
+}
+function renderPriorityCard(items) {
+  const card = el("div", { class: "card" });
+  card.append(el("h2", { text: "Приоритет метаданных" }));
+  card.append(el("p", { class: "dim", text: "Источники левее выбираются первыми при синтезе тегов. Меняется без рестарта." }));
+  const input = el("input", { type: "text", value: items.map(i => i.connector).join(", ") });
+  const msg = el("div", { class: "msg" });
+  const btn = el("button", { class: "btn-primary btn-sm", type: "button", text: "Сохранить" });
+  btn.addEventListener("click", async () => {
+    try {
+      const order = input.value.split(",").map(x => x.trim()).filter(Boolean);
+      await api("/admin/api/metadata-priority", { method: "PUT", body: JSON.stringify({ order }) });
+      msg.className = "msg ok"; msg.textContent = "Сохранено";
+      toast("Приоритет метаданных сохранён", "ok");
+    } catch (e) { msg.className = "msg err"; msg.textContent = e.message; }
+  });
+  card.append(el("label", { class: "field", style: "margin-top:10px" }, [el("span", { text: "Порядок коннекторов" }), input]), el("div", { class: "row" }, [btn]), msg);
+  return card;
+}
+function renderSourceCard(s) {
+  const card = el("div", { class: "card" });
+  const cls = !s.enabled ? "muted" : s.status === "connected" ? "ok" : (s.status === "error" || s.status === "expired" ? "err" : "warn");
+  const head = el("div", { class: "row", style: "justify-content:space-between;margin-bottom:6px" }, [
+    el("h2", { style: "margin:0", text: s.label }),
+    el("span", { class: `pill ${cls}`, text: s.enabled ? (STATUS_RU[s.status] || s.status) : "выключен" }),
+  ]);
+  card.append(head);
+  if (s.playback) card.append(el("div", { class: "muted", text: s.playback }));
+  if (s.effectiveProxy) card.append(el("div", { class: "muted", text: `Маршрут: ${s.effectiveProxy}` }));
+  if (s.help) card.append(el("p", { class: "dim", style: "margin:6px 0", text: s.help }));
+  if (Array.isArray(s.instructions) && s.instructions.length) {
+    card.append(el("details", { class: "accordion", style: "margin:8px 0" }, [
+      el("summary", { text: `Инструкция (${s.instructions.length})` }),
+      el("ol", { style: "padding-left:18px;margin:4px 0 8px;color:var(--text-secondary);font-size:12.5px" }, s.instructions.map(step => el("li", { text: step }))),
+    ]));
+  }
+  if (s.profile && Object.keys(s.profile).length) {
+    if (s.name === "vk" && s.profile.components && typeof s.profile.components === "object") {
+      const c = s.profile.components;
+      const pills = el("div", { class: "row", style: "margin:8px 0;gap:6px" });
+      for (const [label, ok] of [["login.vk.ru p", !!c.p], ["vk.ru remixsid", !!c.remixsid], ["web_token 6287487", !!c.web_token]]) {
+        pills.append(el("span", { class: `pill ${ok ? "ok" : "err"}`, text: `${ok ? "OK" : "НЕТ"}: ${label}` }));
+      }
+      card.append(pills);
+    }
+    card.append(el("pre", { class: "code-box", text: JSON.stringify(s.profile, null, 2) }));
+  }
+  const msg = el("div", { class: "msg" });
+  const say = (t, ok = true) => { msg.className = `msg ${ok ? "ok" : "err"}`; msg.textContent = t; };
+  if (s.name === "vk") {
+    const mkBtn = (label, endpoint, fname) => {
+      const b = el("button", { type: "button", class: "btn-secondary btn-sm", text: label });
+      b.addEventListener("click", async () => {
+        b.disabled = true;
+        try {
+          const res = await fetch(endpoint, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url; a.download = fname; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+          say(`Скачано: ${fname}`);
+        } catch (e) { say(`Ошибка: ${e.message}`, false); }
+        finally { b.disabled = false; }
+      });
+      return b;
+    };
+    card.append(el("div", { class: "row", style: "margin:10px 0 8px" }, [
+      mkBtn("Chrome (.zip)", "/admin/api/sources/vk/extension.zip", "kwhale-vk-sync.zip"),
+      mkBtn("Firefox (.xpi)", "/admin/api/sources/vk/extension.xpi", "kwhale-vk-sync-firefox.xpi"),
+    ]));
+  }
+  if (s.auth !== "env") {
+    const form = el("form", { style: "margin-top:10px" });
+    const inputs = {};
+    const fields = [...(s.fields || []).map(f => ({ f, req: true })), ...(s.optional_fields || []).map(f => ({ f, req: false })), ...(s.alt_fields || []).map(f => ({ f, req: false }))];
+    for (const { f, req } of fields) {
+      if (f === "cookies") {
+        const ta = el("textarea", { rows: "3", autocomplete: "off", placeholder: "JSON (VK Sync / Cookie-Editor), cookies.txt или cURL" });
+        inputs[f] = ta;
+        const fi = el("input", { type: "file", accept: ".txt,.json,text/plain,application/json" });
+        fi.addEventListener("change", async () => {
+          const file = fi.files?.[0];
+          if (!file) return;
+          try {
+            let text = (await file.text()).trim();
+            const isVk = d => { const h = String(d || "").replace(/^#httponly_/i, "").trim().replace(/^\.+/, "").toLowerCase(); return h === "vk.ru" || h.endsWith(".vk.ru") || h === "vk.com" || h.endsWith(".vk.com"); };
+            if (text.startsWith("[") || text.startsWith("{")) {
+              try {
+                const parsed = JSON.parse(text);
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.format === "kwhale-vk-sync-v1") {
+                  if (parsed.token && inputs.token && !inputs.token.value.trim()) inputs.token.value = String(parsed.token);
+                  text = JSON.stringify(parsed);
+                } else {
+                  const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.cookies) ? parsed.cookies : null);
+                  if (arr) {
+                    const vkOnly = arr.filter(x => x && typeof x === "object" && (!x.domain || isVk(x.domain)));
+                    if (!vkOnly.length) { say("В JSON не найдено cookies от vk.ru / vk.com", false); return; }
+                    text = JSON.stringify(vkOnly);
+                  }
+                }
+              } catch {}
+            } else {
+              const lines = text.split(/\r?\n/);
+              const netscape = lines.some(l => /^\s*#\s*netscape/i.test(l) || /^\s*#HttpOnly_/i.test(l) || (l.match(/\t/g) || []).length >= 6);
+              if (netscape) {
+                const vkLines = lines.filter(l => { const p = l.trim().split("\t"); return p.length >= 7 && isVk(p[0]); });
+                if (!vkLines.length) { say("В cookies.txt не найдено VK cookies", false); return; }
+                text = vkLines.join("\n");
+              }
+            }
+            ta.value = text;
+            say(`Загружены cookies из ${file.name} (${text.length} симв.)`);
+          } catch (e) { say(e.message, false); } finally { fi.value = ""; }
+        });
+        const pick = el("span", { class: "file-pick" }, [el("button", { type: "button", class: "btn-secondary btn-sm", text: "Загрузить .txt / .json" }), fi]);
+        form.append(el("label", { class: "field" }, [el("span", { text: (s.field_help?.[f] || f) + (req ? "" : " (необяз.)") }), ta, pick]));
+      } else {
+        const type = /password|token|arl|secret|key|cookies?|p$|remixnttpid/i.test(f) ? "password" : "text";
+        const inp = el("input", { type, autocomplete: "off" });
+        inputs[f] = inp;
+        form.append(el("label", { class: "field" }, [el("span", { text: (s.field_help?.[f] || f) + (req ? "" : " (необяз.)") }), inp]));
+      }
+    }
+    const submitBtn = el("button", { type: "submit", class: "btn-primary btn-sm", text: "Подключить" });
+    form.addEventListener("submit", async ev => {
+      ev.preventDefault(); submitBtn.disabled = true;
+      try {
+        const payload = {};
+        for (const [f, i] of Object.entries(inputs)) if (i.value.trim()) payload[f] = i.value.trim();
+        await api(`/admin/api/sources/${s.name}/connect`, { method: "POST", body: JSON.stringify({ fields: payload }) });
+        say("Подключено"); toast(`${s.label}: подключено`, "ok"); setTimeout(loadSources, 450);
+      } catch (e) { say(e.message, false); }
+      submitBtn.disabled = false;
+    });
+    form.append(submitBtn);
+    card.append(form);
+  }
+  const actions = el("div", { class: "row", style: "margin-top:10px;padding-top:10px;border-top:1px solid var(--border)" });
+  if (s.connected || s.env_ready || s.auth === "env") {
+    actions.append(el("button", { class: "btn-secondary btn-sm", type: "button", text: "Проверить", onclick: async () => {
+      try { const r = await api(`/admin/api/sources/${s.name}/check`, { method: "POST" }); say(r.message || "OK", r.ok); if (r.ok) setTimeout(loadSources, 450); }
+      catch (e) { say(e.message, false); }
+    }}));
+  }
+  if (s.connected && s.auth !== "env") {
+    actions.append(el("button", { class: "btn-danger btn-sm", type: "button", text: "Отключить", onclick: async () => {
+      try { await api(`/admin/api/sources/${s.name}`, { method: "DELETE" }); say("Отключено"); setTimeout(loadSources, 350); }
+      catch (e) { say(e.message, false); }
+    }}));
+  }
+  const cb = el("input", { type: "checkbox" });
+  cb.checked = !!s.enabled;
+  cb.addEventListener("change", async () => {
+    try { await api(`/admin/api/sources/${s.name}/enabled`, { method: "POST", body: JSON.stringify({ enabled: cb.checked }) }); say(cb.checked ? "Включён" : "Выключен"); }
+    catch (e) { say(e.message, false); cb.checked = !cb.checked; }
+  });
+  actions.append(el("label", { class: "row", style: "margin-left:auto;gap:6px;font-size:12.5px" }, [cb, document.createTextNode("В поиске")]));
+  card.append(actions, msg);
+  return card;
+}
+
+// ── 2. Invites ─────────────────────────────────────────────────────────────
+async function loadInvites() {
+  const root = document.getElementById("invitesTable");
+  root.innerHTML = `<p class="dim" style="padding:16px">Загрузка…</p>`;
+  try {
+    const data = await api("/admin/api/invites");
+    const rows = (data.items || []).map(i => `<tr>
+      <td class="tnum">${esc(i.id)}</td>
+      <td><span class="pill ${i.status === "active" ? "ok" : "muted"}">${esc(i.status)}</span></td>
+      <td class="dim tnum">${fmtDateShort(i.createdAt)}</td>
+      <td class="dim tnum">${fmtDateShort(i.expiresAt)}</td>
+      <td>${esc(i.createdBy || "—")}</td>
+      <td>${esc(i.usedBy || "—")}</td>
+      <td style="text-align:right">${i.status === "active" ? `<button type="button" class="btn-danger btn-sm" data-inv-del="${esc(i.id)}">Отозвать</button>` : ""}</td>
+    </tr>`).join("");
+    root.innerHTML = `<table><thead><tr><th>ID</th><th>Статус</th><th>Создан</th><th>Истекает</th><th>Создал</th><th>Использовал</th><th></th></tr></thead><tbody>${rows || `<tr><td colspan="7" class="dim" style="text-align:center;padding:24px">Инвайтов нет</td></tr>`}</tbody></table>`;
+    root.querySelectorAll("[data-inv-del]").forEach(b => b.addEventListener("click", async () => {
+      try { await api(`/admin/api/invites/${b.dataset.invDel}`, { method: "DELETE" }); toast("Инвайт отозван", "ok"); await loadInvites(); }
+      catch (e) { toast(e.message, "err"); }
+    }));
+  } catch (e) { root.innerHTML = `<p class="msg err" style="padding:16px">${esc(e.message)}</p>`; }
+}
+document.getElementById("newInviteBtn").addEventListener("click", async () => {
+  const box = document.getElementById("inviteTokenBox");
+  try {
+    const inv = await api("/admin/api/invites", { method: "POST", body: JSON.stringify({ days: 7 }) });
+    box.classList.remove("hidden");
+    box.innerHTML = `<div class="row" style="justify-content:space-between">
+      <div><strong>Одноразовый инвайт (7 дней)</strong><div class="muted">Скопируйте токен сейчас — он больше не показывается.</div></div>
+      <button id="copyInvBtn" type="button" class="btn-secondary btn-sm">Скопировать</button>
+    </div><pre class="code-box">${esc(inv.token)}</pre>`;
+    document.getElementById("copyInvBtn").addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(inv.token); toast("Токен скопирован", "ok"); } catch { toast("Не удалось скопировать", "err"); }
+    });
+    await loadInvites();
+  } catch (e) { toast(e.message, "err"); }
+});
+
+// ── 3. Users ───────────────────────────────────────────────────────────────
+async function loadUsers() {
+  const root = document.getElementById("usersTable");
+  root.innerHTML = `<p class="dim" style="padding:16px">Загрузка…</p>`;
+  try {
+    const data = await api("/admin/api/users");
+    const rows = (data.items || []).map(u => `<tr data-uid="${esc(u.id)}">
+      <td class="tnum">${esc(u.id)}</td>
+      <td><input type="email" class="uEmail" value="${esc(u.email || "")}" style="min-width:190px;padding:6px 9px"></td>
+      <td><input type="text" class="uName" value="${esc(u.displayName || "")}" style="min-width:140px;padding:6px 9px"></td>
+      <td><select class="uRole" style="padding:6px 9px"><option value="user" ${u.role === "user" ? "selected" : ""}>user</option><option value="admin" ${u.role === "admin" ? "selected" : ""}>admin</option></select></td>
+      <td class="tnum">${u.activeSessions ?? 0}</td>
+      <td class="dim tnum">${fmtDateShort(u.createdAt)}</td>
+      <td><div class="row" style="flex-wrap:nowrap">
+        <button type="button" class="btn-primary btn-sm" data-u-save="${esc(u.id)}">Сохранить</button>
+        <button type="button" class="btn-secondary btn-sm" data-u-pw="${esc(u.id)}">Пароль</button>
+        <button type="button" class="btn-danger btn-sm" data-u-rev="${esc(u.id)}">Сброс сессий</button>
+      </div></td>
+    </tr>`).join("");
+    root.innerHTML = `<table><thead><tr><th>ID</th><th>Email</th><th>Имя</th><th>Роль</th><th>Сессии</th><th>Создан</th><th>Действия</th></tr></thead><tbody>${rows}</tbody></table>`;
+    root.querySelectorAll("[data-u-save]").forEach(btn => btn.addEventListener("click", async () => {
+      const id = btn.dataset.uSave;
+      const tr = btn.closest("tr");
+      try {
+        await api(`/admin/api/users/${id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ email: tr.querySelector(".uEmail").value.trim(), displayName: tr.querySelector(".uName").value.trim(), role: tr.querySelector(".uRole").value }),
+        });
+        toast(`Пользователь #${id} обновлён`, "ok");
+        await loadUsers();
+      } catch (e) { toast(e.message, "err"); }
+    }));
+    root.querySelectorAll("[data-u-pw]").forEach(btn => btn.addEventListener("click", async () => {
+      const id = btn.dataset.uPw;
+      const pw = await showPrompt({ title: `Сброс пароля #${id}`, body: "Минимум 8 символов. Все активные refresh-токены будут отозваны.", password: true, confirmText: "Сбросить пароль" });
+      if (pw === null) return;
+      if (pw.length < 8) { toast("Пароль должен быть не короче 8 символов", "err"); return; }
+      try {
+        await api(`/admin/api/users/${id}/password`, { method: "POST", body: JSON.stringify({ newPassword: pw }) });
+        toast(`Пароль #${id} сброшен`, "ok");
+        await loadUsers();
+      } catch (e) { toast(e.message, "err"); }
+    }));
+    root.querySelectorAll("[data-u-rev]").forEach(btn => btn.addEventListener("click", async () => {
+      const id = btn.dataset.uRev;
+      const ok = await showConfirm({ title: `Отозвать сессии #${id}?`, body: "Пользователь будет разлогинен на всех устройствах.", confirmText: "Отозвать", danger: true });
+      if (!ok) return;
+      try {
+        const r = await api(`/admin/api/users/${id}/sessions/revoke`, { method: "POST" });
+        toast(`Отозвано сессий: ${r.revoked ?? 0}`, "ok");
+        await loadUsers();
+      } catch (e) { toast(e.message, "err"); }
+    }));
+  } catch (e) { root.innerHTML = `<p class="msg err" style="padding:16px">${esc(e.message)}</p>`; }
+}
+
+// ── 4. Quality (Reference 3) ───────────────────────────────────────────────
+const Q = {
+  days: 30, limit: 50, offset: 0, presence: "all", connector: "", codec: "",
+  filter: "all", sort: "worst", query: "", allowFallback: true, resetUnavailable: false,
+  selected: new Set(), items: [], scanTimer: null, jobTimer: null, scanFinished: null,
+};
+function sayQMsg(text, ok = true) {
+  const n = document.getElementById("qMsg");
+  if (!n) return;
+  n.textContent = text || "";
+  n.className = text ? `msg ${ok ? "ok" : "err"}` : "msg";
+}
+function qParams() {
+  const p = new URLSearchParams();
+  p.set("days", Q.days); p.set("limit", Q.limit); p.set("offset", Q.offset);
+  p.set("presence", Q.presence); p.set("sort", Q.sort);
+  if (Q.connector) p.set("connector", Q.connector);
+  if (Q.codec) p.set("codec", Q.codec);
+  if (Q.query) p.set("q", Q.query);
+  const fMap = {
+    upgrade: ["canUpgrade", "true"], corrupt: ["corrupt", "true"], redownloadable: ["redownloadable", "true"],
+    duplicates: ["duplicates", "true"], low: ["maxBitrate", "191"], gte320: ["minBitrate", "320"],
+    lossless: ["lossless", "true"], lossy: ["lossless", "false"], unknown: ["tier", "0"],
+    played: ["played", "true"], unplayed: ["played", "false"],
+  };
+  if (fMap[Q.filter]) p.set(fMap[Q.filter][0], fMap[Q.filter][1]);
+  return p;
+}
+function syncQualityControls() {
+  const set = (id, v) => { const n = document.getElementById(id); if (n) n.value = String(v); };
+  set("qPresence", Q.presence); set("qConnector", Q.connector); set("qCodec", Q.codec);
+  set("qFilter", Q.filter); set("qSort", Q.sort); set("qLimit", Q.limit); set("qSearch", Q.query);
+  document.querySelectorAll("#qChips > .chip[data-chip]").forEach(btn => {
+    const c = btn.dataset.chip;
+    const on = (c === "all" && Q.presence === "all" && Q.filter === "all")
+      || ((c === "failed" || c === "pending") && Q.presence === c && Q.filter === "all")
+      || (c === "upgrade" && Q.filter === "upgrade");
+    btn.classList.toggle("active", on);
+  });
+}
+function fmtQualityBadge(q) {
+  if (!q) return `<span class="pill muted">не измерено</span>`;
+  if (q.error) return `<span class="pill err" title="${esc(q.error)}">ошибка чтения</span>`;
+  if (q.lossless) {
+    const codec = (q.codec || "flac").toUpperCase();
+    const extra = q.bitDepth ? `${q.bitDepth}-bit` : "lossless";
+    return `<span class="pill ok">${esc(codec)}</span> <span class="muted">${esc(extra)}</span>`;
+  }
+  const br = q.bitrateKbps || 0;
+  const cls = br >= 320 ? "info" : (br >= 192 ? "warn" : "err");
+  return `<span class="pill ${cls}">${esc((q.codec || "?").toUpperCase())}</span> <span class="muted tnum">${br ? `${br} kbps` : "?"}</span>`;
+}
+function renderQualityKpi(o) {
+  const lib = o.library || { tracks: 0, distribution: {} };
+  const dist = lib.distribution || {};
+  const totalTracks = (lib.tracks || 0) + (o.missingCount || 0);
+  const denom = Math.max(1, lib.tracks || 0);
+  const vLossless = dist.lossless || 0;
+  const v320 = dist.gte320 || 0;
+  const vMid = (dist.b256 || 0) + (dist.b192 || 0);
+  const vLow = (dist.b128 || 0) + (dist.low128 || 0);
+  const vUnk = dist.unknown || 0;
+  const pct = (v) => ((v / denom) * 100).toFixed(1);
+  const miss = o.missingCount || 0, fail = o.failedCount || 0, pend = o.pendingCount || 0;
+  document.getElementById("qKpiStrip").innerHTML = `
+    <div class="kpi-block"><div class="kpi-label">Всего треков</div><div class="kpi-value">${fmtNum(totalTracks)}</div></div>
+    <div class="kpi-block"><div class="kpi-label">Скачанные</div><div class="kpi-value">${fmtNum(lib.tracks || 0)}</div></div>
+    <div class="kpi-block"><div class="kpi-label">Ошибки</div><div class="kpi-value" style="color:${fail ? "var(--err)" : "inherit"}">${fmtNum(fail)}</div></div>
+    <div class="dist-wrap">
+      <div class="dist-main">
+        <div class="kpi-label">Качество (распределение) · Lossless ${pct(vLossless)}%</div>
+        <div class="seg-bar">
+          <span style="width:${pct(vLossless)}%;background:var(--ok)" title="FLAC / Hi-Res: ${vLossless}"></span>
+          <span style="width:${pct(v320)}%;background:var(--lime)" title="≥ 320 kbps: ${v320}"></span>
+          <span style="width:${pct(vMid)}%;background:var(--warn)" title="192–319 kbps: ${vMid}"></span>
+          <span style="width:${pct(vLow)}%;background:var(--err)" title="≤ 191 kbps: ${vLow}"></span>
+          <span style="width:${pct(vUnk)}%;background:var(--text-muted);opacity:0.4" title="Не измерено: ${vUnk}"></span>
+        </div>
+      </div>
+      <div class="dist-legend tnum">
+        <span><i class="dot" style="background:var(--ok)"></i>FLAC / Hi-Res — ${pct(vLossless)}%</span>
+        <span><i class="dot" style="background:var(--warn)"></i>192–319 кбит/с — ${pct(vMid)}%</span>
+        <span><i class="dot" style="background:var(--lime)"></i>≥ 320 кбит/с — ${pct(v320)}%</span>
+        <span><i class="dot" style="background:var(--err)"></i>&lt; 192 кбит/с — ${pct(vLow)}%</span>
+      </div>
+    </div>`;
+  const mb = document.getElementById("missingBadge");
+  if (mb) { mb.textContent = String(miss); mb.classList.toggle("hidden", miss <= 0); }
+  const mc = document.getElementById("qMissingCount"); if (mc) mc.textContent = miss ? `(${miss})` : "";
+  const fc = document.getElementById("qFailedCount"); if (fc) fc.textContent = fail ? `(${fail})` : "";
+  const pc = document.getElementById("qPendingCount"); if (pc) pc.textContent = pend ? `(${pend})` : "";
+}
+function updateQualityBulkBar() {
+  const bar = document.getElementById("qBulkBar");
+  const n = Q.selected.size;
+  bar.classList.toggle("hidden", n === 0);
+  document.getElementById("qBulkCount").textContent = `Выбрано: ${n}`;
+}
+function renderQualityTable(page) {
+  Q.items = page.items || [];
+  Q.selected.clear();
+  updateQualityBulkBar();
+  const root = document.getElementById("qTable");
+  if (!Q.items.length) {
+    root.innerHTML = `<p class="dim" style="padding:24px;text-align:center">Ничего не найдено.</p>`;
+    renderQualityPager(page);
+    return;
+  }
+  const rows = Q.items.map(i => {
+    const hasLocal = i.hasLocal !== false;
+    const perm = !!i.permanent;
+    const sources = i.sources || [];
+    const bestLabel = i.best ? esc(i.best.label) : `<span class="muted">нет источника</span>`;
+    const badges = [
+      !hasLocal ? `<span class="pill err">нет файла</span>` : "",
+      (i.localCount || 0) > 1 ? `<span class="pill warn">дублей: ${i.localCount}</span>` : "",
+      i.canUpgrade ? `<span class="pill info">можно лучше</span>` : "",
+      perm ? `<span class="pill muted">загружен</span>` : "",
+      i.job ? `<span class="pill ${i.job.status === "failed" ? "err" : (i.job.status === "done" ? "ok" : "warn")}" title="${esc(i.job.error || i.job.status)}">${esc(i.job.status)}</span>` : "",
+    ].filter(Boolean).join(" ");
+    const srcSelect = !perm ? `<select class="qsrc" data-id="${esc(i.id)}" style="padding:4px 7px;font-size:12px;margin-top:3px;max-width:210px">
+      <option value="">Авто (лучший)</option>
+      ${sources.map(s => `<option value="${esc(s.connector)}::${esc(s.externalId)}">${esc(s.label)}${!s.available ? " [недост.]" : ""}</option>`).join("")}
+      <option value="__rescan__">Поиск по всем заново</option>
+    </select>` : "";
+    return `<tr>
+      <td style="width:36px"><input class="qCheck" type="checkbox" data-id="${esc(i.id)}" ${perm ? "disabled" : ""}></td>
+      <td>
+        <div class="row-nowrap">
+          ${thumbHtml(i.imageId)}
+          <div style="min-width:0">
+            <div style="font-weight:600" class="truncate">${esc(i.title)} <span class="muted tnum">#${esc(i.id)}</span> ${badges}</div>
+            <div class="dim truncate">${esc((i.artists || []).join(", "))}${i.album ? ` · ${esc(i.album)}` : ""}</div>
+            ${i.job && i.job.status === "failed" && i.job.error ? `<div style="color:var(--err);font-size:11.5px">${esc(i.job.error)}</div>` : ""}
+          </div>
+        </div>
+      </td>
+      <td style="white-space:nowrap">${hasLocal ? fmtQualityBadge(i.quality) : `<span class="pill warn">отсутствует</span>`}</td>
+      <td><div>${bestLabel}</div>${srcSelect}</td>
+      <td class="tnum">${fmtNum(i.plays)}</td>
+      <td class="dim tnum" style="white-space:nowrap">${fmtDateShort(i.downloadedAt || i.job?.updatedAt)}</td>
+      <td style="text-align:right;width:48px">
+        <div class="menu-anchor">
+          <button type="button" class="icon-btn" data-qmenu="${esc(i.id)}" aria-label="Действия">
+            <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
+          </button>
+          <div class="dropdown hidden" id="qm-${esc(i.id)}">
+            ${!perm ? `<button type="button" data-qact="redl" data-id="${esc(i.id)}">Перекачать</button>` : ""}
+            <button type="button" data-qact="replace" data-id="${esc(i.id)}">Заменить файл</button>
+            ${!perm && hasLocal ? `<div class="sep"></div><button type="button" class="danger" data-qact="del" data-id="${esc(i.id)}">Удалить файл</button>` : ""}
+          </div>
+        </div>
+      </td>
+    </tr>`;
+  }).join("");
+  root.innerHTML = `<table><thead><tr>
+    <th><input id="qAll" type="checkbox" aria-label="Выбрать все"></th>
+    <th>Трек</th><th>Качество</th><th>Источник</th><th>Прослушивания</th><th>Обновлён</th><th></th>
+  </tr></thead><tbody>${rows}</tbody></table>`;
+  root.querySelectorAll(".qCheck").forEach(cb => cb.addEventListener("change", () => {
+    cb.checked ? Q.selected.add(cb.dataset.id) : Q.selected.delete(cb.dataset.id);
+    cb.closest("tr").classList.toggle("selected", cb.checked);
+    updateQualityBulkBar();
+  }));
+  document.getElementById("qAll")?.addEventListener("change", (ev) => {
+    root.querySelectorAll(".qCheck:not(:disabled)").forEach(cb => {
+      cb.checked = ev.target.checked;
+      cb.checked ? Q.selected.add(cb.dataset.id) : Q.selected.delete(cb.dataset.id);
+      cb.closest("tr").classList.toggle("selected", cb.checked);
+    });
+    updateQualityBulkBar();
+  });
+  root.querySelectorAll("[data-qmenu]").forEach(btn => btn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const m = document.getElementById(`qm-${btn.dataset.qmenu}`);
+    const open = m && !m.classList.contains("hidden");
+    closeMenus();
+    if (m && !open) m.classList.remove("hidden");
+  }));
+  root.querySelectorAll("[data-qact]").forEach(btn => btn.addEventListener("click", () => {
+    closeMenus();
+    const id = btn.dataset.id;
+    const act = btn.dataset.qact;
+    if (act === "redl") qRedownloadOne(id);
+    if (act === "replace") uploadTrackReplacement(`/admin/api/quality/tracks/${id}/replace`, () => loadQuality(true));
+    if (act === "del") qBulkDelete([id]);
+  }));
+  renderQualityPager(page);
+}
+function renderQualityPager(page) {
+  const pager = document.getElementById("qPager");
+  const total = page.total || 0;
+  const pages = Math.max(1, Math.ceil(total / Q.limit));
+  const cur = Math.floor(Q.offset / Q.limit) + 1;
+  pager.innerHTML = `<button class="btn-secondary btn-sm" id="qPrev" ${Q.offset <= 0 ? "disabled" : ""}>←</button>
+    <span class="dim tnum">${cur} / ${pages} · всего ${fmtNum(total)}</span>
+    <button class="btn-secondary btn-sm" id="qNext" ${Q.offset + Q.limit >= total ? "disabled" : ""}>→</button>`;
+  document.getElementById("qPrev")?.addEventListener("click", () => { Q.offset = Math.max(0, Q.offset - Q.limit); loadQuality(); });
+  document.getElementById("qNext")?.addEventListener("click", () => { Q.offset += Q.limit; loadQuality(); });
+}
+async function loadQuality(silent = false) {
+  if (!silent) document.getElementById("qTable").innerHTML = `<p class="dim" style="padding:16px">Загрузка…</p>`;
+  syncQualityControls();
+  try {
+    const [overview, page] = await Promise.all([
+      api(`/admin/api/quality/overview?days=${Q.days}`),
+      api(`/admin/api/quality/tracks?${qParams().toString()}`),
+    ]);
+    renderQualityKpi(overview);
+    renderQualityTable(page);
+    await refreshScanStatus();
+    const active = (overview.pendingCount || 0) > 0 || (page.items || []).some(i => i.job && (i.job.status === "pending" || i.job.status === "running"));
+    if (active && !Q.jobTimer) {
+      Q.jobTimer = setInterval(() => { if (activeTab === "quality") loadQuality(true); }, 3500);
+    } else if (!active && Q.jobTimer) { clearInterval(Q.jobTimer); Q.jobTimer = null; }
+  } catch (e) { document.getElementById("qTable").innerHTML = `<p class="msg err" style="padding:16px">${esc(e.message)}</p>`; }
+}
+async function refreshScanStatus() {
+  try {
+    const s = await api("/admin/api/quality/scan");
+    const banner = document.getElementById("qScanBanner");
+    if (s.running) {
+      banner.classList.remove("hidden");
+      const pct = s.total ? Math.min(100, Math.round((s.scanned / s.total) * 100)) : 0;
+      document.getElementById("qScanStatus").textContent = `Сканирование: ${s.scanned} / ${s.total || "?"} · ошибок ${s.errors}`;
+      document.getElementById("qScanPct").textContent = `${pct}%`;
+      document.getElementById("qScanFill").style.width = `${pct}%`;
+      if (!Q.scanTimer) Q.scanTimer = setInterval(refreshScanStatus, 2000);
+      return;
+    }
+    if (Q.scanTimer) { clearInterval(Q.scanTimer); Q.scanTimer = null; }
+    banner.classList.add("hidden");
+    if (s.finishedAt && Q.scanFinished !== s.finishedAt) {
+      Q.scanFinished = s.finishedAt;
+      await loadQuality(true);
+    }
+  } catch {}
+}
+async function startQualityScan(force) {
+  try {
+    const res = await api("/admin/api/quality/rescan", { method: "POST", body: JSON.stringify({ all: true, force }) });
+    toast(res.started === false ? "Скан уже идёт" : "Сканирование запущено", "ok");
+    await refreshScanStatus();
+  } catch (e) { toast(e.message, "err"); }
+}
+async function qRedownloadWithOptions(ids, opts = {}) {
+  if (!ids.length) return;
+  try {
+    const res = await api("/admin/api/quality/redownload", {
+      method: "POST",
+      body: JSON.stringify({
+        trackIds: ids.map(Number),
+        connector: opts.connector ?? null,
+        externalId: opts.externalId ?? null,
+        allowFallback: !!(opts.allowFallback ?? Q.allowFallback),
+        resetUnavailable: !!(opts.resetUnavailable ?? Q.resetUnavailable),
+      }),
+    });
+    const txt = `Поставлено в очередь: ${res.queued}` + (res.cleanedDuplicates ? `, удалено дублей: ${res.cleanedDuplicates}` : "") + ((res.skipped || []).length ? `, пропущено: ${res.skipped.length}` : "");
+    sayQMsg(txt, res.queued > 0);
+    toast(txt, res.queued > 0 ? "ok" : "info");
+    await loadQuality(true);
+  } catch (e) { sayQMsg(e.message, false); toast(e.message, "err"); }
+}
+function qRedownloadOne(id) {
+  const sel = document.querySelector(`select.qsrc[data-id="${CSS.escape(String(id))}"]`);
+  const val = sel ? sel.value : "";
+  if (val === "__rescan__") return qRedownloadWithOptions([id], { allowFallback: true, resetUnavailable: true });
+  if (val.includes("::")) {
+    const [conn, ext] = [val.slice(0, val.indexOf("::")), val.slice(val.indexOf("::") + 2)];
+    const it = Q.items.find(x => String(x.id) === String(id));
+    const src = (it?.sources || []).find(s => s.connector === conn && s.externalId === ext);
+    return qRedownloadWithOptions([id], { connector: conn, externalId: ext, resetUnavailable: (src && !src.available) || Q.resetUnavailable });
+  }
+  return qRedownloadWithOptions([id]);
+}
+async function qBulkDelete(ids) {
+  if (!ids.length) return;
+  const ok = await showConfirm({ title: `Удалить ${ids.length} файлов?`, body: "Локальные файлы будут перемещены в _orphaned/quality/ (обратимо).", confirmText: "Удалить", danger: true });
+  if (!ok) return;
+  try {
+    const res = await api("/admin/api/quality/delete", { method: "POST", body: JSON.stringify({ trackIds: ids.map(Number) }) });
+    const txt = `Удалено: ${res.deletedFiles}, освобождено ${(res.bytesFreed / 1024 / 1024).toFixed(1)} МБ`;
+    sayQMsg(txt, true); toast(txt, "ok");
+    await loadQuality(true);
+  } catch (e) { sayQMsg(e.message, false); toast(e.message, "err"); }
+}
+function readQualityFilters() {
+  Q.query = document.getElementById("qSearch").value.trim();
+  Q.presence = document.getElementById("qPresence").value;
+  Q.connector = document.getElementById("qConnector").value;
+  Q.codec = document.getElementById("qCodec").value;
+  Q.filter = document.getElementById("qFilter").value;
+  Q.sort = document.getElementById("qSort").value;
+  Q.limit = Number(document.getElementById("qLimit").value) || 50;
+  Q.offset = 0;
+}
+document.getElementById("qScanBtn").addEventListener("click", () => startQualityScan(false));
+document.getElementById("qMoreBtn").addEventListener("click", (ev) => { ev.stopPropagation(); document.getElementById("qMoreMenu").classList.toggle("hidden"); });
+document.getElementById("qScanForceBtn").addEventListener("click", () => { closeMenus(); startQualityScan(true); });
+document.getElementById("qReconcileBtn").addEventListener("click", async () => {
+  closeMenus();
+  try { const r = await api("/admin/api/quality/reconcile", { method: "POST", body: JSON.stringify({ limit: 500 }) }); toast(`Докачка: в очереди ${r.queued} из ${r.candidates}`, "ok"); await loadQuality(true); }
+  catch (e) { toast(e.message, "err"); }
+});
+document.getElementById("qAutoUpgradeBtn").addEventListener("click", async () => {
+  closeMenus();
+  try { const r = await api("/admin/api/quality/auto-upgrade", { method: "POST", body: JSON.stringify({ limit: 40 }) }); toast(`Авто-апгрейд: в очереди ${r.queued} из ${r.candidates}`, "ok"); await loadQuality(true); }
+  catch (e) { toast(e.message, "err"); }
+});
+document.getElementById("qExtraChipsBtn").addEventListener("click", (ev) => { ev.stopPropagation(); document.getElementById("qExtraChipsMenu").classList.toggle("hidden"); });
+document.getElementById("qChips").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-chip]");
+  if (!btn) return;
+  closeMenus();
+  const c = btn.dataset.chip;
+  if (c === "all") { Q.presence = "all"; Q.filter = "all"; }
+  else if (c === "local" || c === "missing" || c === "failed" || c === "pending") { Q.presence = c; Q.filter = "all"; }
+  else { Q.presence = "local"; Q.filter = c; }
+  Q.offset = 0; loadQuality();
+});
+document.getElementById("qToggleFilters").addEventListener("click", () => document.getElementById("qFilterDrawer").classList.toggle("hidden"));
+document.getElementById("qApplyBtn").addEventListener("click", () => { readQualityFilters(); loadQuality(); });
+document.getElementById("qResetBtn").addEventListener("click", () => { Q.query = ""; Q.presence = "all"; Q.connector = ""; Q.codec = ""; Q.filter = "all"; Q.sort = "worst"; Q.limit = 50; Q.offset = 0; loadQuality(); });
+document.getElementById("qSearch").addEventListener("keydown", ev => { if (ev.key === "Enter") { readQualityFilters(); loadQuality(); } });
+document.getElementById("qDays").addEventListener("change", ev => { Q.days = Number(ev.target.value); Q.offset = 0; loadQuality(); });
+["qPresence", "qConnector", "qCodec", "qFilter", "qSort", "qLimit"].forEach(id => document.getElementById(id).addEventListener("change", () => { readQualityFilters(); loadQuality(); }));
+document.getElementById("qAllowFallback").addEventListener("change", ev => { Q.allowFallback = !!ev.target.checked; });
+document.getElementById("qResetUnavail").addEventListener("change", ev => { Q.resetUnavailable = !!ev.target.checked; });
+document.getElementById("qBulkRedownloadBtn").addEventListener("click", () => {
+  const v = document.getElementById("qBulkConnector").value;
+  if (v === "__rescan__") qRedownloadWithOptions([...Q.selected], { allowFallback: true, resetUnavailable: true });
+  else qRedownloadWithOptions([...Q.selected], { connector: v || null });
+});
+document.getElementById("qBulkDeleteBtn").addEventListener("click", () => qBulkDelete([...Q.selected]));
+
+// ── 5. Censorship & Replacements (Reference 2) ─────────────────────────────
+let R_SELECTED_JOB = null;
+let R_SELECTED_CAND = null;
+let R_CUR_DETAIL = null;
+
+document.querySelectorAll("[data-csub]").forEach(btn => btn.addEventListener("click", () => {
+  const sub = btn.dataset.csub;
+  document.querySelectorAll("[data-csub]").forEach(b => b.classList.toggle("active", b.dataset.csub === sub));
+  ["jobs", "soulseek", "reports"].forEach(id => document.getElementById(`csub-${id}`).classList.toggle("hidden", id !== sub));
+  if (sub === "jobs") loadReplacementJobs();
+  if (sub === "reports") loadCensorshipReports();
+}));
+document.getElementById("rFilterBtn").addEventListener("click", (ev) => { ev.stopPropagation(); document.getElementById("rFilterPop").classList.toggle("hidden"); });
+document.getElementById("rState").addEventListener("change", loadReplacementJobs);
+document.getElementById("rKind").addEventListener("change", loadReplacementJobs);
+document.getElementById("rRefreshBtn").addEventListener("click", () => { closeMenus(); loadReplacementJobs(); });
+document.getElementById("slskSearchBtn").addEventListener("click", runSoulseekDiagSearch);
+document.getElementById("slskQuery").addEventListener("keydown", ev => { if (ev.key === "Enter") runSoulseekDiagSearch(); });
+document.getElementById("slskReconnectBtn").addEventListener("click", () => healSoulseekUi(false));
+document.getElementById("slskHardBtn").addEventListener("click", () => healSoulseekUi(true));
+document.getElementById("cStatus").addEventListener("change", loadCensorshipReports);
+document.getElementById("cRefreshBtn").addEventListener("click", loadCensorshipReports);
+
+async function loadCensorshipTab() {
+  await Promise.all([loadReplacementJobs(), loadCensorshipReports()]);
+}
+async function loadReplacementMetrics() {
+  const box = document.getElementById("rMetrics");
+  try {
+    const m = await api("/admin/api/replacements/metrics");
+    const slsk = m.services?.slskd?.status || "n/a";
+    const rw = m.services?.replacement_worker?.status || "n/a";
+    const bs = m.byState || {};
+    box.innerHTML = [
+      `<span class="pill ${slsk === "ok" ? "ok" : "muted"}">slskd: ${esc(slsk)}</span>`,
+      `<span class="pill ${rw === "ok" ? "ok" : "muted"}">worker: ${esc(rw)}</span>`,
+      `<span class="pill muted">mode: ${esc(m.mode || "shadow")}</span>`,
+      `<span class="pill info">review: ${bs.review || 0}</span>`,
+      `<span class="pill ok">applied: ${bs.applied || 0}</span>`,
+      `<span class="pill muted">queued: ${bs.queued || 0}</span>`,
+      `<span class="pill muted tnum">cost: $${Number(m.totalCostUsd || 0).toFixed(4)}</span>`,
+    ].join("");
+  } catch (e) { box.innerHTML = `<span class="msg err">${esc(e.message)}</span>`; }
+}
+async function fetchAuthImageUrl(path) {
+  const r = await fetch(path, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return URL.createObjectURL(await r.blob());
+}
+function renderDualCurveSvg(profile) {
+  if (!profile || !Array.isArray(profile.t) || !Array.isArray(profile.cos) || !profile.t.length) {
+    return `<p class="dim">Нет данных кривой сходства.</p>`;
+  }
+  const W = 720, H = 190, PL = 46, PR = 14, PT = 14, PB = 26;
+  const ts = profile.t, cs = profile.cos;
+  const t0 = Math.min(ts[0], 0), t1 = Math.max(ts[ts.length - 1], 1);
+  const thr = Number(profile.params?.cos_threshold ?? 0.85);
+  let minC = thr - 0.03;
+  for (const v of cs) if (v < minC) minC = v;
+  const y0 = Math.max(0, Math.floor((minC - 0.02) * 100) / 100);
+  const y1 = 1.005;
+  const X = (t) => PL + ((Math.max(t0, Math.min(t1, t)) - t0) / Math.max(0.01, t1 - t0)) * (W - PL - PR);
+  const Y = (c) => PT + (1 - (Math.max(y0, Math.min(y1, c)) - y0) / (y1 - y0)) * (H - PT - PB);
+  const thrY = Y(thr).toFixed(1);
+  const gridVals = [y0, y0 + (y1 - y0) * 0.25, y0 + (y1 - y0) * 0.5, y0 + (y1 - y0) * 0.75, 1.0];
+  const grids = gridVals.map(g => `<line x1="${PL}" y1="${Y(g).toFixed(1)}" x2="${W - PR}" y2="${Y(g).toFixed(1)}" stroke="var(--grid-line)" stroke-width="1"/><text x="${PL - 6}" y="${(Y(g) + 3.5).toFixed(1)}" text-anchor="end" fill="var(--text-muted)" font-size="10.5">${g.toFixed(3)}</text>`).join("");
+  const xTicks = [0, 0.25, 0.5, 0.75, 1].map(f => `<text x="${X(t0 + (t1 - t0) * f).toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="var(--text-muted)" font-size="10.5">${fmtDur(t0 + (t1 - t0) * f)}</text>`).join("");
+  const step = Math.max(1, Math.ceil(ts.length / 450));
+  const pts = [];
+  for (let i = 0; i < ts.length; i += step) pts.push(`${X(ts[i]).toFixed(1)},${Y(cs[i]).toFixed(1)}`);
+  pts.push(`${X(ts[ts.length - 1]).toFixed(1)},${Y(cs[cs.length - 1]).toFixed(1)}`);
+  const poly = pts.join(" ");
+  const cid = `clip_${Math.random().toString(36).slice(2, 8)}`;
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block">
+    <defs>
+      <clipPath id="${cid}_hi"><rect x="${PL}" y="0" width="${W - PL - PR}" height="${thrY}"/></clipPath>
+      <clipPath id="${cid}_lo"><rect x="${PL}" y="${thrY}" width="${W - PL - PR}" height="${H - Number(thrY)}"/></clipPath>
+    </defs>
+    ${grids}
+    <line x1="${PL}" y1="${thrY}" x2="${W - PR}" y2="${thrY}" stroke="var(--text-muted)" stroke-dasharray="5,4" stroke-width="1.2"/>
+    <polyline points="${poly}" fill="none" stroke="var(--brand)" stroke-width="2" clip-path="url(#${cid}_hi)"/>
+    <polyline points="${poly}" fill="none" stroke="var(--err)" stroke-width="2" clip-path="url(#${cid}_lo)"/>
+    ${xTicks}
+  </svg>`;
+}
+function renderV3Accordions(j) {
+  const rep = j.metrics?.report || {};
+  if (rep.engine_version !== "v3_deterministic") return "";
+  const blocks = [];
+  if (rep.metadata_gate || rep.reference) {
+    const g = rep.metadata_gate || {};
+    const d = g.db || {}, f = g.file || {};
+    const ref = rep.reference || {};
+    const votes = Object.entries(ref.isrc_votes?.votes || {}).slice(0, 6).map(([k, v]) => `${esc(k)} (${v})`).join(", ");
+    blocks.push(`<details class="accordion"><summary>Сравнение метаданных</summary><div class="accordion-body">
+      <table><thead><tr><th></th><th>Название</th><th>Исполнители</th><th>Длина</th><th>ISRC</th></tr></thead><tbody>
+        <tr><td>БД</td><td>${esc(d.title || "—")}</td><td>${esc((d.artists || []).join(", ") || "—")}</td><td class="tnum">${esc(d.duration_sec ?? "—")} с</td><td class="mono">${esc(d.isrc || "—")}</td></tr>
+        <tr><td>Файл</td><td>${esc(f.title || "—")}</td><td>${esc((f.artists || []).join(", ") || "—")}</td><td class="tnum">${esc(f.duration_sec ?? "—")} с</td><td class="mono">${esc(f.isrc || "—")}</td></tr>
+      </tbody></table>
+      ${ref.isrc ? `<div class="dim" style="margin-top:8px">Эталон ISRC: <code class="mono">${esc(ref.isrc)}</code> · длина ${esc(ref.ref_duration_s ?? "—")} с (${esc(ref.duration_basis || "")}) · голоса: ${votes || "—"}</div>` : ""}
+    </div></details>`);
+  }
+  const phaseBlocks = [];
+  for (const [key, label] of [["uncens_phase", "Uncens фаза"], ["wrong_version_phase", "Wrong version фаза"], ["uncens_fallback", "Uncens fallback"], ["quality_phase", "Quality фаза"]]) {
+    const ph = rep[key];
+    if (!ph) continue;
+    const rows = Object.entries(ph.connectors || {}).map(([src, c]) => {
+      const qs = (c.queries || []).map(q => `<div class="muted">${esc(q.query)} → <b>${esc(q.status)}</b> (${q.returned_items ?? 0})</div>`).join("");
+      return `<tr><td><b>${esc(src)}</b></td><td>${qs || "—"}</td><td class="tnum">${c.raw_items || 0} → ${c.prefiltered_in || 0}</td><td class="tnum">${c.download_ok || 0}/${c.download_attempts || 0}</td><td class="tnum">${c.verified_passed || 0}/${c.verified_checked || 0}</td></tr>`;
+    }).join("");
+    phaseBlocks.push(`<div style="margin-bottom:10px"><div style="font-weight:600;margin-bottom:4px">${label}</div><table><thead><tr><th>Источник</th><th>Запросы</th><th>Пул</th><th>Скачано</th><th>Прошло</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+  }
+  if (phaseBlocks.length) {
+    blocks.push(`<details class="accordion"><summary>Отчёт коннекторов</summary><div class="accordion-body">${phaseBlocks.join("")}</div></details>`);
+  }
+  return blocks.join("");
+}
+async function loadReplacementJobs() {
+  const listEl = document.getElementById("rJobsList");
+  const st = document.getElementById("rState").value;
+  const kind = document.getElementById("rKind").value;
+  loadReplacementMetrics();
+  try {
+    const qs = new URLSearchParams({ limit: "100" });
+    if (st) qs.set("state", st);
+    if (kind) qs.set("kind", kind);
+    const data = await api(`/admin/api/replacements/jobs?${qs.toString()}`);
+    const items = data.items || [];
+    if (!items.length) {
+      listEl.innerHTML = `<p class="dim" style="padding:18px;text-align:center">Задач по фильтру нет.</p>`;
+      return;
+    }
+    listEl.innerHTML = items.map(j => {
+      const m = JOB_STATE_META[j.state] || { cls: "muted", label: j.state };
+      const active = R_SELECTED_JOB === j.id ? "active" : "";
+      return `<button type="button" class="job-card ${active}" data-jopen="${esc(j.id)}">
+        ${thumbHtml(j.imageId, "thumb-sm")}
+        <div class="job-card-body">
+          <div class="job-card-top">
+            <span class="job-card-title truncate">${esc(j.title)}</span>
+            <span class="pill ${m.cls}">${esc(m.label)}</span>
+          </div>
+          <div class="dim truncate">${esc((j.artists || []).join(", ") || "—")}</div>
+          <div class="muted tnum">#R-${esc(j.id)} · ${fmtRelTime(j.updatedAt)}</div>
+        </div>
+      </button>`;
+    }).join("");
+    listEl.querySelectorAll("[data-jopen]").forEach(btn => btn.addEventListener("click", () => {
+      const id = Number(btn.dataset.jopen);
+      listEl.querySelectorAll(".job-card").forEach(c => c.classList.toggle("active", Number(c.dataset.jopen) === id));
+      loadReplacementJobDetail(id);
+    }));
+    if (!R_SELECTED_JOB && items.length) {
+      const firstId = items[0].id;
+      listEl.querySelector(`[data-jopen="${firstId}"]`)?.classList.add("active");
+      loadReplacementJobDetail(firstId);
+    }
+  } catch (e) { listEl.innerHTML = `<p class="msg err" style="padding:16px">${esc(e.message)}</p>`; }
+}
+async function loadReplacementJobDetail(jobId) {
+  R_SELECTED_JOB = jobId;
+  const box = document.getElementById("rJobDetail");
+  box.innerHTML = `<p class="dim">Загрузка задачи #${esc(jobId)}…</p>`;
+  try {
+    const d = await api(`/admin/api/replacements/jobs/${jobId}`);
+    R_CUR_DETAIL = d;
+    const j = d.job;
+    const cands = d.candidates || [];
+    const pairs = d.pairs || [];
+    const decs = d.decisions || [];
+    const vers = d.versions || [];
+    const meta = JOB_STATE_META[j.state] || { cls: "muted", label: j.state };
+    const curveByCand = {};
+    const imgByCand = {};
+    for (const p of pairs) {
+      if (p.profile?.kind === "embedding_curve") curveByCand[p.candidateId] = p.profile;
+      if (p.hasOverview) imgByCand[p.candidateId] = `/admin/api/replacements/jobs/${j.id}/image/${p.id}/overview`;
+    }
+    const defaultCand = cands.find(c => c.id === j.appliedCandidateId) || cands.find(c => c.downloadStatus === "ok") || cands[0] || null;
+    R_SELECTED_CAND = defaultCand ? defaultCand.id : null;
+    const selProfile = defaultCand ? curveByCand[defaultCand.id] : null;
+    const medCos = selProfile?.params?.median_cos ?? defaultCand?.pairMedianCos;
+    const overviewUrl = defaultCand ? imgByCand[defaultCand.id] : null;
+    const candRows = cands.map((c, idx) => {
+      const cos = c.pairMedianCos != null ? Number(c.pairMedianCos).toFixed(3) : "—";
+      const checked = R_SELECTED_CAND === c.id ? "checked" : "";
+      return `<tr>
+        <td style="width:32px"><input type="radio" name="rCandPick" value="${esc(c.id)}" ${checked}></td>
+        <td class="tnum">${idx + 1}</td>
+        <td><b>${esc(c.source)}</b><div class="muted truncate" style="max-width:190px">${esc(c.title || "")}</div></td>
+        <td>${esc((c.ext || "?").toUpperCase())}</td>
+        <td class="tnum">${c.bitrateKbps ? `${c.bitrateKbps} кбит/с` : "—"}</td>
+        <td class="tnum">${fmtDur(c.durationSec)}</td>
+        <td class="tnum" style="font-weight:700">${cos}</td>
+      </tr>`;
+    }).join("");
+    const verRows = vers.map(v => `<tr>
+      <td class="tnum">#${v.id}</td>
+      <td>${esc((v.codec || "?").toUpperCase())} ${v.bitrateKbps ? `${v.bitrateKbps}k` : ""} · ${fmtDur(v.durationSec)} · ${esc(v.reason)}</td>
+      <td style="text-align:right">${v.rolledBackAt ? `<span class="muted">откачен ${fmtDateShort(v.rolledBackAt)}</span>` : `<button type="button" class="btn-secondary btn-sm" data-rrollback="${v.id}">Откатить</button>`}</td>
+    </tr>`).join("");
+    const decRows = decs.map(dc => `<tr><td>${esc(dc.stage)} (b${dc.batchNo})</td><td>${esc(dc.verdict)}</td><td class="dim">${esc(dc.reason || "")}</td><td class="muted">${esc(dc.model || "")}</td></tr>`).join("");
+
+    box.innerHTML = `
+      <div class="detail-head">
+        ${thumbHtml(j.imageId, "thumb-lg")}
+        <div style="min-width:0;flex:1">
+          <div class="row" style="gap:10px">
+            <h2 class="detail-title">${esc(j.title)}</h2>
+            <span class="pill ${meta.cls}">${esc(meta.label)}</span>
+          </div>
+          <div class="dim" style="margin-top:2px">${esc((j.artists || []).join(", ") || "—")} · #R-${esc(j.id)}</div>
+          <div class="muted" style="margin-top:6px">
+            ${defaultCand ? `Источник: ${esc(defaultCand.source)} · ${esc((defaultCand.ext || "?").toUpperCase())}, ${defaultCand.bitrateKbps || "?"} кбит/с · ` : ""}
+            shadow=${esc(j.shadow)} · cost $${Number(j.costUsd || 0).toFixed(4)}
+          </div>
+        </div>
+        <div class="row-nowrap">
+          <button id="rApproveBtn" type="button" class="btn-primary">✓ Одобрить</button>
+          <div class="menu-anchor">
+            <button id="rMoreBtn" type="button" class="icon-btn" aria-label="Другие действия">
+              <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>
+            </button>
+            <div id="rMoreMenu" class="dropdown hidden">
+              ${j.state === "applied" && j.appliedVersionId ? `<button type="button" data-rrollback="${j.appliedVersionId}">Откатить эту замену</button>` : ""}
+              <button type="button" id="rRetryBtn">Повторить (Retry)</button>
+              <div class="sep"></div>
+              <button type="button" class="danger" id="rRejectBtn">Отклонить (Reject)</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="curve-card">
+        <div class="curve-head">
+          <h3>Сходство аудио</h3>
+          <div class="row">
+            <span id="rCurveAvg" class="dim tnum">${medCos != null ? `Среднее: <b>${Number(medCos).toFixed(3)}</b>` : ""}</span>
+            ${overviewUrl ? `<button type="button" class="btn-secondary btn-sm" id="rOpenOverview" data-url="${esc(overviewUrl)}">Спектрограмма</button>` : ""}
+          </div>
+        </div>
+        <div id="rCurveBox">${renderDualCurveSvg(selProfile)}</div>
+      </div>
+
+      <div style="padding:16px 0">
+        <h3 style="margin:0 0 10px">Пакет кандидатов (${cands.length})</h3>
+        <div class="table-wrap">
+          <table><thead><tr><th></th><th>#</th><th>Источник</th><th>Формат</th><th>Битрейт</th><th>Длит.</th><th>Сходство</th></tr></thead>
+          <tbody>${candRows || `<tr><td colspan="7" class="dim">Кандидатов нет</td></tr>`}</tbody></table>
+        </div>
+      </div>
+
+      ${j.evidence?.proposedMetadata ? `<div class="curve-card" style="margin-top:12px"><h3>Предложенные метаданные (${esc(j.evidence?.audioIdSource || j.evidence?.confidence || "catalog")})</h3><div class="dim" style="font-size:13px;margin-top:6px"><b>Было:</b> ${esc(j.title)} — ${esc((j.artists || []).join(", "))}${j.album ? ` · ${esc(j.album)}` : ""}${j.isrc ? ` · ${esc(j.isrc)}` : ""}</div><div style="font-size:13px;margin-top:4px"><b>Станет:</b> ${esc(j.evidence.proposedMetadata.title || "")} — ${esc((j.evidence.proposedMetadata.artists || []).join(", "))}${j.evidence.proposedMetadata.album ? ` · ${esc(j.evidence.proposedMetadata.album)}` : ""}${j.evidence.proposedMetadata.isrc ? ` · ${esc(j.evidence.proposedMetadata.isrc)}` : ""}</div>${j.evidence.reviewReason ? `<div class="muted" style="margin-top:4px">Причина проверки: ${esc(j.evidence.reviewReason)}</div>` : ""}</div>` : ""}
+      ${renderV3Accordions(j)}
+      ${vers.length ? `<details class="accordion" ${j.state === "applied" ? "open" : ""}><summary>История версий (${vers.length})</summary><div class="accordion-body"><table><thead><tr><th>ID</th><th>Метаданные</th><th></th></tr></thead><tbody>${verRows}</tbody></table></div></details>` : ""}
+      ${decs.length ? `<details class="accordion"><summary>Решения пайплайна (${decs.length})</summary><div class="accordion-body"><table><thead><tr><th>Стадия</th><th>Вердикт</th><th>Причина</th><th>Модель</th></tr></thead><tbody>${decRows}</tbody></table></div></details>` : ""}
+    `;
+    box.querySelector("#rMoreBtn").addEventListener("click", (ev) => { ev.stopPropagation(); box.querySelector("#rMoreMenu").classList.toggle("hidden"); });
+    box.querySelectorAll('input[name="rCandPick"]').forEach(radio => radio.addEventListener("change", () => {
+      R_SELECTED_CAND = Number(radio.value);
+      const pr = curveByCand[R_SELECTED_CAND];
+      box.querySelector("#rCurveBox").innerHTML = renderDualCurveSvg(pr);
+      const avg = pr?.params?.median_cos ?? cands.find(x => x.id === R_SELECTED_CAND)?.pairMedianCos;
+      box.querySelector("#rCurveAvg").innerHTML = avg != null ? `Среднее: <b>${Number(avg).toFixed(3)}</b>` : "";
+    }));
+    box.querySelector("#rOpenOverview")?.addEventListener("click", async (ev) => {
+      try { const u = await fetchAuthImageUrl(ev.currentTarget.dataset.url); showImageLightbox(u, `Спектрограмма · #R-${j.id}`); }
+      catch (e) { toast(e.message, "err"); }
+    });
+    box.querySelector("#rApproveBtn").addEventListener("click", async () => {
+      try {
+        await api(`/admin/api/replacements/jobs/${j.id}/approve`, { method: "POST", body: JSON.stringify(R_SELECTED_CAND ? { candidateId: R_SELECTED_CAND } : {}) });
+        toast("Джоб отправлен в applying", "ok"); await loadReplacementJobs(); await loadReplacementJobDetail(j.id);
+      } catch (e) { toast(e.message, "err"); }
+    });
+    box.querySelector("#rRejectBtn").addEventListener("click", async () => {
+      closeMenus();
+      try {
+        await api(`/admin/api/replacements/jobs/${j.id}/reject`, { method: "POST" });
+        toast("Джоб отклонён", "ok"); await loadReplacementJobs(); await loadReplacementJobDetail(j.id);
+      } catch (e) { toast(e.message, "err"); }
+    });
+    box.querySelector("#rRetryBtn").addEventListener("click", async () => {
+      closeMenus();
+      try {
+        await api(`/admin/api/replacements/jobs/${j.id}/retry`, { method: "POST" });
+        toast("Джоб возвращён в queued", "ok"); await loadReplacementJobs(); await loadReplacementJobDetail(j.id);
+      } catch (e) { toast(e.message, "err"); }
+    });
+    box.querySelectorAll("[data-rrollback]").forEach(btn => btn.addEventListener("click", async () => {
+      closeMenus();
+      const ok = await showConfirm({ title: "Откатить замену?", body: "Вернётся архивный аудиофайл и исходные метаданные.", confirmText: "Откатить" });
+      if (!ok) return;
+      try {
+        await api(`/admin/api/replacements/versions/${btn.dataset.rrollback}/rollback`, { method: "POST" });
+        toast("Версия восстановлена", "ok"); await loadReplacementJobs(); await loadReplacementJobDetail(j.id);
+      } catch (e) { toast(e.message, "err"); }
+    }));
+  } catch (e) { box.innerHTML = `<p class="msg err">${esc(e.message)}</p>`; }
+}
+async function runSoulseekDiagSearch() {
+  const q = document.getElementById("slskQuery").value.trim();
+  const box = document.getElementById("slskResults");
+  if (!q) return;
+  box.innerHTML = `<p class="dim">Поиск в Soulseek…</p>`;
+  try {
+    const d = await api("/admin/api/soulseek/search", { method: "POST", body: JSON.stringify({ query: q }) });
+    const items = d.items || [];
+    const head = `<div class="dim" style="margin-bottom:8px">Статус: <b>${esc(d.status || "?")}</b> · найдено ${items.length}${d.error ? ` · ${esc(d.error)}` : ""}</div>`;
+    if (!items.length) { box.innerHTML = head + `<p class="dim">Пустая выдача.</p>`; return; }
+    const rows = items.slice(0, 25).map(it => `<tr><td>${esc(it.username)}</td><td class="mono">${esc(it.filename)}</td><td class="tnum">${esc(it.ext)} / ${esc(it.bitrate_kbps || "?")}k</td><td class="tnum">${fmtDur(it.length_sec)}</td><td>${it.has_free_upload_slot ? `<span class="pill ok">free</span>` : `<span class="pill muted">q=${esc(it.queue_length)}</span>`}</td></tr>`).join("");
+    box.innerHTML = head + `<div class="table-wrap"><table><thead><tr><th>Пир</th><th>Файл</th><th>Формат</th><th>Длит.</th><th>Слот</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  } catch (e) { box.innerHTML = `<p class="msg err">${esc(e.message)}</p>`; }
+}
+async function healSoulseekUi(forceHard) {
+  const box = document.getElementById("slskResults");
+  box.innerHTML = `<p class="dim">${forceHard ? "Перезапуск slskd…" : "Переподключение Soulseek…"}</p>`;
+  try {
+    const d = await api("/admin/api/soulseek/heal", { method: "POST", body: JSON.stringify({ forceHard }) });
+    box.innerHTML = `<pre class="code-box">${esc(JSON.stringify(d, null, 2))}</pre>`;
+    toast(d.healed ? "Команда восстановления выполнена" : "Проверьте статус Soulseek", d.healed ? "ok" : "info");
+  } catch (e) { box.innerHTML = `<p class="msg err">${esc(e.message)}</p>`; }
+}
+async function loadCensorshipReports() {
+  const root = document.getElementById("censorshipList");
+  const status = document.getElementById("cStatus").value;
+  try {
+    const data = await api(`/admin/api/censorship?status=${encodeURIComponent(status)}`);
+    updateCensorshipBadge(data.pendingCount ?? 0);
+    const items = data.items || [];
+    if (!items.length) { root.innerHTML = `<p class="dim" style="padding:20px;text-align:center">Жалоб со статусом «${esc(status)}» нет.</p>`; return; }
+    const rows = items.map(it => {
+      const cls = it.status === "pending" ? "warn" : (it.status === "resolved" ? "ok" : "muted");
+      const lbl = it.status === "pending" ? "ожидает" : (it.status === "resolved" ? "исправлен" : "отклонён");
+      const pos = it.positionMs != null ? ` · на ${fmtDur(Number(it.positionMs) / 1000)}` : "";
+      return `<tr>
+        <td><b>${esc(it.title)}</b> <span class="pill ${it.hasLocal ? "ok" : "muted"}">${it.hasLocal ? "локально" : "нет файла"}</span><div class="dim">${esc((it.artists || []).join(", "))} · #${esc(it.trackId)}</div></td>
+        <td><div>${esc(it.reason || "censorship")}${pos}</div>${it.comment ? `<div class="muted">${esc(it.comment)}</div>` : ""}</td>
+        <td><div>${esc(it.user || "—")}</div><div class="muted tnum">${fmtDateShort(it.createdAt)}</div></td>
+        <td><span class="pill ${cls}">${lbl}</span></td>
+        <td><div class="row">
+          <button type="button" class="btn-primary btn-sm" data-creplace="${it.id}">Загрузить замену</button>
+          ${it.status === "pending"
+            ? `<button type="button" class="btn-secondary btn-sm" data-cresolve="${it.id}" data-st="resolved">Снять</button><button type="button" class="btn-ghost btn-sm" data-cresolve="${it.id}" data-st="rejected">Отклонить</button>`
+            : `<button type="button" class="btn-secondary btn-sm" data-cresolve="${it.id}" data-st="pending">В очередь</button>`}
+        </div></td>
+      </tr>`;
+    }).join("");
+    root.innerHTML = `<table><thead><tr><th>Трек</th><th>Причина / метка</th><th>Пользователь</th><th>Статус</th><th>Действия</th></tr></thead><tbody>${rows}</tbody></table>`;
+    root.querySelectorAll("[data-creplace]").forEach(b => b.addEventListener("click", () => uploadTrackReplacement(`/admin/api/censorship/${b.dataset.creplace}/replace`, loadCensorshipReports)));
+    root.querySelectorAll("[data-cresolve]").forEach(b => b.addEventListener("click", async () => {
+      try { await api(`/admin/api/censorship/${b.dataset.cresolve}/resolve`, { method: "POST", body: JSON.stringify({ status: b.dataset.st }) }); toast("Статус жалобы обновлён", "ok"); await loadCensorshipReports(); }
+      catch (e) { toast(e.message, "err"); }
+    }));
+  } catch (e) { root.innerHTML = `<p class="msg err" style="padding:16px">${esc(e.message)}</p>`; }
+}
+
+// ── 6. Recommendations ─────────────────────────────────────────────────────
+async function loadRecommendations() {
+  const root = document.getElementById("recsBody");
+  root.innerHTML = `<p class="dim">Загрузка…</p>`;
+  try {
+    const o = await api("/admin/api/recommendations/overview");
+    const pct = o.features.local ? Math.round((100 * o.features.total) / o.features.local) : 0;
+    const jobs = (o.indexJobs || []).map(j => `<span class="pill muted">${esc(j.kind)}/${esc(j.status)}: ${j.count}</span>`).join(" ");
+    const profileRows = (o.profiles || []).map(p => `<tr><td>${esc(p.label)}</td><td class="tnum">${p.version}</td><td class="mono dim">${esc(Object.entries(p.params || {}).map(([k, v]) => `${k}=${v}`).join(", ") || "—")}</td><td class="dim tnum">${esc(p.updatedAt || "—")}</td></tr>`).join("");
+    const moodRows = (o.moodProfiles || []).map(m => `<tr><td>${esc(m.user)}</td><td>${esc(m.preset)}</td><td class="tnum">+${m.posCount} / -${m.negCount}</td><td class="dim tnum">${esc(m.updatedAt || "—")}</td></tr>`).join("");
+    const eventRows = (o.events?.byType || []).map(e => `<tr><td>${esc(e.type)}</td><td class="tnum">${fmtNum(e.count)}</td><td class="dim tnum">${esc(e.lastEvent || "—")}</td></tr>`).join("");
+    const weeklyRows = (o.weekly || []).map(w => `<tr><td class="tnum">${w.userId}</td><td class="tnum">${w.playlistId ?? "—"}</td><td class="tnum">${w.tracks}</td><td class="dim tnum">${esc(w.updatedAt || "—")}</td></tr>`).join("");
+    root.innerHTML = `
+      <div class="grid-kpi" style="margin-bottom:16px">
+        <div class="card"><div class="kpi-label">Features &amp; Tags</div><div class="kpi-value">${fmtNum(o.features.total)}</div><div class="muted">из ${fmtNum(o.features.local)} (${pct}%) · DSP ${o.features.withFullDsp ?? 0}</div></div>
+        <div class="card"><div class="kpi-label">Giga embeddings</div><div class="kpi-value">${fmtNum(o.embeddings.total)}</div><div class="muted">v2: ${o.embeddings.v2Total ?? 0} · ${esc(o.embeddings.model || "")}</div></div>
+        <div class="card"><div class="kpi-label">Audio embeddings</div><div class="kpi-value">${fmtNum(o.audioEmbeddings?.total ?? 0)}</div><div class="muted">v2: ${o.audioEmbeddings?.v2Total ?? 0}</div></div>
+        <div class="card"><div class="kpi-label">Profiles</div><div class="kpi-value">${o.profiles.length}</div><div class="muted">user-mood: ${(o.moodProfiles || []).length}</div></div>
+        <div class="card"><div class="kpi-label">Events</div><div class="kpi-value">${fmtNum(o.events.total)}</div><div class="muted">${(o.events.byType || []).length} типов</div></div>
+      </div>
+      <div class="card" style="margin-bottom:14px"><h3>Index jobs</h3><div class="row" style="margin-top:8px;gap:6px">${jobs || `<span class="dim">Нет</span>`}</div></div>
+      <div class="card" style="margin-bottom:14px;padding:16px 0 4px"><h3 style="padding:0 18px 8px">Scoring profiles</h3><div class="table-wrap"><table><thead><tr><th>Label</th><th>Version</th><th>Weights</th><th>Updated</th></tr></thead><tbody>${profileRows || `<tr><td colspan="4" class="dim">Пусто</td></tr>`}</tbody></table></div></div>
+      <div class="card" style="margin-bottom:14px;padding:16px 0 4px"><h3 style="padding:0 18px 8px">User mood profiles</h3><div class="table-wrap"><table><thead><tr><th>User</th><th>Preset</th><th>Signals</th><th>Updated</th></tr></thead><tbody>${moodRows || `<tr><td colspan="4" class="dim">Пока не накоплено</td></tr>`}</tbody></table></div></div>
+      <div class="grid-auto">
+        <div class="card" style="padding:16px 0 4px"><h3 style="padding:0 18px 8px">События по типам</h3><div class="table-wrap"><table><thead><tr><th>Тип</th><th>Кол-во</th><th>Последнее</th></tr></thead><tbody>${eventRows || `<tr><td colspan="3" class="dim">Пусто</td></tr>`}</tbody></table></div></div>
+        <div class="card" style="padding:16px 0 4px"><h3 style="padding:0 18px 8px">Weekly releases</h3><div class="table-wrap"><table><thead><tr><th>User</th><th>Playlist</th><th>Tracks</th><th>Updated</th></tr></thead><tbody>${weeklyRows || `<tr><td colspan="4" class="dim">Пусто</td></tr>`}</tbody></table></div></div>
+      </div>`;
+  } catch (e) { root.innerHTML = `<p class="msg err">${esc(e.message)}</p>`; }
+}
+document.getElementById("recRefreshBtn").addEventListener("click", async () => {
+  try { await api("/admin/api/recommendations/refresh", { method: "POST" }); toast("Профили пересчитаны", "ok"); await loadRecommendations(); }
+  catch (e) { toast(e.message, "err"); }
+});
+document.getElementById("recWeeklyBtn").addEventListener("click", async () => {
+  try { const r = await api("/admin/api/recommendations/weekly/run", { method: "POST" }); toast(`Weekly releases: ${r.users ?? 0} польз., ${r.tracks ?? 0} треков`, "ok"); await loadRecommendations(); }
+  catch (e) { toast(e.message, "err"); }
+});
+
+// ── 7. Embeds ──────────────────────────────────────────────────────────────
+const KIND_RU = { track: "трек", album: "альбом", artist: "артист" };
+const E = { items: [], configEdge: "", previewItem: null };
+function currentEdgeBase() {
+  const v = document.getElementById("eEdgeBaseUrl").value.trim().replace(/\/+$/, "");
+  if (v) return v;
+  const h = window.location.hostname;
+  return (h && h !== "127.0.0.1" && h !== "localhost" && !h.startsWith("192.168.")) ? window.location.origin : "";
+}
+function iframeHeightFor(it) {
+  if (!it) return 180;
+  if (it.layout === "compact") return 180;
+  if (it.layout === "full") return 400;
+  return it.kind === "track" ? 180 : 400;
+}
+function showEmbedPreview(it) {
+  E.previewItem = it;
+  const wrap = document.getElementById("ePreviewWrap");
+  const meta = document.getElementById("ePreviewMeta");
+  const ta = document.getElementById("eSnippet");
+  if (!it) { meta.textContent = "Выберите интеграцию для превью."; wrap.innerHTML = `<span class="muted">Нет выбранной интеграции</span>`; ta.value = ""; return; }
+  const h = iframeHeightFor(it);
+  const srcLocal = `${it.embedPath}?theme=${encodeURIComponent(it.theme)}&layout=${encodeURIComponent(it.layout)}`;
+  const base = currentEdgeBase() || it.effectiveEdgeBaseUrl || window.location.origin;
+  const srcPub = `${base.replace(/\/+$/, "")}${it.embedPath}`;
+  meta.textContent = `${it.title}${it.subtitle ? ` — ${it.subtitle}` : ""} (${KIND_RU[it.kind] || it.kind}, ${it.id})`;
+  wrap.innerHTML = `<iframe frameborder="0" allow="autoplay; clipboard-write" style="border:none;width:100%;height:${h}px;border-radius:16px" src="${esc(srcLocal)}"></iframe>`;
+  ta.value = `<iframe frameborder="0" allow="autoplay; clipboard-write; encrypted-media" style="border:none;width:100%;height:${h}px;" width="100%" height="${h}" src="${srcPub}"></iframe>`;
+}
+async function searchEmbedEntities() {
+  const kind = document.getElementById("eKind").value;
+  const q = document.getElementById("eSearchQuery").value.trim();
+  const box = document.getElementById("eSearchResults");
+  box.innerHTML = `<p class="dim">Поиск…</p>`;
+  try {
+    const res = await api(`/admin/api/embeds/search?kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}&limit=15`);
+    const items = res.items || [];
+    if (!items.length) { box.innerHTML = `<p class="dim">Ничего не найдено.</p>`; return; }
+    box.innerHTML = "";
+    for (const it of items) {
+      const row = el("div", { class: "row", style: "justify-content:space-between;padding:7px 9px;border:1px solid var(--border);border-radius:10px;background:var(--bg-elevated)" });
+      row.innerHTML = `<div class="row-nowrap" style="min-width:0;flex:1">${thumbHtml(it.imageId)}<div style="min-width:0"><div class="truncate" style="font-weight:600">${esc(it.title)}</div><div class="muted truncate">#${esc(it.entityId)} · ${esc(it.subtitle || "")}</div></div></div><div class="row-nowrap"><span class="pill ${it.localReady ? "ok" : "muted"}">${it.localReady ? "на диске" : "онлайн"}</span></div>`;
+      row.lastElementChild.append(el("button", { type: "button", class: "btn-secondary btn-sm", text: "Выбрать", onclick: () => {
+        document.getElementById("eEntityId").value = it.entityId;
+        document.getElementById("eSelectedBox").innerHTML = `Выбрано: <b>${esc(it.title)}</b> (${esc(KIND_RU[it.kind] || it.kind)} #${esc(it.entityId)})`;
+      }}));
+      box.append(row);
+    }
+  } catch (e) { box.innerHTML = `<p class="msg err">${esc(e.message)}</p>`; }
+}
+async function loadEmbeds() {
+  const input = document.getElementById("eEdgeBaseUrl");
+  try {
+    const [cfg, list] = await Promise.all([api("/admin/api/embeds/config"), api("/admin/api/embeds")]);
+    E.configEdge = cfg.edgeBaseUrl || "";
+    const saved = localStorage.getItem(EMBED_EDGE_KEY);
+    if (!input.value) input.value = (saved !== null ? saved : E.configEdge) || "";
+    E.items = list.items || [];
+    const root = document.getElementById("embedsTable");
+    if (!E.items.length) { root.innerHTML = `<p class="dim" style="padding:20px;text-align:center">Пока нет выпущенных интеграций.</p>`; return; }
+    const rows = E.items.map(it => {
+      const c = it.cache || {};
+      const origins = (it.allowedOrigins || []).length ? it.allowedOrigins.join(", ") : "* (все сайты)";
+      return `<tr>
+        <td><code class="mono">${esc(it.id)}</code><div class="muted">${esc(KIND_RU[it.kind] || it.kind)} #${esc(it.entityId)}</div></td>
+        <td><b>${esc(it.title)}</b><div class="dim">${esc(it.subtitle || "")}</div></td>
+        <td class="tnum muted"><div>Home ${c.homeReady || 0}/${c.total || 0}</div><div>Edge ${c.edgeWarmed || 0}/${c.total || 0}</div></td>
+        <td class="dim" style="max-width:200px;word-break:break-word">${esc(origins)}</td>
+        <td><span class="pill ${it.active ? "ok" : "muted"}">${it.active ? "активна" : "отключена"}</span><div class="muted">${esc(it.theme)} / ${esc(it.layout)}</div></td>
+        <td><div class="row">
+          <button type="button" class="btn-secondary btn-sm" data-epick="${esc(it.id)}">Превью</button>
+          <button type="button" class="btn-secondary btn-sm" data-eorig="${esc(it.id)}">Домены</button>
+          <button type="button" class="btn-secondary btn-sm" data-ewarm="${esc(it.id)}">Прогреть</button>
+          <button type="button" class="btn-ghost btn-sm" data-etog="${esc(it.id)}" data-act="${it.active ? "0" : "1"}">${it.active ? "Отключить" : "Включить"}</button>
+          <button type="button" class="btn-danger btn-sm" data-edel="${esc(it.id)}">Удалить</button>
+        </div></td>
+      </tr>`;
+    }).join("");
+    root.innerHTML = `<table><thead><tr><th>ID / Тип</th><th>Релиз</th><th>Кэш</th><th>Домены</th><th>Статус</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+    root.querySelectorAll("[data-epick]").forEach(b => b.addEventListener("click", () => { const it = E.items.find(x => x.id === b.dataset.epick); if (it) showEmbedPreview(it); }));
+    root.querySelectorAll("[data-eorig]").forEach(b => b.addEventListener("click", async () => {
+      const it = E.items.find(x => x.id === b.dataset.eorig);
+      const val = await showPrompt({ title: `Домены для ${b.dataset.eorig}`, body: "Через запятую (пусто = любые сайты).", value: (it?.allowedOrigins || []).join(", ") });
+      if (val === null) return;
+      try { const res = await api(`/admin/api/embeds/${encodeURIComponent(b.dataset.eorig)}`, { method: "PATCH", body: JSON.stringify({ allowedOrigins: val }) }); if (res.item) showEmbedPreview(res.item); toast("Домены обновлены", "ok"); await loadEmbeds(); }
+      catch (e) { toast(e.message, "err"); }
+    }));
+    root.querySelectorAll("[data-ewarm]").forEach(b => b.addEventListener("click", async () => {
+      try {
+        const edgeUrl = currentEdgeBase();
+        if (edgeUrl) await api(`/admin/api/embeds/${encodeURIComponent(b.dataset.ewarm)}`, { method: "PATCH", body: JSON.stringify({ edgeBaseUrl: edgeUrl }) });
+        await api(`/admin/api/embeds/${encodeURIComponent(b.dataset.ewarm)}/warm`, { method: "POST", body: JSON.stringify({ force: true }) });
+        toast("Прогрев кэша запущен", "ok"); await loadEmbeds();
+      } catch (e) { toast(e.message, "err"); }
+    }));
+    root.querySelectorAll("[data-etog]").forEach(b => b.addEventListener("click", async () => {
+      try { const res = await api(`/admin/api/embeds/${encodeURIComponent(b.dataset.etog)}`, { method: "PATCH", body: JSON.stringify({ active: b.dataset.act === "1" }) }); if (res.item && E.previewItem?.id === b.dataset.etog) showEmbedPreview(res.item); await loadEmbeds(); }
+      catch (e) { toast(e.message, "err"); }
+    }));
+    root.querySelectorAll("[data-edel]").forEach(b => b.addEventListener("click", async () => {
+      const ok = await showConfirm({ title: `Удалить интеграцию ${b.dataset.edel}?`, body: "Виджеты на внешних сайтах перестанут работать.", confirmText: "Удалить", danger: true });
+      if (!ok) return;
+      try { await api(`/admin/api/embeds/${encodeURIComponent(b.dataset.edel)}`, { method: "DELETE" }); if (E.previewItem?.id === b.dataset.edel) showEmbedPreview(null); toast("Удалено", "ok"); await loadEmbeds(); }
+      catch (e) { toast(e.message, "err"); }
+    }));
+    if (E.previewItem) { const f = E.items.find(x => x.id === E.previewItem.id); if (f) showEmbedPreview(f); }
+    else if (E.items.length) showEmbedPreview(E.items[0]);
+  } catch (e) { document.getElementById("embedsTable").innerHTML = `<p class="msg err" style="padding:16px">${esc(e.message)}</p>`; }
+}
+document.getElementById("eSaveEdgeUrl").addEventListener("click", () => { localStorage.setItem(EMBED_EDGE_KEY, document.getElementById("eEdgeBaseUrl").value.trim()); toast("Edge URL сохранён", "ok"); if (E.previewItem) showEmbedPreview(E.previewItem); });
+document.getElementById("eSearchBtn").addEventListener("click", searchEmbedEntities);
+document.getElementById("eSearchQuery").addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); searchEmbedEntities(); } });
+document.getElementById("eRefreshBtn").addEventListener("click", loadEmbeds);
+document.getElementById("eCreateForm").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const msg = document.getElementById("eCreateMsg");
+  msg.textContent = "";
+  const eid = Number(document.getElementById("eEntityId").value);
+  if (!eid) { msg.className = "msg err"; msg.textContent = "Укажите ID"; return; }
+  try {
+    const res = await api("/admin/api/embeds", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: document.getElementById("eKind").value, entityId: eid,
+        title: document.getElementById("eTitleOverride").value.trim() || null,
+        theme: document.getElementById("eTheme").value, layout: document.getElementById("eLayout").value,
+        allowedOrigins: document.getElementById("eAllowedOrigins").value, edgeBaseUrl: currentEdgeBase() || null,
+      }),
+    });
+    msg.className = "msg ok"; msg.textContent = `Выпущено: ${res.item.id}`;
+    toast(`Виджет ${res.item.id} выпущен`, "ok");
+    showEmbedPreview(res.item); await loadEmbeds();
+  } catch (e) { msg.className = "msg err"; msg.textContent = e.message; }
+});
+document.getElementById("eCopySnippet").addEventListener("click", async () => {
+  const txt = document.getElementById("eSnippet").value;
+  if (!txt) return;
+  try { await navigator.clipboard.writeText(txt); toast("Код скопирован", "ok"); }
+  catch { document.getElementById("eSnippet").select(); document.execCommand("copy"); toast("Код скопирован", "ok"); }
+});
+document.getElementById("eOpenNewTab").addEventListener("click", () => {
+  if (!E.previewItem) return;
+  window.open(`${(currentEdgeBase() || window.location.origin).replace(/\/+$/, "")}${E.previewItem.embedPath}`, "_blank", "noopener");
+});
+
+// ── 8. Status ──────────────────────────────────────────────────────────────
+async function loadStatus() {
+  const root = document.getElementById("statusBody");
+  root.innerHTML = `<p class="dim">Загрузка…</p>`;
+  try {
+    const data = await api("/admin/api/status");
+    const llm = data.llm || {};
+    const cls = !llm.configured ? "muted" : (llm.lastError ? "err" : (llm.ok ? "ok" : "info"));
+    const lbl = !llm.configured ? "не настроен" : (llm.lastError ? "ошибка провайдера" : (llm.ok ? "активен" : "готов"));
+    root.innerHTML = `
+      <div class="card" style="margin-bottom:16px">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px">
+          <h2 style="margin:0">AI-микс (LLM)</h2>
+          <span class="pill ${cls}">${lbl}</span>
+        </div>
+        <div class="dim">Endpoint: <code class="mono">${esc(llm.baseUrl || "—")}</code> · Модель: <b>${esc(llm.model || "—")}</b></div>
+        ${llm.lastSuccessAt ? `<div class="muted tnum" style="margin-top:4px">Последний успех: ${esc(llm.lastSuccessAt)} (${llm.lastLatencyMs ?? "?"} мс)</div>` : ""}
+        ${llm.lastError ? `<div class="msg err">Последняя ошибка (${esc(llm.lastErrorAt || "")}): ${esc(llm.lastError)}</div>` : ""}
+      </div>
+      <details class="card accordion" style="padding:4px 20px"><summary>Сырой JSON статуса</summary><div class="accordion-body"><pre class="code-box">${esc(JSON.stringify(data, null, 2))}</pre></div></details>`;
+  } catch (e) { root.innerHTML = `<p class="msg err">${esc(e.message)}</p>`; }
+}
+document.getElementById("statusRefreshBtn").addEventListener("click", loadStatus);
+
+(async () => {
+  if (!token) return;
+  try {
+    const me = await api("/admin/api/me");
+    if (me.role === "admin") await showAdmin(me); else logout();
+  } catch { logout(); }
+})();
+</script>
+</body>
+</html>

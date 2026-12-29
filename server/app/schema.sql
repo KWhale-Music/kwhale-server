@@ -888,7 +888,7 @@ CREATE TABLE IF NOT EXISTS replacement_jobs (
     id                   BIGSERIAL PRIMARY KEY,
     track_id             BIGINT NOT NULL REFERENCES public.tracks(id) ON DELETE CASCADE,
     report_id            BIGINT REFERENCES public.censorship_reports(id) ON DELETE SET NULL,
-    kind                 TEXT NOT NULL CHECK (kind IN ('censored', 'bad_quality', 'wrong_version', 'quality_scan')),
+    kind                 TEXT NOT NULL CHECK (kind IN ('censored', 'bad_quality', 'wrong_version', 'quality_scan', 'wrong_metadata')),
     state                TEXT NOT NULL DEFAULT 'queued' CHECK (state IN (
                              'queued', 'collecting', 'downloading', 'gating',
                              'ml_processing', 'deciding', 'quality_check', 'applying',

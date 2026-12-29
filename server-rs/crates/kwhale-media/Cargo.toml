@@ -1,0 +1,42 @@
+[package]
+name = "kwhale-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ab_glyph.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+fast_image_resize.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+httpdate.workspace = true
+id3.workspace = true
+image.workspace = true
+image-webp.workspace = true
+kwhale-connectors.workspace = true
+kwhale-core.workspace = true
+kwhale-db.workspace = true
+lofty.workspace = true
+lru.workspace = true
+md-5.workspace = true
+ravif.workspace = true
+realfft.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rgb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tiny-skia.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+unicode-normalization.workspace = true
+uuid.workspace = true

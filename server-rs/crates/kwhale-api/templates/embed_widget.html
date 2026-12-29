@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ title }} — KWhale</title>
+<style>
+{{ css|safe }}
+</style>
+</head>
+<body>
+<div id="widget" class="{{ widget_classes }}">
+  <div class="top">
+    <button type="button" id="cover-btn" class="cover-wrap" aria-label="Воспроизвести или поставить на паузу">
+      <img id="cover-img" class="cover-img" src="{{ hero_cover }}" alt="{{ title }}">
+      <span id="cover-scrim" class="cover-scrim">{{ play_svg|safe }}</span>
+    </button>
+    <div class="main-col">
+      <div class="head-row">
+        <div class="head-meta">
+          <div class="kind-line">{{ kind_badge }}{% if !meta_summary.is_empty() %} · {{ meta_summary }}{% endif %}</div>
+          <h1 class="title" title="{{ title }}">{{ title }}</h1>
+          <p class="subtitle" title="{{ subtitle_text }}">{{ subtitle_text }}</p>
+        </div>
+        <a class="brand-pill" href="{{ open_href }}" target="_blank" rel="noopener noreferrer" title="Открыть в KWhale">
+          <span class="brand-badge-sm" aria-hidden="true">
+            <img src="/share/static/kwhale-mark.png" width="14" height="14" alt="">
+          </span>
+          <span class="brand-word">KWhale</span>
+        </a>
+      </div>
+
+      <div class="transport">
+        {% if has_multi %}
+        <button type="button" id="shuffle-btn" class="icon-btn" aria-label="Перемешать" title="Перемешать">{{ shuffle_svg|safe }}</button>
+        <button type="button" id="prev-btn" class="icon-btn" aria-label="Предыдущий трек">{{ prev_svg|safe }}</button>
+        {% endif %}
+        <button type="button" id="play-btn" class="play-btn" aria-label="Воспроизвести">{{ play_svg|safe }}</button>
+        {% if has_multi %}
+        <button type="button" id="next-btn" class="icon-btn" aria-label="Следующий трек">{{ next_svg|safe }}</button>
+        <button type="button" id="repeat-btn" class="icon-btn" aria-label="Повтор" title="Повтор">{{ repeat_svg|safe }}</button>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  <div class="scrub-row">
+    <span id="cur-time" class="time-readout">0:00</span>
+    <input id="seek" class="seek" type="range" min="0" max="1000" value="0" aria-label="Перемотка">
+    <span id="dur-time" class="time-readout">{{ init_dur }}</span>
+    <span class="scrub-sep" aria-hidden="true"></span>
+    <button type="button" id="vol-btn" class="icon-btn vol-btn" aria-label="Звук">{{ vol_svg|safe }}</button>
+    <input id="vol" class="seek vol-slider" type="range" min="0" max="100" value="100" aria-label="Громкость" style="--pct:100%">
+  </div>
+
+  {% if !list_rows.is_empty() %}
+  <div id="tracklist" class="tracklist" role="list">
+    {% for r in list_rows %}
+    <button type="button" class="trow" data-idx="{{ loop.index0 }}">
+      <span class="tnum">{{ loop.index }}</span>
+      <span class="tinfo">
+        <span class="ttitle">{{ r.title }}</span>
+      </span>
+      <span class="tdur">{{ r.dur }}</span>
+    </button>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  <div id="err-box" class="status-msg" role="alert"></div>
+  <audio id="audio" preload="none" crossorigin="anonymous"></audio>
+</div>
+
+<script>
+(() => {
+  const WIDGET_ID = {{ widget_id_json|safe }};
+  const TRACKS = {{ tracks_json|safe }};
+  const PLAY_SVG = {{ play_svg_json|safe }};
+  const PAUSE_SVG = {{ pause_svg_json|safe }};
+  const VOL_SVG = {{ vol_svg_json|safe }};
+  const MUTE_SVG = {{ mute_svg_json|safe }};
+
+  const audio = document.getElementById("audio");
+  const playBtn = document.getElementById("play-btn");
+  const coverBtn = document.getElementById("cover-btn");
+  const coverScrim = document.getElementById("cover-scrim");
+  const coverImg = document.getElementById("cover-img");
+  const prevBtn = document.getElementById("prev-btn");
+  const nextBtn = document.getElementById("next-btn");
+  const shuffleBtn = document.getElementById("shuffle-btn");
+  const repeatBtn = document.getElementById("repeat-btn");
+  const seek = document.getElementById("seek");
+  const curEl = document.getElementById("cur-time");
+  const durEl = document.getElementById("dur-time");
+  const volBtn = document.getElementById("vol-btn");
+  const volSlider = document.getElementById("vol");
+  const errBox = document.getElementById("err-box");
+  const rows = [...document.querySelectorAll(".trow")];
+
+  let idx = 0;
+  let seeking = false;
+  let shuffleOn = false;
+  let repeatOn = false;
+  let retriedRefresh = false;
+
+  function fmt(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return "0:00";
+    const s = Math.floor(sec);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    return h ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}` : `${m}:${String(r).padStart(2, "0")}`;
+  }
+
+  function showErr(msg) {
+    if (!msg) { errBox.classList.remove("show"); errBox.textContent = ""; return; }
+    errBox.textContent = msg;
+    errBox.classList.add("show");
+  }
+
+  function renderActiveRow() {
+    const playing = !audio.paused && !audio.ended;
+    playBtn.innerHTML = playing ? PAUSE_SVG : PLAY_SVG;
+    coverScrim.innerHTML = playing ? PAUSE_SVG : PLAY_SVG;
+    rows.forEach((row, i) => {
+      const isCur = i === idx;
+      row.classList.toggle("active", isCur);
+      const num = row.querySelector(".tnum");
+      if (num) {
+        num.innerHTML = (isCur && playing)
+          ? '<span class="eq"><span></span><span></span><span></span></span>'
+          : String(i + 1);
+      }
+    });
+  }
+
+  async function ensureFreshUrl(track) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (track.streamUrl && (!track.expiresAt || track.expiresAt - nowSec > 90)) {
+      return track.streamUrl;
+    }
+    const resp = await fetch(`/share/embed/${encodeURIComponent(WIDGET_ID)}/stream/${encodeURIComponent(track.id)}`, { cache: "no-store" });
+    if (!resp.ok) throw new Error(resp.status === 410 ? "Интеграция отключена" : `HTTP ${resp.status}`);
+    const data = await resp.json();
+    track.streamUrl = data.streamUrl;
+    track.expiresAt = data.expiresAt;
+    return track.streamUrl;
+  }
+
+  function selectTrack(newIdx, autoplay) {
+    if (!TRACKS.length) return;
+    idx = (newIdx + TRACKS.length) % TRACKS.length;
+    retriedRefresh = false;
+    const t = TRACKS[idx];
+    if (t.coverUrl) coverImg.src = t.coverUrl;
+    seek.value = "0";
+    seek.style.setProperty("--pct", "0%");
+    curEl.textContent = "0:00";
+    durEl.textContent = fmt(t.durationSec);
+    showErr("");
+    if (autoplay) {
+      playCurrent();
+    } else {
+      audio.removeAttribute("src");
+      audio.load();
+      renderActiveRow();
+    }
+  }
+
+  function nextIndex() {
+    if (shuffleOn && TRACKS.length > 1) {
+      let n = idx;
+      while (n === idx) n = Math.floor(Math.random() * TRACKS.length);
+      return n;
+    }
+    return idx + 1;
+  }
+
+  async function playCurrent() {
+    const t = TRACKS[idx];
+    if (!t) return;
+    showErr("");
+    try {
+      const url = await ensureFreshUrl(t);
+      if (!audio.getAttribute("src") || audio.getAttribute("src") !== url) {
+        audio.src = url;
+      }
+      await audio.play();
+    } catch (err) {
+      showErr((err && err.message) || "Не удалось воспроизвести трек");
+      renderActiveRow();
+    }
+  }
+
+  function togglePlay() {
+    if (!TRACKS.length) return;
+    if (audio.paused || audio.ended) playCurrent();
+    else audio.pause();
+  }
+
+  function syncVolUi() {
+    const pct = audio.muted ? 0 : Math.round(audio.volume * 100);
+    if (volSlider) {
+      volSlider.value = String(pct);
+      volSlider.style.setProperty("--pct", `${pct}%`);
+    }
+    volBtn.innerHTML = (audio.muted || pct === 0) ? MUTE_SVG : VOL_SVG;
+  }
+
+  playBtn.addEventListener("click", togglePlay);
+  coverBtn.addEventListener("click", togglePlay);
+  if (prevBtn) prevBtn.addEventListener("click", () => selectTrack(idx - 1, true));
+  if (nextBtn) nextBtn.addEventListener("click", () => selectTrack(nextIndex(), true));
+  if (shuffleBtn) shuffleBtn.addEventListener("click", () => {
+    shuffleOn = !shuffleOn;
+    shuffleBtn.classList.toggle("is-on", shuffleOn);
+  });
+  if (repeatBtn) repeatBtn.addEventListener("click", () => {
+    repeatOn = !repeatOn;
+    repeatBtn.classList.toggle("is-on", repeatOn);
+  });
+  rows.forEach((row) => {
+    row.addEventListener("click", () => {
+      const target = Number(row.dataset.idx);
+      if (target === idx) togglePlay();
+      else selectTrack(target, true);
+    });
+  });
+
+  volBtn.addEventListener("click", () => {
+    audio.muted = !audio.muted;
+    syncVolUi();
+  });
+  if (volSlider) {
+    volSlider.addEventListener("input", () => {
+      const v = Number(volSlider.value) / 100;
+      audio.volume = v;
+      audio.muted = v === 0;
+      syncVolUi();
+    });
+  }
+
+  seek.addEventListener("input", () => {
+    seeking = true;
+    const pct = Number(seek.value) / 10;
+    seek.style.setProperty("--pct", `${pct}%`);
+    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (TRACKS[idx]?.durationSec || 0);
+    curEl.textContent = fmt((pct / 100) * dur);
+    durEl.textContent = fmt(dur);
+  });
+  seek.addEventListener("change", () => {
+    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+    if (dur > 0) audio.currentTime = (Number(seek.value) / 1000) * dur;
+    seeking = false;
+  });
+
+  audio.addEventListener("timeupdate", () => {
+    if (seeking) return;
+    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (TRACKS[idx]?.durationSec || 0);
+    const cur = audio.currentTime || 0;
+    const pct = dur > 0 ? Math.min(100, Math.max(0, (cur / dur) * 100)) : 0;
+    seek.value = String(Math.round(pct * 10));
+    seek.style.setProperty("--pct", `${pct.toFixed(1)}%`);
+    curEl.textContent = fmt(cur);
+    durEl.textContent = fmt(dur);
+  });
+  audio.addEventListener("play", renderActiveRow);
+  audio.addEventListener("pause", renderActiveRow);
+  audio.addEventListener("ended", () => {
+    if (repeatOn) { audio.currentTime = 0; playCurrent(); return; }
+    if (shuffleOn && TRACKS.length > 1) { selectTrack(nextIndex(), true); return; }
+    if (idx + 1 < TRACKS.length) selectTrack(idx + 1, true);
+    else renderActiveRow();
+  });
+  audio.addEventListener("error", async () => {
+    const t = TRACKS[idx];
+    if (t && !retriedRefresh) {
+      retriedRefresh = true;
+      t.expiresAt = 0;
+      try {
+        const fresh = await ensureFreshUrl(t);
+        audio.src = fresh;
+        await audio.play();
+        return;
+      } catch (_err) {}
+    }
+    showErr("Поток временно недоступен");
+    renderActiveRow();
+  });
+
+  syncVolUi();
+  selectTrack(0, false);
+})();
+</script>
+</body>
+</html>

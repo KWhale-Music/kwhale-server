@@ -36,3 +36,54 @@ jobs:
           JWT_SECRET: ci-secret
           SEED_PASSWORD: ci-seed
         run: pytest -q
+
+  server-rs:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: kwhale
+          POSTGRES_PASSWORD: kwhale_v3_pg
+          POSTGRES_DB: kwhale_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U kwhale -d kwhale_test"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    defaults:
+      run:
+        working-directory: server-rs
+    env:
+      CARGO_BUILD_JOBS: 4
+      KWHALE_TEST_DATABASE_URL: postgresql://kwhale:kwhale_v3_pg@localhost:5432/kwhale_test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Strip gitignored local-connectors optional dep
+        run: |
+          python3 -c '
+          from pathlib import Path
+          p = Path("crates/kwhale-server/Cargo.toml")
+          out, skip = [], False
+          for line in p.read_text(encoding="utf-8").splitlines():
+              s = line.strip()
+              if s == "# local-connectors-begin":
+                  skip = True
+                  continue
+              if s == "# local-connectors-end":
+                  skip = False
+                  continue
+              if not skip:
+                  out.append(line)
+          p.write_text("\n".join(out) + "\n", encoding="utf-8")
+          '
+      - name: Install system audio tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg flac libchromaprint-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace -- --test-threads=1

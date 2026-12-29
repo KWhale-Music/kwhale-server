@@ -1,0 +1,45 @@
+# Vulkan encode-only stage (built on Ubuntu 22.04 with TRANSCRIBE_ENCODE_ONLY=1 so RNN-T decoder
+# never runs on prod). Override TCPP_IMAGE=kwhale-tcpp-vulkan:0.6.0-enconly on the target host;
+# default uses an empty dir stage so CI/public builds stay self-contained without Vulkan build tools.
+ARG TCPP_IMAGE=tcpp_empty
+FROM ubuntu:22.04 AS tcpp_empty
+RUN mkdir -p /opt/tcpp
+FROM ${TCPP_IMAGE} AS tcpp_runtime
+
+FROM rust:1-bookworm AS builder
+ARG LOCAL_CONNECTORS=0
+WORKDIR /src/server-rs
+COPY server/app/schema.sql /src/server/app/schema.sql
+COPY server-rs/ /src/server-rs/
+RUN set -eu; \
+    FEATURES=""; \
+    if [ "${LOCAL_CONNECTORS}" = "1" ]; then FEATURES="--features local-connectors"; fi; \
+    CARGO_BUILD_JOBS=4 cargo build --release -p kwhale-server ${FEATURES} \
+    && cp target/release/kwhale-server /usr/local/bin/kwhale-server
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      ffmpeg \
+      flac \
+      libchromaprint-tools \
+      libvulkan1 \
+      mesa-vulkan-drivers \
+      libgomp1 \
+      fonts-dejavu-core \
+      python3 \
+      python3-venv \
+    && python3 -m venv /opt/kwhale-shazam-venv \
+    && /opt/kwhale-shazam-venv/bin/pip install --no-cache-dir shazamio aiohttp-socks \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+COPY --from=tcpp_runtime /opt/tcpp /opt/tcpp
+COPY --from=builder /usr/local/bin/kwhale-server /usr/local/bin/kwhale-server
+COPY server-rs/scripts/kwhale-shazam /usr/local/bin/kwhale-shazam
+RUN chmod 0755 /usr/local/bin/kwhale-shazam
+
+RUN useradd --create-home --uid 10001 kwhale
+USER kwhale
+WORKDIR /home/kwhale
+
+CMD ["kwhale-server", "replacement"]

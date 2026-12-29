@@ -1,0 +1,220 @@
+# Parallel Rust stack (`kwhale-rust`) for side-by-side operation with Python (`kwhale`).
+# Uses distinct project name, Postgres volume (`pgdata_rust`), and localhost ports
+# (`19002` API, `5434` Postgres) so it never collides with the Python stack.
+name: kwhale-rust
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    ports:
+      - "127.0.0.1:${RUST_POSTGRES_PORT:-5434}:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kwhale}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kwhale}
+      POSTGRES_DB: ${POSTGRES_DB:-kwhale}
+    volumes:
+      - pgdata_rust:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kwhale} -d ${POSTGRES_DB:-kwhale}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    image: kwhale-server-rs:latest
+    build:
+      context: ..
+      dockerfile: server-rs/Dockerfile
+      args:
+        LOCAL_CONNECTORS: "${LOCAL_CONNECTORS:-0}"
+        INSTALL_YTDLP: "${INSTALL_YTDLP:-1}"
+        INSTALL_BUN: "${INSTALL_BUN:-0}"
+        BUN_ALL_PROXY: "${BUN_ALL_PROXY:-}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${RUST_API_PORT:-19002}:8000"
+    env_file:
+      - path: "${KWHALE_ENV_FILE:-../.env}"
+        required: false
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-kwhale}:${POSTGRES_PASSWORD:-kwhale}@postgres:5432/${POSTGRES_DB:-kwhale}
+      KWHALE_HOST: "0.0.0.0"
+      KWHALE_PORT: "8000"
+      MUSIC_DIR: /data/music
+      DATA_DIR: /data
+      CONNECTORS_DIR: /data/connectors.d
+      DOWNLOADER_ENABLED: "false"
+      REPLACEMENT_CACHE_DIR: /data/replacement-cache
+      UNCENSORED_STAGING_DIR: /data/uncensored
+    volumes:
+      - ../data/music:/data/music
+      - ../data/app-releases:/data/app-releases
+      - ../data/connectors.d:/data/connectors.d:ro
+      - ../data/replacement-cache:/data/replacement-cache:ro
+    command: ["kwhale-server", "api"]
+    networks:
+      - default
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -m 3 http://127.0.0.1:8000/v1/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 2g
+    pids_limit: 512
+    restart: unless-stopped
+
+  downloader:
+    image: kwhale-server-rs:latest
+    build:
+      context: ..
+      dockerfile: server-rs/Dockerfile
+      args:
+        LOCAL_CONNECTORS: "${LOCAL_CONNECTORS:-0}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - path: "${KWHALE_ENV_FILE:-../.env}"
+        required: false
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-kwhale}:${POSTGRES_PASSWORD:-kwhale}@postgres:5432/${POSTGRES_DB:-kwhale}
+      MUSIC_DIR: /data/music
+      DATA_DIR: /data
+      CONNECTORS_DIR: /data/connectors.d
+      DB_POOL_SIZE: "${DOWNLOADER_DB_POOL_SIZE:-3}"
+    volumes:
+      - ../data/music:/data/music
+      - ../data/connectors.d:/data/connectors.d:ro
+    command: ["kwhale-server", "downloader"]
+    healthcheck:
+      disable: true
+    networks:
+      - default
+    mem_limit: 1g
+    pids_limit: 256
+    restart: unless-stopped
+
+  indexer:
+    image: kwhale-server-rs:latest
+    build:
+      context: ..
+      dockerfile: server-rs/Dockerfile
+      args:
+        LOCAL_CONNECTORS: "${LOCAL_CONNECTORS:-0}"
+    depends_on:
+      api:
+        condition: service_healthy
+    env_file:
+      - path: "${KWHALE_ENV_FILE:-../.env}"
+        required: false
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-kwhale}:${POSTGRES_PASSWORD:-kwhale}@postgres:5432/${POSTGRES_DB:-kwhale}
+      MUSIC_DIR: /data/music
+      DATA_DIR: /data
+      DB_POOL_SIZE: "${INDEXER_DB_POOL_SIZE:-3}"
+    volumes:
+      - ../data/music:/data/music
+    command: ["kwhale-server", "indexer"]
+    healthcheck:
+      disable: true
+    networks:
+      - default
+    mem_limit: 512m
+    pids_limit: 256
+    restart: unless-stopped
+
+  dsp:
+    image: kwhale-dsp:latest
+    build:
+      context: ./dsp
+      dockerfile: Dockerfile.dsp
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-kwhale}:${POSTGRES_PASSWORD:-kwhale}@postgres:5432/${POSTGRES_DB:-kwhale}
+      MUSIC_DIR: /data/music
+    volumes:
+      - ../data/music:/data/music:ro
+    networks:
+      - default
+    mem_limit: 1g
+    pids_limit: 128
+    restart: unless-stopped
+
+  slskd:
+    profiles: ["replacement"]
+    image: slskd/slskd:0.26.2
+    ports:
+      - "${RUST_SLSK_PORT:-2235}:2234"
+      - "127.0.0.1:${RUST_SLSKD_HTTP_PORT:-5031}:5030"
+    environment:
+      SLSKD_REMOTE_CONFIGURATION: "false"
+      SLSKD_APP_DIR: /app/data
+      SLSKD_SLSK_LISTEN_PORT: "2234"
+      SLSKD_HTTP_PORT: "5030"
+      DOTNET_GCHeapHardLimit: "0"
+      DOTNET_GCHeapHardLimitPercent: "75"
+    volumes:
+      - ../data/slskd/config/slskd.yml:/app/data/slskd.yml:ro
+      - ../data/slskd/data:/app/data
+      - ../data/slskd/downloads:/app/downloads
+      - ../data/slskd/incomplete:/app/incomplete
+      - ../data/slskd-share:/app/share:ro
+    networks:
+      - default
+    mem_limit: 512m
+    pids_limit: 256
+    restart: unless-stopped
+
+  replacement:
+    profiles: ["replacement"]
+    image: kwhale-replacement-rs:latest
+    build:
+      context: ..
+      dockerfile: server-rs/Dockerfile.replacement
+      args:
+        LOCAL_CONNECTORS: "${LOCAL_CONNECTORS:-0}"
+        TCPP_IMAGE: "${TCPP_IMAGE:-tcpp_empty}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - path: "${KWHALE_ENV_FILE:-../.env}"
+        required: false
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-kwhale}:${POSTGRES_PASSWORD:-kwhale}@postgres:5432/${POSTGRES_DB:-kwhale}
+      MUSIC_DIR: /data/music
+      DATA_DIR: /data
+      CONNECTORS_DIR: /data/connectors.d
+      UNCENSORED_STAGING_DIR: /data/uncensored
+      REPLACEMENT_CACHE_DIR: /data/replacement-cache
+      SLSKD_URL: "${SLSKD_URL:-http://slskd:5030/api/v0}"
+      SLSKD_DOWNLOADS_DIR: /data/slskd/downloads
+      SLSKD_CONFIG_PATH: /etc/slskd/slskd.yml
+      TCPP_LIB_DIR: "${TCPP_LIB_DIR:-/opt/tcpp}"
+      TCPP_MODEL_PATH: "${TCPP_MODEL_PATH:-/data/tcpp/gigaam-multilingual-v2-e2e-rnnt-F16.gguf}"
+      TCPP_DEVICE_INDEX: "${TCPP_DEVICE_INDEX:-0}"
+      DB_POOL_SIZE: 3
+    volumes:
+      - ../data/music:/data/music
+      - ../data/uncensored:/data/uncensored
+      - ../data/replacement-cache:/data/replacement-cache
+      - ../data/slskd/downloads:/data/slskd/downloads:ro
+      - ../data/slskd/config/slskd.yml:/etc/slskd/slskd.yml:ro
+      - ../data/connectors.d:/data/connectors.d:ro
+      - "${TCPP_MODELS_HOST_DIR:-../data/replacement-cache/models/tcpp}:/data/tcpp:ro"
+    networks:
+      - default
+    mem_limit: "${REPLACEMENT_MEM_LIMIT:-2000m}"
+    memswap_limit: "${REPLACEMENT_MEMSWAP_LIMIT:-2500m}"
+    cpus: "${REPLACEMENT_CPUS:-3.0}"
+    pids_limit: 512
+    restart: unless-stopped
+
+volumes:
+  pgdata_rust:

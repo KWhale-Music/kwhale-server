@@ -30,3 +30,9 @@ secrets.env
 server/app/connectors_local/
 server/tests/connectors_local/
 server/scripts/connectors_local/
+server-rs/crates/kwhale-connectors-local/
+
+# Rust & black-box build/test artifacts
+server-rs/target/
+tests-blackbox/__pycache__/
+tests-blackbox/.pytest_cache/

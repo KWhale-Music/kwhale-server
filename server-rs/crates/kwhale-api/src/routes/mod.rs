@@ -1,0 +1,15 @@
+pub mod admin;
+pub mod admin_stage1;
+pub mod auth;
+pub mod catalog;
+pub mod embed;
+pub mod health;
+pub mod images;
+pub mod library;
+pub mod playlists;
+pub mod recommendations;
+pub mod releases;
+pub mod search;
+pub mod share;
+pub mod stream;
+pub mod uploads;

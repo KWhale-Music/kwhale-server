@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -123,10 +123,12 @@ async def test_nightly_quality_enqueue_limits_priorities_and_cooldowns(monkeypat
                 {"t": tid, "ext": f"ext-{tid}", "fp": fp},
             )
 
+        night_now = datetime.now(UTC).replace(hour=23, minute=10, second=0, microsecond=0)  # 02:10 MSK
+        t6_ts = night_now - timedelta(days=5)
         await db.execute(
             "INSERT INTO replacement_jobs (track_id, kind, state, created_at, finished_at) "
-            "VALUES (:t, 'quality_scan', 'not_found', NOW() - INTERVAL '5 days', NOW() - INTERVAL '5 days')",
-            {"t": t6},
+            "VALUES (:t, 'quality_scan', 'not_found', :ts, :ts)",
+            {"t": t6, "ts": t6_ts},
         )
         await db.execute(
             "INSERT INTO replacement_jobs (track_id, kind, state) VALUES (:t, 'censored', 'review')",
@@ -146,7 +148,6 @@ async def test_nightly_quality_enqueue_limits_priorities_and_cooldowns(monkeypat
                 replacement_mode="shadow",
             ),
         )
-        night_now = datetime(2026, 12, 22, 23, 10, tzinfo=UTC)  # 02:10 MSK
 
         r1 = await night.enqueue_nightly_quality_jobs(now=night_now)
         assert r1["enqueued"] == 3, r1

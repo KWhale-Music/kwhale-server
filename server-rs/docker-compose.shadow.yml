@@ -1,0 +1,224 @@
+# Isolated Rust shadow stand (`kwhale-rust-shadow`) with live read-only traffic mirroring (`shadow-tee`).
+#
+# Safety invariants:
+# - Uses dedicated Postgres service `shadow-postgres` on internal `shadow_net` + `127.0.0.1:5435`
+#   (distinct service name avoids any DNS collision with prod `kwhale-postgres-1`).
+# - Production `data/music`, `data/app-releases`, and `data/replacement-cache` are mounted strictly `:ro`.
+# - Underscore scratch dirs are overridden with writable shadow directories under `${SHADOW_DATA_DIR}`.
+# - `replacement` and `slskd` are intentionally excluded from default startup to avoid RX 550 VRAM & Soulseek conflicts.
+name: kwhale-rust-shadow
+
+services:
+  shadow-postgres:
+    image: pgvector/pgvector:pg16
+    ports:
+      - "127.0.0.1:${SHADOW_POSTGRES_PORT:-5435}:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kwhale}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kwhale}
+      POSTGRES_DB: kwhale_shadow
+    volumes:
+      - pgdata_shadow:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kwhale} -d kwhale_shadow"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - shadow_net
+    restart: unless-stopped
+
+  api:
+    image: kwhale-server-rs:shadow
+    build:
+      context: ..
+      dockerfile: server-rs/Dockerfile
+      args:
+        LOCAL_CONNECTORS: "${LOCAL_CONNECTORS:-1}"
+        INSTALL_YTDLP: "${INSTALL_YTDLP:-1}"
+        INSTALL_BUN: "${INSTALL_BUN:-0}"
+        BUN_ALL_PROXY: "${BUN_ALL_PROXY:-}"
+    depends_on:
+      shadow-postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${SHADOW_API_PORT:-19003}:8000"
+    env_file:
+      - path: "${KWHALE_ENV_FILE:-../.env}"
+        required: false
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-kwhale}:${POSTGRES_PASSWORD:-kwhale}@shadow-postgres:5432/kwhale_shadow
+      KWHALE_HOST: "0.0.0.0"
+      KWHALE_PORT: "8000"
+      MUSIC_DIR: /data/music
+      DATA_DIR: /data
+      WEBUI_DIR: /data/webui
+      CONNECTORS_DIR: /data/connectors.d
+      DOWNLOADER_ENABLED: "false"
+      REPLACEMENT_MODE: shadow
+      REPLACEMENT_CACHE_DIR: /data/replacement-cache
+      UNCENSORED_STAGING_DIR: /data/uncensored
+      GIGA_EMBEDDINGS_URL: "${GIGA_EMBEDDINGS_URL:-http://embeddings:8096/v1/embeddings}"
+    volumes:
+      - "${PROD_DATA_DIR:-../data}/music:/data/music:ro"
+      - "${PROD_DATA_DIR:-../data}/app-releases:/data/app-releases:ro"
+      - "${PROD_DATA_DIR:-../data}/replacement-cache:/data/replacement-cache:ro"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/stream_cache:/data/music/_stream_cache"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/transcode:/data/music/_transcode"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/incoming:/data/music/_incoming"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/dropbox:/data/music/_dropbox"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/failed:/data/music/_failed"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/orphaned:/data/music/_orphaned"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/uncensored:/data/uncensored"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/connectors.d:/data/connectors.d:ro"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/webui:/data/webui:ro"
+    command: ["kwhale-server", "api"]
+    networks:
+      - shadow_net
+      - singbox_net
+      - kwhale_default
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -m 3 http://127.0.0.1:8000/v1/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    mem_limit: 2g
+    pids_limit: 512
+    restart: unless-stopped
+
+  downloader:
+    image: kwhale-server-rs:shadow
+    depends_on:
+      shadow-postgres:
+        condition: service_healthy
+    env_file:
+      - path: "${KWHALE_ENV_FILE:-../.env}"
+        required: false
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-kwhale}:${POSTGRES_PASSWORD:-kwhale}@shadow-postgres:5432/kwhale_shadow
+      MUSIC_DIR: /data/music
+      DATA_DIR: /data
+      CONNECTORS_DIR: /data/connectors.d
+      DB_POOL_SIZE: "${DOWNLOADER_DB_POOL_SIZE:-3}"
+    volumes:
+      - "${PROD_DATA_DIR:-../data}/music:/data/music:ro"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/stream_cache:/data/music/_stream_cache"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/transcode:/data/music/_transcode"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/incoming:/data/music/_incoming"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/dropbox:/data/music/_dropbox"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/failed:/data/music/_failed"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/orphaned:/data/music/_orphaned"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/connectors.d:/data/connectors.d:ro"
+    command: ["kwhale-server", "downloader"]
+    healthcheck:
+      disable: true
+    networks:
+      - shadow_net
+      - singbox_net
+    mem_limit: 1g
+    pids_limit: 256
+    restart: unless-stopped
+
+  indexer:
+    image: kwhale-server-rs:shadow
+    depends_on:
+      api:
+        condition: service_healthy
+    env_file:
+      - path: "${KWHALE_ENV_FILE:-../.env}"
+        required: false
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-kwhale}:${POSTGRES_PASSWORD:-kwhale}@shadow-postgres:5432/kwhale_shadow
+      MUSIC_DIR: /data/music
+      DATA_DIR: /data
+      GIGA_EMBEDDINGS_URL: "${GIGA_EMBEDDINGS_URL:-http://embeddings:8096/v1/embeddings}"
+      DB_POOL_SIZE: "${INDEXER_DB_POOL_SIZE:-3}"
+    volumes:
+      - "${PROD_DATA_DIR:-../data}/music:/data/music:ro"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/stream_cache:/data/music/_stream_cache"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/transcode:/data/music/_transcode"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/incoming:/data/music/_incoming"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/dropbox:/data/music/_dropbox"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/failed:/data/music/_failed"
+      - "${SHADOW_DATA_DIR:-../shadow-data}/orphaned:/data/music/_orphaned"
+    command: ["kwhale-server", "indexer"]
+    healthcheck:
+      disable: true
+    networks:
+      - shadow_net
+      - singbox_net
+      - kwhale_default
+    mem_limit: 512m
+    pids_limit: 256
+    restart: unless-stopped
+
+  dsp:
+    image: kwhale-dsp:shadow
+    build:
+      context: ./dsp
+      dockerfile: Dockerfile.dsp
+    depends_on:
+      shadow-postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-kwhale}:${POSTGRES_PASSWORD:-kwhale}@shadow-postgres:5432/kwhale_shadow
+      MUSIC_DIR: /data/music
+    volumes:
+      - "${PROD_DATA_DIR:-../data}/music:/data/music:ro"
+    networks:
+      - shadow_net
+    mem_limit: 1g
+    pids_limit: 128
+    restart: unless-stopped
+
+  shadow-tee:
+    image: kwhale-server-rs:shadow
+    container_name: kwhale-shadow-tee
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${SHADOW_STATS_PORT:-19004}:8001"
+    volumes:
+      - "${SHADOW_DATA_DIR:-../shadow-data}/logs:/data/shadow-logs"
+    command:
+      - "kwhale-server"
+      - "shadow-tee"
+      - "--primary"
+      - "http://kwhale-api-1:8000"
+      - "--shadow"
+      - "http://api:8000"
+      - "--listen"
+      - "0.0.0.0:8000"
+      - "--stats-listen"
+      - "0.0.0.0:8001"
+      - "--log-path"
+      - "/data/shadow-logs/tee-diff.jsonl"
+      - "--shadow-timeout-ms"
+      - "8000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -m 2 http://127.0.0.1:8001/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    networks:
+      - shadow_net
+      - kwhale_default
+    mem_limit: 256m
+    pids_limit: 128
+    restart: unless-stopped
+
+volumes:
+  pgdata_shadow:
+
+networks:
+  shadow_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: "${SHADOW_NET_SUBNET:-10.92.0.0/24}"
+  singbox_net:
+    external: true
+  kwhale_default:
+    external: true
