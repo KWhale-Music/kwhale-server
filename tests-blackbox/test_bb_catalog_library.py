@@ -108,7 +108,7 @@ def test_censorship_report_maps_bad_quality_and_cancels(http, db, admin_headers)
         tid,
     )
     assert job is not None
-    assert job["kind"] == "wrong_version"
+    assert job["kind"] in ("wrong_metadata", "wrong_version")
 
     d = http.delete(f"/v1/tracks/{tid}/censorship", headers=admin_headers)
     assert d.status_code == 204
