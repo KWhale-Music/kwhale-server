@@ -90,14 +90,19 @@ services:
       DATA_DIR: /data
       GIGA_EMBEDDINGS_URL: ${GIGA_EMBEDDINGS_URL:-http://embeddings:8096/v1/embeddings}
       DB_POOL_SIZE: ${INDEXER_DB_POOL_SIZE:-3}
+      LYRICS_SYNC_ENABLED: ${LYRICS_SYNC_ENABLED:-false}
+      TINYASR_MODEL_PATH: ${TINYASR_MODEL_PATH:-/data/tinyasr/en-ru-uk.tzf}
+      TINYASR_VAD_PATH: ${TINYASR_VAD_PATH:-/data/tinyasr/silero_vad.onnx}
+      LYRICS_SYNC_THREADS: ${LYRICS_SYNC_THREADS:-2}
     volumes:
       - ./data/music:/data/music
+      - ${TINYASR_MODELS_HOST_DIR:-./data/models/tinyasr}:/data/tinyasr:ro
     command: ["kwhale-server", "indexer"]
     healthcheck:
       disable: true
     networks:
       - default
-    mem_limit: 512m
+    mem_limit: 768m
     pids_limit: 256
     restart: unless-stopped
 

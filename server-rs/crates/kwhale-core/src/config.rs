@@ -137,6 +137,12 @@ pub struct Settings {
     pub replacement_soulseek_max_wait_s: f64,
     pub replacement_wrong_version_dur_tol_s: f64,
     pub replacement_quality_dur_tol_s: f64,
+
+    pub lyrics_sync_enabled: bool,
+    pub tinyasr_model_path: PathBuf,
+    pub tinyasr_vad_path: PathBuf,
+    pub lyrics_sync_threads: usize,
+    pub lyrics_sync_beam: usize,
 }
 
 impl Settings {
@@ -391,6 +397,18 @@ impl Settings {
             replacement_soulseek_max_wait_s: get_f64("REPLACEMENT_SOULSEEK_MAX_WAIT_S", 1800.0)?,
             replacement_wrong_version_dur_tol_s: get_f64("REPLACEMENT_WV_DUR_TOL_S", 4.0)?,
             replacement_quality_dur_tol_s: get_f64("REPLACEMENT_Q_DUR_TOL_S", 2.0)?,
+
+            lyrics_sync_enabled: get_bool("LYRICS_SYNC_ENABLED", false),
+            tinyasr_model_path: PathBuf::from(get(
+                "TINYASR_MODEL_PATH",
+                "/data/tinyasr/en-ru-uk.tzf",
+            )),
+            tinyasr_vad_path: PathBuf::from(get(
+                "TINYASR_VAD_PATH",
+                "/data/tinyasr/silero_vad.onnx",
+            )),
+            lyrics_sync_threads: (get_u64("LYRICS_SYNC_THREADS", 2) as usize).clamp(1, 4),
+            lyrics_sync_beam: (get_u64("LYRICS_SYNC_BEAM", 4) as usize).clamp(1, 8),
         })
     }
 

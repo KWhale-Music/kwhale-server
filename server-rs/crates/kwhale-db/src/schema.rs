@@ -75,6 +75,8 @@ const INLINE_MIGRATIONS: &[&str] = &[
     "ALTER TABLE track_features ADD COLUMN IF NOT EXISTS tags_source TEXT",
     "ALTER TABLE track_features ADD COLUMN IF NOT EXISTS tags_version TEXT",
     "ALTER TABLE track_features ADD COLUMN IF NOT EXISTS tags_indexed_at TIMESTAMPTZ",
+    "ALTER TABLE track_features ADD COLUMN IF NOT EXISTS lyrics_lrc TEXT",
+    "ALTER TABLE track_features ADD COLUMN IF NOT EXISTS lyrics_lrc_source TEXT",
     "CREATE INDEX IF NOT EXISTS track_features_subgenres_gin ON track_features USING gin (subgenres)",
     "CREATE INDEX IF NOT EXISTS track_features_moods_gin ON track_features USING gin (moods)",
     "CREATE INDEX IF NOT EXISTS track_features_textures_gin ON track_features USING gin (textures)",

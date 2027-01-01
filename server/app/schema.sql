@@ -640,6 +640,8 @@ CREATE TABLE IF NOT EXISTS track_features (
     tags_version       TEXT,
     tags_indexed_at    TIMESTAMPTZ,
     lyrics             TEXT,
+    lyrics_lrc         TEXT,
+    lyrics_lrc_source  TEXT,
     extractor_version  TEXT,
     indexed_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

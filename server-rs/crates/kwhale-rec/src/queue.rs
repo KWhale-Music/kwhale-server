@@ -7,6 +7,7 @@ pub const TAGS_MODEL_VERSION: &str = "tags-v1";
 pub const CLAP_MODEL_VERSION: &str = "clap-music-1";
 pub const TEXT_EMBED_MODEL_VERSION: &str = "giga-v2-rich";
 pub const AUDIO_EMBED_MODEL_VERSION: &str = "dsp-zscore-v2";
+pub const LYRICS_SYNC_MODEL_VERSION: &str = "tinyasr-align-v1";
 
 pub const DEFAULT_KINDS: &[&str] = &["dsp", "tags", "audio", "text"];
 
@@ -17,6 +18,7 @@ pub fn model_version_for(kind: &str) -> Option<&'static str> {
         "clap" => Some(CLAP_MODEL_VERSION),
         "text" => Some(TEXT_EMBED_MODEL_VERSION),
         "audio" => Some(AUDIO_EMBED_MODEL_VERSION),
+        "lyrics_sync" => Some(LYRICS_SYNC_MODEL_VERSION),
         _ => None,
     }
 }

@@ -82,6 +82,7 @@ kwhale-media = { path = "crates/kwhale-media" }
 kwhale-rec = { path = "crates/kwhale-rec" }
 kwhale-replacement = { path = "crates/kwhale-replacement" }
 kwhale-api = { path = "crates/kwhale-api" }
+tinyasr = { path = "third_party/tinyasr" }
 
 [profile.release]
 lto = "thin"

@@ -10,7 +10,8 @@ use tokio::sync::watch;
 use crate::audio_embed::{embed_dsp_zscore, pad_to_column, vec_literal};
 use crate::features::{RawDspRow, load_corpus_stats};
 use crate::queue::{
-    AUDIO_EMBED_MODEL_VERSION, DSP_MODEL_VERSION, TAGS_MODEL_VERSION, TEXT_EMBED_MODEL_VERSION,
+    AUDIO_EMBED_MODEL_VERSION, DSP_MODEL_VERSION, LYRICS_SYNC_MODEL_VERSION, TAGS_MODEL_VERSION,
+    TEXT_EMBED_MODEL_VERSION,
 };
 use crate::tagger::{TaggerInput, TrackTags, build_tags_json, tag_batch};
 
@@ -112,7 +113,7 @@ pub async fn reset_stale_running(pool: &PgPool, max_age_minutes: i32) -> Result<
         UPDATE index_jobs
         SET status = 'pending', updated_at = NOW()
         WHERE status = 'running'
-          AND kind IN ('tags', 'audio', 'text')
+          AND kind IN ('tags', 'audio', 'text', 'lyrics_sync')
           AND updated_at < NOW() - make_interval(mins => $1)
         "#,
     )
@@ -683,12 +684,207 @@ pub async fn drain_text(
     Ok(done)
 }
 
-/// Long-running Rust indexer loop (`tags`, `audio`, `text`).
+pub async fn enqueue_lyrics_sync(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        r#"
+        INSERT INTO index_jobs (track_id, kind, model_version)
+        SELECT tf.track_id, 'lyrics_sync', $1
+        FROM track_features tf
+        WHERE tf.lyrics IS NOT NULL
+          AND length(trim(tf.lyrics)) > 0
+          AND tf.lyrics_lrc IS NULL
+          AND tf.lyrics_lrc_source IS NULL
+          AND EXISTS (
+            SELECT 1 FROM track_sources s
+            WHERE s.track_id = tf.track_id
+              AND s.connector = 'local'
+              AND s.available
+              AND s.file_path IS NOT NULL
+          )
+        ON CONFLICT (track_id, kind, model_version) DO NOTHING
+        "#,
+    )
+    .bind(LYRICS_SYNC_MODEL_VERSION)
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
+async fn drain_lyrics_sync(
+    pool: &PgPool,
+    settings: &Settings,
+    models: &std::sync::Arc<tinyasr::Models>,
+    limit: i64,
+) -> Result<usize, sqlx::Error> {
+    let jobs = sqlx::query(
+        r#"
+        UPDATE index_jobs
+        SET status = 'running', updated_at = NOW()
+        WHERE id IN (
+            SELECT j.id FROM index_jobs j
+            WHERE j.status = 'pending' AND j.kind = 'lyrics_sync' AND j.model_version = $1
+            ORDER BY j.id
+            LIMIT $2
+            FOR UPDATE OF j SKIP LOCKED
+        )
+        RETURNING id, track_id
+        "#,
+    )
+    .bind(LYRICS_SYNC_MODEL_VERSION)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    if jobs.is_empty() {
+        return Ok(0);
+    }
+
+    let mut processed = 0usize;
+    for job in jobs {
+        let job_id: i64 = job.try_get("id")?;
+        let track_id: i64 = job.try_get("track_id")?;
+        let row = sqlx::query(
+            r#"
+            SELECT tf.lyrics,
+                   tf.lyrics_lrc,
+                   (
+                       SELECT s.file_path FROM track_sources s
+                       WHERE s.track_id = $1
+                         AND s.connector = 'local'
+                         AND s.available
+                         AND s.file_path IS NOT NULL
+                       ORDER BY s.id DESC
+                       LIMIT 1
+                   ) AS file_path
+            FROM track_features tf
+            WHERE tf.track_id = $1
+            "#,
+        )
+        .bind(track_id)
+        .fetch_optional(pool)
+        .await?;
+
+        let Some(r) = row else {
+            mark_job(
+                pool,
+                job_id,
+                "failed",
+                Some("missing lyrics or local file"),
+                true,
+            )
+            .await;
+            continue;
+        };
+        let existing_lrc: Option<String> = r.try_get("lyrics_lrc").ok().flatten();
+        if existing_lrc
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            mark_job(pool, job_id, "done", None, false).await;
+            processed += 1;
+            continue;
+        }
+        let plain: Option<String> = r.try_get("lyrics").ok().flatten();
+        let file_path: Option<String> = r.try_get("file_path").ok().flatten();
+        let (Some(plain_lyrics), Some(path_str)) = (
+            plain.filter(|s| !s.trim().is_empty()),
+            file_path.filter(|s| !s.trim().is_empty()),
+        ) else {
+            mark_job(
+                pool,
+                job_id,
+                "failed",
+                Some("missing lyrics or local file"),
+                true,
+            )
+            .await;
+            continue;
+        };
+
+        let models_c = std::sync::Arc::clone(models);
+        let path_buf = std::path::PathBuf::from(path_str);
+        let beam = settings.lyrics_sync_beam;
+        let res = tokio::task::spawn_blocking(move || {
+            crate::lyrics_sync::sync_audio_file(&models_c, &path_buf, &plain_lyrics, beam)
+        })
+        .await;
+
+        match res {
+            Ok(Ok(Some(outcome))) => {
+                let _ = sqlx::query(
+                    "UPDATE track_features SET lyrics_lrc = $2, lyrics_lrc_source = 'tinyasr' WHERE track_id = $1 AND lyrics_lrc IS NULL",
+                )
+                .bind(track_id)
+                .bind(&outcome.lrc)
+                .execute(pool)
+                .await;
+                let _ = sqlx::query(
+                    "UPDATE tracks SET has_lyrics = TRUE WHERE id = $1 AND NOT has_lyrics",
+                )
+                .bind(track_id)
+                .execute(pool)
+                .await;
+                mark_job(pool, job_id, "done", None, false).await;
+                tracing::info!(
+                    track_id,
+                    anchored = outcome.anchored_lines,
+                    total = outcome.total_lines,
+                    word_recall = outcome.word_recall,
+                    langs = ?outcome.langs,
+                    "lyrics_sync succeeded"
+                );
+                processed += 1;
+            }
+            Ok(Ok(None)) => {
+                let _ = sqlx::query(
+                    "UPDATE track_features SET lyrics_lrc_source = 'tinyasr_failed' WHERE track_id = $1 AND lyrics_lrc IS NULL",
+                )
+                .bind(track_id)
+                .execute(pool)
+                .await;
+                mark_job(
+                    pool,
+                    job_id,
+                    "done",
+                    Some("rejected by confidence gate"),
+                    false,
+                )
+                .await;
+                tracing::info!(track_id, "lyrics_sync rejected by confidence gate");
+                processed += 1;
+            }
+            Ok(Err(err)) => {
+                mark_job(pool, job_id, "failed", Some(&err), false).await;
+                tracing::warn!(track_id, error = %err, "lyrics_sync failed");
+            }
+            Err(join_err) => {
+                let msg = format!("lyrics_sync task join error: {join_err}");
+                mark_job(pool, job_id, "failed", Some(&msg), false).await;
+                tracing::warn!(track_id, error = %msg, "lyrics_sync task panicked");
+            }
+        }
+    }
+    Ok(processed)
+}
+
+/// Long-running Rust indexer loop (`tags`, `audio`, `text`, optional `lyrics_sync`).
 pub async fn run_worker(pool: PgPool, settings: Settings, mut shutdown: watch::Receiver<bool>) {
     let http = reqwest::Client::new();
+    let tinyasr_models = match crate::lyrics_sync::load_models(&settings) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to load TinyASR models; lyrics_sync disabled");
+            None
+        }
+    };
     let _ = reset_stale_running(&pool, 10).await;
     let _ = enqueue_all(&pool).await;
-    tracing::info!("kwhale-server indexer started (tags/audio/text; DSP runs in kwhale-dsp)");
+    if tinyasr_models.is_some() {
+        let _ = enqueue_lyrics_sync(&pool).await;
+    }
+    tracing::info!(
+        lyrics_sync = tinyasr_models.is_some(),
+        "kwhale-server indexer started (tags/audio/text; DSP runs in kwhale-dsp)"
+    );
 
     let mut ticks: u64 = 0;
     loop {
@@ -698,14 +894,23 @@ pub async fn run_worker(pool: PgPool, settings: Settings, mut shutdown: watch::R
         let t = drain_tags(&pool, &settings, &http, 12).await.unwrap_or(0);
         let a = drain_audio(&pool, 32).await.unwrap_or(0);
         let x = drain_text(&pool, &settings, &http, 24).await.unwrap_or(0);
+        let l = match tinyasr_models.as_ref() {
+            Some(models) => drain_lyrics_sync(&pool, &settings, models, 2)
+                .await
+                .unwrap_or(0),
+            None => 0,
+        };
 
         ticks += 1;
         if ticks.is_multiple_of(30) {
             let _ = enqueue_all(&pool).await;
+            if tinyasr_models.is_some() {
+                let _ = enqueue_lyrics_sync(&pool).await;
+            }
             let _ = reset_stale_running(&pool, 10).await;
         }
 
-        let sleep_dur = if t + a + x > 0 {
+        let sleep_dur = if t + a + x + l > 0 {
             Duration::from_millis(250)
         } else {
             Duration::from_secs(5)

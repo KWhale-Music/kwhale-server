@@ -202,9 +202,16 @@ pub async fn smart_shuffle(
         Some(raw) if !raw.is_empty() => Some(parse_id(raw, "seedTrackId")?),
         _ => None,
     };
+    let smartness = match body.smartness {
+        Some(v) if v > 10 => {
+            return Err(ApiError::bad_request("smartness must be in 0..=10"));
+        }
+        Some(v) => v,
+        None => 10,
+    };
     let ordered = state
         .rec
-        .smart_shuffle(&state.pool, user.id, &ids, seed_tid, body.seed)
+        .smart_shuffle(&state.pool, user.id, &ids, seed_tid, body.seed, smartness)
         .await;
     Ok(Json(ShuffleResponse {
         track_ids: ordered.into_iter().map(|id| id.to_string()).collect(),

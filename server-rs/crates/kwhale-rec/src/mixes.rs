@@ -604,8 +604,9 @@ impl RecEngine {
     }
 
     /// Recommendation-aware shuffle preserving the exact input multiset.
-    /// When `seed_track_id` is given, strongly anchors the first 10 tracks to the seed
-    /// and smoothly decays seed affinity across tracks 11..=18 into personalized shuffle.
+    /// `smartness` in `0..=10`: `0` = pure unbiased random (Fisher-Yates),
+    /// `10` = full seeded smart shuffle (strongly anchors first 10 tracks to seed
+    /// and smoothly decays across 11..=18 into personalized shuffle).
     pub async fn smart_shuffle(
         &self,
         pool: &PgPool,
@@ -613,13 +614,18 @@ impl RecEngine {
         track_ids: &[i64],
         seed_track_id: Option<i64>,
         seed: Option<i64>,
+        smartness: u8,
     ) -> Vec<i64> {
         if track_ids.len() <= 2 {
             return track_ids.to_vec();
         }
+        let smartness = smartness.min(10);
         let eff_seed: u64 = seed
             .map(|s| s as u64)
             .unwrap_or_else(|| stable_seed(&Uuid::new_v4().to_string()));
+        if smartness == 0 {
+            return fisher_yates_shuffle(track_ids, eff_seed);
+        }
         let profile = load_profile(pool, user_id).await;
         let params = load_profile_params(pool, "default").await;
 
@@ -701,6 +707,7 @@ impl RecEngine {
             &text_nbr_sim,
             &cooc_sim,
             eff_seed,
+            smartness,
         );
 
         let mut out = Vec::with_capacity(track_ids.len());
@@ -815,6 +822,24 @@ fn deterministic_jitter(seed: u64, track_id: i64) -> f64 {
     (x as f64) / (u64::MAX as f64)
 }
 
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+pub fn fisher_yates_shuffle(track_ids: &[i64], seed: u64) -> Vec<i64> {
+    let mut out = track_ids.to_vec();
+    let mut st = seed;
+    for i in (1..out.len()).rev() {
+        let j = (splitmix64_next(&mut st) % ((i + 1) as u64)) as usize;
+        out.swap(i, j);
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn rank_seeded_shuffle(
     cands: Vec<Candidate>,
@@ -825,10 +850,29 @@ pub fn rank_seeded_shuffle(
     text_nbr_sim: &HashMap<i64, f64>,
     cooc_sim: &HashMap<i64, f64>,
     eff_seed: u64,
+    smartness: u8,
 ) -> Vec<Scored> {
+    let smartness = smartness.min(10);
+    let s = (smartness as f64) / 10.0;
+    let base_exploration = params.exploration.max(0.25);
+    let eff_exploration = if smartness == 10 {
+        base_exploration
+    } else {
+        (base_exploration * s + 0.95 * (1.0 - s)).clamp(0.25, 0.95)
+    };
+
     let scored = score_candidates(cands, ctx, params, None, false);
+    if smartness == 0 {
+        let mut out = scored;
+        let mut st = eff_seed;
+        for i in (1..out.len()).rev() {
+            let j = (splitmix64_next(&mut st) % ((i + 1) as u64)) as usize;
+            out.swap(i, j);
+        }
+        return out;
+    }
     let Some(sc) = seed_cand else {
-        let explored = apply_exploration(scored, params.exploration.max(0.25), eff_seed);
+        let explored = apply_exploration(scored, eff_exploration, eff_seed);
         return sequence_playlist(explored, "wave", eff_seed as usize, 3, 2, 80);
     };
 
@@ -859,12 +903,15 @@ pub fn rank_seeded_shuffle(
     let guided_slots = (CORE_LEN + BRIDGE_LEN).min(remaining.len());
     for slot in 0..guided_slots {
         let (w_seed, w_taste, w_jit) = if slot < CORE_LEN {
-            (0.75, 0.20, 0.05)
+            let ws = 0.75 * s;
+            let wt = 0.20 * s;
+            (ws, wt, 1.0 - ws - wt)
         } else {
             let t = (slot - CORE_LEN) as f64 / (BRIDGE_LEN as f64);
-            let ws = 0.40 * (1.0 - t) + 0.05 * t;
-            let rem = 1.0 - ws;
-            (ws, rem * 0.75, rem * 0.25)
+            let ws_base = 0.40 * (1.0 - t) + 0.05 * t;
+            let ws = ws_base * s;
+            let wt = (1.0 - ws_base) * 0.75 * s;
+            (ws, wt, 1.0 - ws - wt)
         };
 
         let mut best_idx = 0usize;
@@ -899,7 +946,7 @@ pub fn rank_seeded_shuffle(
     // Phase 3: remaining tail via personalized Gumbel-Top-K shuffle.
     if !remaining.is_empty() {
         let tail_scored: Vec<Scored> = remaining.into_iter().map(|(it, _, _)| it).collect();
-        let explored = apply_exploration(tail_scored, params.exploration.max(0.25), eff_seed);
+        let explored = apply_exploration(tail_scored, eff_exploration, eff_seed);
         let sequenced = sequence_playlist(explored, "wave", eff_seed as usize, 3, 2, 80);
         picked.extend(sequenced);
     }
@@ -1036,6 +1083,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             42,
+            10,
         );
         assert_eq!(ordered.len(), 25);
         let first_10_close = ordered
@@ -1050,5 +1098,96 @@ mod tests {
         for win in ordered.windows(2) {
             assert_ne!(win[0].candidate.track_id, win[1].candidate.track_id);
         }
+    }
+
+    #[test]
+    fn shuffle_smartness_zero_is_unbiased_and_preserves_multiset() {
+        let input: Vec<i64> = (1..=30).chain([5, 5, 12]).collect();
+        let a = fisher_yates_shuffle(&input, 1);
+        let b = fisher_yates_shuffle(&input, 2);
+        assert_ne!(a, b);
+        assert_ne!(a, input);
+        let mut sorted_in = input.clone();
+        let mut sorted_a = a.clone();
+        sorted_in.sort_unstable();
+        sorted_a.sort_unstable();
+        assert_eq!(sorted_in, sorted_a);
+    }
+
+    #[test]
+    fn shuffle_smartness_five_mixes_close_and_far_tracks() {
+        let seed_track = Candidate {
+            track_id: 999,
+            artists: vec!["SeedArtist".to_owned()],
+            genres: vec!["synthwave".to_owned()],
+            moods: vec!["nocturnal".to_owned()],
+            bpm: Some(120.0),
+            energy: Some(0.75),
+            vec: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            ..Default::default()
+        };
+        let make_pool = || {
+            let mut pool = Vec::new();
+            for i in 1..=10 {
+                pool.push(Candidate {
+                    track_id: i,
+                    artists: vec![format!("CloseArt{i}")],
+                    genres: vec!["synthwave".to_owned()],
+                    moods: vec!["nocturnal".to_owned()],
+                    bpm: Some(120.0),
+                    energy: Some(0.75),
+                    vec: Some(vec![0.99, 0.05, 0.0, 0.0]),
+                    ..Default::default()
+                });
+            }
+            for i in 101..=130 {
+                pool.push(Candidate {
+                    track_id: i,
+                    artists: vec![format!("FarArt{i}")],
+                    genres: vec!["classical".to_owned()],
+                    moods: vec!["calm".to_owned()],
+                    bpm: Some(65.0),
+                    energy: Some(0.15),
+                    vec: Some(vec![0.0, 1.0, 0.0, 0.0]),
+                    ..Default::default()
+                });
+            }
+            pool
+        };
+
+        let mut seen_far_in_top10 = false;
+        let mut top10_sets = std::collections::HashSet::new();
+        for seed in 1..=8 {
+            let ordered = rank_seeded_shuffle(
+                make_pool(),
+                Some(&seed_track),
+                &crate::profile::UserContext::default(),
+                &ScoreParams::default(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                seed,
+                5,
+            );
+            assert_eq!(ordered.len(), 40);
+            let top10: Vec<i64> = ordered
+                .iter()
+                .take(10)
+                .map(|s| s.candidate.track_id)
+                .collect();
+            if top10.iter().any(|&id| id > 100) {
+                seen_far_in_top10 = true;
+            }
+            top10_sets.insert(top10);
+        }
+        assert!(
+            seen_far_in_top10,
+            "smartness=5 should allow occasional far tracks into top 10"
+        );
+        assert!(
+            top10_sets.len() >= 4,
+            "smartness=5 should vary top 10 across seeds, got {} unique",
+            top10_sets.len()
+        );
     }
 }

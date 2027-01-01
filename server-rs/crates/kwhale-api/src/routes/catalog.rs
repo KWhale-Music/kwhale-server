@@ -180,79 +180,148 @@ pub async fn get_lyrics(
         .fetch_optional(&state.pool)
         .await?
         .ok_or_else(|| ApiError::not_found("Track not found"))?;
-    let cache_key = format!("lyrics::{tid}");
-    if let Ok(Some(cached)) = sqlx::query_scalar::<_, sqlx::types::Json<Value>>(
-        "SELECT payload FROM search_cache WHERE key = $1 AND expires_at > NOW()",
+
+    let tf_row = sqlx::query(
+        "SELECT lyrics, lyrics_lrc, lyrics_lrc_source FROM track_features WHERE track_id = $1",
     )
-    .bind(&cache_key)
+    .bind(tid)
     .fetch_optional(&state.pool)
-    .await
-    {
-        let plain = cached
-            .0
-            .get("lyrics")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let lrc = cached.0.get("lrc").and_then(Value::as_str);
-        return Ok(Json(build_lyrics(tid, plain, lrc)));
+    .await?;
+    let mut db_plain: Option<String> = tf_row
+        .as_ref()
+        .and_then(|r| r.try_get("lyrics").ok().flatten());
+    let db_lrc: Option<String> = tf_row
+        .as_ref()
+        .and_then(|r| r.try_get("lyrics_lrc").ok().flatten());
+    let lyrics_lrc_source: Option<String> = tf_row
+        .as_ref()
+        .and_then(|r| r.try_get("lyrics_lrc_source").ok().flatten());
+
+    if let Some(lrc) = db_lrc.as_deref().filter(|s| !s.trim().is_empty()) {
+        return Ok(Json(build_lyrics(tid, db_plain, Some(lrc))));
     }
 
-    let title: String = row.try_get("title").unwrap_or_default();
-    let artists: Vec<String> = row
-        .try_get::<Option<Vec<String>>, _>("artists")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let artist = artists.first().map(String::as_str).unwrap_or("");
-    let album: Option<String> = row.try_get("album").ok().flatten();
-    let duration_sec: i32 = row
-        .try_get::<Option<i32>, _>("duration_sec")
-        .ok()
-        .flatten()
-        .unwrap_or(0);
+    if lyrics_lrc_source.is_none() {
+        let miss_key = format!("lyrics_lrclib_miss::{tid}");
+        let recently_missed = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM search_cache WHERE key = $1 AND expires_at > NOW())",
+        )
+        .bind(&miss_key)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(false);
 
-    let (plain, lrc) = match kwhale_connectors::providers::get_lyrics(
-        &state.pool,
-        &state.httpcore,
-        artist,
-        &title,
-        duration_sec,
-        album.as_deref(),
-        Some(tid),
-    )
-    .await
-    {
-        Some(res) => (res.lyrics, res.lrc),
-        None => (None, None),
-    };
+        if !recently_missed {
+            let title: String = row.try_get("title").unwrap_or_default();
+            let artists: Vec<String> = row
+                .try_get::<Option<Vec<String>>, _>("artists")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let artist = artists.first().map(String::as_str).unwrap_or("");
+            let album: Option<String> = row.try_get("album").ok().flatten();
+            let duration_sec: i32 = row
+                .try_get::<Option<i32>, _>("duration_sec")
+                .ok()
+                .flatten()
+                .unwrap_or(0);
 
-    let ttl_hours = if plain.is_some() || lrc.is_some() {
-        168
-    } else {
-        6
-    };
-    let payload = json!({ "lyrics": plain, "lrc": lrc });
-    let _ = sqlx::query(
-        r#"
-        INSERT INTO search_cache (key, connector, payload, expires_at)
-        VALUES ($1, 'providers', $2, NOW() + make_interval(hours => $3))
-        ON CONFLICT (key) DO UPDATE
-        SET payload = EXCLUDED.payload, expires_at = EXCLUDED.expires_at
-        "#,
-    )
-    .bind(&cache_key)
-    .bind(sqlx::types::Json(payload))
-    .bind(ttl_hours)
-    .execute(&state.pool)
-    .await;
-    if plain.is_some() || lrc.is_some() {
-        let _ = sqlx::query("UPDATE tracks SET has_lyrics = TRUE WHERE id = $1 AND NOT has_lyrics")
-            .bind(tid)
-            .execute(&state.pool)
-            .await;
+            let miss_ttl_hours: Option<i32> = match kwhale_connectors::providers::get_lyrics(
+                &state.pool,
+                &state.httpcore,
+                artist,
+                &title,
+                duration_sec,
+                album.as_deref(),
+                Some(tid),
+            )
+            .await
+            {
+                Some(res) => {
+                    if let Some(lrc) = res.lrc.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let _ = sqlx::query(
+                            r#"
+                            INSERT INTO track_features (track_id, lyrics, lyrics_lrc, lyrics_lrc_source)
+                            VALUES ($1, $2, $3, 'lrclib')
+                            ON CONFLICT (track_id) DO UPDATE SET
+                                lyrics = COALESCE(track_features.lyrics, EXCLUDED.lyrics),
+                                lyrics_lrc = EXCLUDED.lyrics_lrc,
+                                lyrics_lrc_source = 'lrclib'
+                            "#,
+                        )
+                        .bind(tid)
+                        .bind(res.lyrics.as_deref())
+                        .bind(lrc)
+                        .execute(&state.pool)
+                        .await;
+                        let _ = sqlx::query(
+                            "UPDATE tracks SET has_lyrics = TRUE WHERE id = $1 AND NOT has_lyrics",
+                        )
+                        .bind(tid)
+                        .execute(&state.pool)
+                        .await;
+                        return Ok(Json(build_lyrics(tid, db_plain.or(res.lyrics), Some(lrc))));
+                    } else if let Some(plain) = res.lyrics.filter(|s| !s.trim().is_empty()) {
+                        let _ = sqlx::query(
+                            r#"
+                            INSERT INTO track_features (track_id, lyrics)
+                            VALUES ($1, $2)
+                            ON CONFLICT (track_id) DO UPDATE SET
+                                lyrics = COALESCE(track_features.lyrics, EXCLUDED.lyrics)
+                            "#,
+                        )
+                        .bind(tid)
+                        .bind(&plain)
+                        .execute(&state.pool)
+                        .await;
+                        let _ = sqlx::query(
+                            "UPDATE tracks SET has_lyrics = TRUE WHERE id = $1 AND NOT has_lyrics",
+                        )
+                        .bind(tid)
+                        .execute(&state.pool)
+                        .await;
+                        db_plain = db_plain.or(Some(plain));
+                        Some(24)
+                    } else {
+                        Some(6)
+                    }
+                }
+                None => Some(6),
+            };
+
+            if let Some(ttl_hours) = miss_ttl_hours {
+                let _ = sqlx::query(
+                    r#"
+                    INSERT INTO search_cache (key, connector, payload, expires_at)
+                    VALUES ($1, 'providers', $2, NOW() + make_interval(hours => $3))
+                    ON CONFLICT (key) DO UPDATE
+                    SET payload = EXCLUDED.payload, expires_at = EXCLUDED.expires_at
+                    "#,
+                )
+                .bind(&miss_key)
+                .bind(sqlx::types::Json(json!({ "miss": true })))
+                .bind(ttl_hours)
+                .execute(&state.pool)
+                .await;
+            }
+        }
     }
 
-    Ok(Json(build_lyrics(tid, plain, lrc.as_deref())))
+    if db_plain.as_deref().is_some_and(|s| !s.trim().is_empty()) && lyrics_lrc_source.is_none() {
+        let has_local = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM track_sources WHERE track_id = $1 AND connector = 'local' AND available AND file_path IS NOT NULL)",
+        )
+        .bind(tid)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(false);
+        if has_local {
+            let _ =
+                kwhale_rec::queue::enqueue_track(&state.pool, tid, &["lyrics_sync"], false).await;
+        }
+    }
+
+    Ok(Json(build_lyrics(tid, db_plain, None)))
 }
 
 pub async fn like_track(

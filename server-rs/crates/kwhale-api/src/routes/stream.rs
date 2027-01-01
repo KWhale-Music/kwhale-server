@@ -346,6 +346,7 @@ async fn serve_stream(
     let tid = parse_id(track_id_raw, "trackId")?;
     let canon = normalize_quality(Some(quality))
         .ok_or_else(|| ApiError::bad_request("invalid audio quality profile"))?;
+    let started = std::time::Instant::now();
 
     let mut cache_control = if signed {
         "public, max-age=3600"
@@ -446,6 +447,24 @@ async fn serve_stream(
             {
                 h.insert(CONTENT_RANGE, hv);
             }
+            let source = if target.etag.starts_with("local:") {
+                "local"
+            } else if target.etag.starts_with("cache:") {
+                "cache"
+            } else {
+                "other"
+            };
+            tracing::info!(
+                track_id = tid,
+                requested_quality = canon,
+                served_representation = target.representation,
+                source,
+                status = status.as_u16(),
+                head = head_only,
+                has_range = range_hdr.is_some(),
+                latency_ms = started.elapsed().as_millis() as u64,
+                "stream served",
+            );
             Ok(resp)
         }
         StreamResolution::Remote(remote) => {
@@ -476,6 +495,7 @@ async fn serve_stream(
             }
             let content_range = upstream.headers().get(CONTENT_RANGE).cloned();
             let content_len = upstream.headers().get(CONTENT_LENGTH).cloned();
+            let remote_connector = remote.connector.clone();
             let body = if head_only {
                 Body::empty()
             } else {
@@ -507,6 +527,17 @@ async fn serve_stream(
             if let Some(cr) = content_range {
                 h.insert(CONTENT_RANGE, cr);
             }
+            tracing::info!(
+                track_id = tid,
+                requested_quality = canon,
+                served_representation = "remote",
+                source = remote_connector.as_str(),
+                status = status.as_u16(),
+                head = head_only,
+                has_range = range_hdr.is_some(),
+                latency_ms = started.elapsed().as_millis() as u64,
+                "stream served",
+            );
             Ok(resp)
         }
     }

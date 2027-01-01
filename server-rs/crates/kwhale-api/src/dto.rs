@@ -602,6 +602,8 @@ pub struct ShuffleRequest {
     pub track_ids: Vec<String>,
     pub seed_track_id: Option<String>,
     pub seed: Option<i64>,
+    #[serde(default)]
+    pub smartness: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize)]
